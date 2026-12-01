@@ -1,0 +1,36 @@
+/* ============================================
+   theme.css - 应用特有主题变量
+   -------------------------------------------------
+   说明：通用设计令牌（玻璃基底、背景层、文字、边框、阴影、
+   强调色等）已统一收敛到子仓库 my-tauri-ui-kit 的 base.css，
+   本文件只保留主程序特有的、需随主题切换的变量。
+   ============================================ */
+
+/* 亮色主题（补充应用特有变量） */
+:root,
+:root[data-theme="light"] {
+  --text-secondary-rgb: 98, 98, 112; /* 次要颜色基础色，供亮度调节 */
+  --scrollbar: rgba(0, 0, 0, 0.15);
+  --scrollbar-hover: rgba(0, 0, 0, 0.28);
+  --backdrop-brightness: 1.1;
+  --modal-overlay: rgba(15, 15, 25, 0.35);
+  --shine-color: var(--accent-selected);
+}
+
+/* 深色主题（补充应用特有变量） */
+:root[data-theme="dark"] {
+  --text-secondary-rgb: 152, 152, 173;
+  --scrollbar: rgba(255, 255, 255, 0.15);
+  --scrollbar-hover: rgba(255, 255, 255, 0.3);
+  --backdrop-brightness: 0.72;
+  --modal-overlay: rgba(0, 0, 0, 0.55);
+  --shine-color: rgba(255, 255, 255, 0.14);
+}
+
+/* 主题切换过渡动画 */
+body.theme-transition,
+body.theme-transition * {
+  transition: background-color var(--transition-base),
+    color var(--transition-base),
+    border-color var(--transition-base) !important;
+}

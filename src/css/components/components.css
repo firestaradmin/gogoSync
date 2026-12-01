@@ -1,0 +1,12 @@
+/* ============================================
+   components.css - 宿主侧通用布局
+   组件外观由 Web Components 自带；此处仅保留
+   跨页面复用的宿主布局。
+   ============================================ */
+
+/* ---------- 壁纸选择器（设置页与主页共用） ---------- */
+.wallpaper-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 16px;
+}

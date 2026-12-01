@@ -1,0 +1,54 @@
+#content-body:has(> .sync-project-form) {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+  overflow: hidden;
+}
+
+#content-body:has(> .sync-project-form) > .content__header {
+  flex: none;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+#content-body:has(> .sync-project-form) > .content__header .content__header-actions { margin-inline-end: 0; }
+.content__title[tabindex="-1"] { outline: none; overflow-wrap: anywhere; }
+.sync-project-form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.sync-project-form__scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable both-edges; }
+.sync-project-form__fields {
+  display: grid;
+  gap: 18px;
+  max-width: 60rem;
+  margin-inline: auto;
+  padding: 8px 8px 18px;
+}
+.sync-project-form label { display: grid; min-width: 0; gap: 5px; }
+.sync-project-form__row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.sync-project-form__identity { grid-template-columns: minmax(0, 2fr) minmax(10rem, 1fr); }
+.sync-project-form__with-button { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.sync-project-form__local-folder { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.sync-project-form__local-folder > label { flex: 1 1 15rem; }
+.sync-project-form__folder-actions { display: flex; gap: 8px; margin-inline-start: auto; }
+.sync-project-form__local-folder > .sync-project-form__status { flex-basis: 100%; }
+.sync-project-form__status { margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
+.sync-project-form__status.is-error { color: var(--danger, #f87171); }
+.sync-project-form__toolbar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  flex: none;
+  gap: 12px;
+  padding: 12px 4px;
+  border-top: 1px solid var(--border-color);
+}
+.sync-project-form__toolbar > .sync-project-form__status { grid-column: 2; }
+.sync-project-form__toolbar #save-sync-project { grid-column: 3; justify-self: end; }
+.project-endpoints__header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 8px; }
+.project-endpoints__header h3 { margin: 0; font-size: 1.2rem; }
+.project-endpoints__header p { margin: 3px 0 0; color: var(--text-secondary); }
+.project-endpoints__list { display: grid; gap: 12px; margin: 12px 0 0; padding: 0; list-style: none; }
+.project-endpoint__body { display: grid; gap: 12px; }
+.project-endpoint__header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 8px; }
+.project-endpoint__name { flex: 1 1 14rem; max-width: 24rem; }
+.project-endpoint__order { display: flex; flex-wrap: wrap; gap: 2px; }
+.project-endpoint [data-webdav][hidden] { display: none; }

@@ -1,0 +1,300 @@
+/* ============================================
+   layout.css - 整体布局
+   标题栏 / 侧边导航 / 内容区
+   ============================================ */
+
+#app {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: row;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  /* 无壁纸时作为不透明底层，避免窗口透明 */
+  background: var(--surface-base);
+  /* 窗口外阴影（7px） */
+  box-shadow: 0 0 7px rgba(0, 0, 0, 0.75);
+}
+
+/* 全高左侧导航侧边栏（<ui-sidebar-keen>，items 原生渲染导航项 + 折叠）：作为 #app
+   水平排列的第一个子元素，贴满整窗高度，且需盖在窗口遮罩层（wallpaper/glass-overlay，
+   z-index 0/1）之上，故补 position:relative + z-index:3——高于 .app-main(z-index:2)，
+   让右缘拖拽手柄外扩的 6px 命中区能盖过内容区（否则被 app-main 盖住、只有边框内侧
+   6px 能命中）。宽度由组件经 --ui-sidebar-width 控制，宿主无需在此设宽。 */
+#sidebar-keen {
+  position: relative;
+  z-index: 3;
+  height: 100%;
+}
+
+/* 最大化时取消圆角，铺满屏幕 */
+#app.is-maximized {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* 最大化时去掉窗口四周透明边距，阴影取消显示 */
+body:has(#app.is-maximized) {
+  padding: 0;
+}
+
+/* 背景层：承载壁纸 */
+.wallpaper-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  transition: background-image 0.4s ease;
+}
+
+/* 磨砂玻璃遮罩层：位于窗口底层（类似透明背景层），
+   仅提供半透明底色，不负责模糊。
+   真正的磨砂效果由左侧导航与右侧卡片通过 backdrop-filter 各自产生，
+   这样卡片/导航的磨砂调整才能被直观看到。 */
+.glass-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: var(--surface-overlay);
+}
+
+#app:not(.has-wallpaper) .glass-overlay {
+  background: transparent;
+}
+
+/* 主内容容器 */
+.app-main {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* ---------- 标题栏 ---------- */
+/* 标题栏容器、拖拽区已由极简组件 <ui-titlebar-keen>（子仓库）封装，
+   见 my-tauri-ui-kit/src/components/titlebar-keen.js。 */
+
+/* 全局浮动工具条（<ui-float-toolbar>，组件默认固定于窗口左上角、全透明、
+   无边框、margin=0）。这里把它的定位偏移对齐到应用表面（#app）的左上角：
+   body 外圈 8px 为窗口外阴影预留的空隙，故 top/left 各补 8px，
+   使其贴合圆角窗口的内容区左上角而非落在阴影空隙里。 */
+#float-toolbar {
+  --float-toolbar-top: 8px;
+  --float-toolbar-left: 8px;
+  /* 提到窗口缩放手柄层（z-index:10000）之上，避免左上角按钮被缩放手柄拦截 */
+  --float-toolbar-z: 10001;
+}
+
+/* 最大化时窗口铺满屏幕（body 内边距归零），应用表面左上角移到 (0,0)。
+   把工具条的 8px 补偿偏移归零，让它始终贴合内容区左上角、与标题栏对齐，
+   避免最大化后工具条相对内容偏移 8px。 */
+body:has(#app.is-maximized) #float-toolbar {
+  --float-toolbar-top: 0;
+  --float-toolbar-left: 0;
+}
+
+/* 去掉工具条内容区上方的内边距：按钮贴紧工具条顶部（其余边保持 4px）。
+   light DOM 下直接以内部类选择器覆写（::part() 已废除） */
+#float-toolbar .ui-float-toolbar__toolbar {
+  padding-top: 0;
+}
+
+/* 标题栏左区留空、可拖拽。浮动工具条悬在左侧满高侧边栏上方，不在标题栏拖拽区上。
+   窗口拖拽均为组件自研拖拽（kit utils/window-drag.js），拖拽区仍是 WebView 客户区、
+   事件不被吞，任何浮层压在拖拽区上都无需打洞。 */
+
+/* 标题栏右区（slot="right"，不参与拖拽） */
+.titlebar-right-actions {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  padding-right: 8px;
+}
+
+/* 标题栏中区（slot="center"，可拖拽） */
+.titlebar-center {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 8px;
+}
+.titlebar-center-icon {
+  flex: none;
+  object-fit: contain;
+}
+.titlebar-center-label {
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+/* 标题栏自定义按钮图标（titlebar 的 actions 把 <i class="ri-…"> 直接交给 ui-icon-button 渲染） */
+.titlebar-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  color: inherit;
+}
+
+/* ---------- 主体：内容 ---------- */
+/* 导航已集中在最左侧全高 ui-sidebar-keen，.app-body 仅剩余内容栏，无间隙 */
+.app-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  padding: 0 4px 6px;
+}
+
+/* ---------- 窗口缩放手柄（无边框窗口，四边/四角调整大小，全平台） ---------- */
+.window-resize-handles {
+  --resize-edge-size: 8px;
+  --resize-corner-size: 10px; /* 四角触发范围 10×10（边手柄同此内缩） */
+
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  pointer-events: none;
+}
+
+/* 最大化时隐藏缩放手柄 */
+#app.is-maximized .window-resize-handles {
+  display: none;
+}
+
+.window-resize-handle {
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+/* 四边手柄 */
+.window-resize-handle--north,
+.window-resize-handle--south {
+  right: var(--resize-corner-size);
+  left: var(--resize-corner-size);
+  height: var(--resize-edge-size);
+  cursor: ns-resize;
+}
+.window-resize-handle--north {
+  top: 0;
+}
+.window-resize-handle--south {
+  bottom: 0;
+}
+
+.window-resize-handle--east,
+.window-resize-handle--west {
+  top: var(--resize-corner-size);
+  bottom: var(--resize-corner-size);
+  width: var(--resize-edge-size);
+  cursor: ew-resize;
+}
+.window-resize-handle--east {
+  right: 0;
+}
+.window-resize-handle--west {
+  left: 0;
+}
+
+/* 四角手柄 */
+.window-resize-handle--north-east,
+.window-resize-handle--north-west,
+.window-resize-handle--south-east,
+.window-resize-handle--south-west {
+  width: var(--resize-corner-size);
+  height: var(--resize-corner-size);
+}
+.window-resize-handle--north-east,
+.window-resize-handle--south-west {
+  cursor: nesw-resize;
+}
+.window-resize-handle--north-west,
+.window-resize-handle--south-east {
+  cursor: nwse-resize;
+}
+.window-resize-handle--north-east,
+.window-resize-handle--north-west {
+  top: 0;
+}
+.window-resize-handle--south-east,
+.window-resize-handle--south-west {
+  bottom: 0;
+}
+.window-resize-handle--north-east,
+.window-resize-handle--south-east {
+  right: 0;
+}
+.window-resize-handle--north-west,
+.window-resize-handle--south-west {
+  left: 0;
+}
+
+/* ---------- 侧边导航栏 ---------- */
+/* 侧边栏容器、导航项渲染、宽度拖拽、折叠状态已由全高组件 <ui-sidebar-keen>（子仓库）
+   封装，见 my-tauri-ui-kit/src/components/sidebar-keen.js。此处仅保留宿主侧相关样式。 */
+
+/* 拖拽调节宽度时全局光标 */
+body.resizing {
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---------- 内容区 ---------- */
+.content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  background: transparent;
+  border: 0px solid var(--border-color);
+  overflow: hidden;
+}
+
+.content__header {
+  padding: 24px 16px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.content__header-main {
+  min-width: 0;
+}
+
+.content__header .content__title,
+.content__header .content__subtitle {
+  margin-left: -12px;
+  padding-left: 0;
+}
+
+.content__header-actions {
+  flex-shrink: 0;
+  margin-right: -12px;
+}
+
+.content__title {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.content__subtitle {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.content__body {
+  flex: 1;
+  padding: 12px 18px 18px;
+  overflow-y: auto;
+}

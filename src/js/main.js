@@ -1,0 +1,104 @@
+/**
+ * main.js - 应用入口
+ * 初始化配置、主题、窗口、路由与各视图
+ */
+
+import { config } from "./core/config.js";
+import { initTheme } from "./core/theme.js";
+import { initWindowControls } from "./core/window.js";
+import { initWallpaper } from "./core/wallpaper.js";
+import { initGlassSettings } from "./core/glassSettings.js";
+import "my-tauri-ui-kit";
+import { registerRoute, navigate } from "./core/router.js";
+import { initSidebar } from "./core/sidebar.js";
+import { initNavigation } from "./core/navigation.js";
+
+import * as homeView from "./features/home.js";
+import * as projectView from "./features/project.js";
+import * as controlsView from "./features/controls.js";
+import * as cardsView from "./features/cards.js";
+import * as syncSettingsView from "./features/sync-settings.js";
+import { initSyncNotifications } from "./features/sync-outcome.js";
+import { initSyncStatusRefresh } from "./features/sync-status.js";
+
+/**
+ * 注册路由表
+ */
+function registerRoutes() {
+  registerRoute({
+    path: "home",
+    title: "主页",
+    subtitle: "最近的同步项目",
+    icon: "ri-home-4-line",
+    render: homeView.render,
+    headerActions: homeView.headerActions,
+    bindEvents: homeView.bindEvents,
+  });
+
+  registerRoute({
+    path: "controls",
+    title: "控件展示",
+    subtitle: "常用控件的示例与样式",
+    icon: "ri-tools-line",
+    render: controlsView.render,
+    bindEvents: controlsView.bindEvents,
+  });
+
+  registerRoute({
+    path: "cards",
+    title: "卡片容器",
+    subtitle: "面板与卡片容器组件示例",
+    icon: "ri-layout-grid-line",
+    render: cardsView.render,
+    bindEvents: cardsView.bindEvents,
+  });
+
+  registerRoute({
+    path: "sync-settings",
+    title: "同步设置",
+    icon: "ri-settings-4-line",
+    render: syncSettingsView.render,
+    bindEvents: syncSettingsView.bindEvents,
+  });
+
+  registerRoute({
+    path: "project",
+    title: "新建同步项目",
+    showInNav: false,
+    navParent: "home",
+    render: projectView.render,
+    headerActions: projectView.headerActions,
+    bindEvents: projectView.bindEvents,
+  });
+}
+
+/**
+ * 初始化应用
+ */
+async function init() {
+  try {
+    await config.init();
+  } catch (err) {
+    console.error("[main] 配置初始化失败", err);
+  }
+
+  initTheme();
+  initWallpaper();
+  initGlassSettings();
+  initWindowControls();
+  initSyncNotifications();
+  initSyncStatusRefresh();
+
+  // 初始化侧边栏折叠状态同步（需在 initNavigation 之前，以便正确控制按钮初始可见性）
+  initSidebar();
+
+  registerRoutes();
+
+  // 初始化导航（侧边栏 + 顶部导航栏 + 导航模式切换，默认左侧导航）
+  initNavigation();
+
+  // 默认导航到主页
+  navigate("home");
+}
+
+document.addEventListener("DOMContentLoaded", init);

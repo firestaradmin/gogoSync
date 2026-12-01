@@ -1,0 +1,3 @@
+[submodule "my-tauri-ui-kit"]
+	path = my-tauri-ui-kit
+	url = https://github.com/firestaradmin/my-tauri-ui-kit.git

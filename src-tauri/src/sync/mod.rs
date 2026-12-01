@@ -1,0 +1,1055 @@
+mod engine;
+mod folder;
+mod history;
+mod status;
+mod webdav;
+
+use anyhow::{anyhow, bail, Context, Result};
+use engine::{LocalMarker, Report, Version};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager};
+use uuid::Uuid;
+
+const EVENT: &str = "sync-projects-changed";
+const CREDENTIALS: &str = "com.firestaradmin.gogosync.webdav";
+
+pub struct SyncStore {
+    path: PathBuf,
+    active: Mutex<HashMap<String, bool>>,
+    file_checks: Mutex<HashMap<String, status::FileCheck>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    id: String,
+    name: String,
+    local_path: String,
+    #[serde(default)]
+    endpoints: Vec<Endpoint>,
+    remote_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_id: Option<Uuid>,
+    interval_minutes: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInput {
+    id: Option<String>,
+    name: String,
+    local_path: String,
+    endpoints: Vec<EndpointInput>,
+    interval_minutes: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RemoteKind {
+    Smb,
+    WebDav,
+}
+
+impl RemoteKind {
+    fn name_prefix(self) -> &'static str {
+        match self {
+            Self::Smb => "smb",
+            Self::WebDav => "webdav",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Smb => "SMB",
+            Self::WebDav => "WebDAV",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Endpoint {
+    id: String,
+    #[serde(default)]
+    name: String,
+    kind: RemoteKind,
+    address: String,
+    username: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct EndpointInput {
+    id: Option<String>,
+    #[serde(default)]
+    name: String,
+    kind: RemoteKind,
+    address: String,
+    username: String,
+    password: Option<String>,
+}
+
+impl EndpointInput {
+    fn prepare(&self, old: &[Endpoint]) -> Result<Endpoint> {
+        let address = self.address.trim().to_owned();
+        let user = self.username.trim();
+        let username =
+            (self.kind == RemoteKind::WebDav && !user.is_empty()).then(|| user.to_owned());
+        match self.kind {
+            RemoteKind::Smb if !Path::new(&address).is_absolute() => {
+                bail!("SMB 路径需要使用共享 UNC 路径或已挂载的绝对路径");
+            }
+            RemoteKind::WebDav => {
+                webdav::WebDav::parse_address(&address)?;
+            }
+            _ => (),
+        }
+        if self.password.is_some() && username.is_none() {
+            bail!("WebDAV 密码需要同时填写用户名");
+        }
+        let previous = old.iter().find(|entry| {
+            self.id.as_deref() == Some(entry.id.as_str())
+                && entry.kind == self.kind
+                && entry.address == address
+                && entry.username == username
+        });
+        let id = previous
+            .filter(|_| self.password.is_none())
+            .map(|entry| entry.id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        Ok(Endpoint {
+            id,
+            name: if self.name.trim().is_empty() {
+                previous.map(|entry| entry.name.clone()).unwrap_or_default()
+            } else {
+                self.name.trim().to_owned()
+            },
+            kind: self.kind,
+            address,
+            username,
+        })
+    }
+}
+
+fn fill_endpoint_names(endpoints: &mut [Endpoint]) {
+    let mut used: HashSet<String> = endpoints
+        .iter()
+        .filter(|entry| !entry.name.is_empty())
+        .map(|entry| entry.name.clone())
+        .collect();
+    for entry in endpoints.iter_mut().filter(|entry| entry.name.is_empty()) {
+        let prefix = entry.kind.name_prefix();
+        let name = std::iter::once(prefix.to_owned())
+            .chain((1..).map(|n| format!("{prefix}{n}")))
+            .find(|name| used.insert(name.clone()))
+            .expect("available endpoint name");
+        entry.name = name;
+    }
+}
+
+fn parse_project(json: &str) -> Result<Project> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SavedProject {
+        #[serde(flatten)]
+        project: Project,
+        #[serde(default)]
+        smb_path: String,
+        #[serde(default)]
+        webdav_url: String,
+        webdav_user: Option<String>,
+    }
+    let SavedProject {
+        mut project,
+        smb_path,
+        webdav_url,
+        webdav_user,
+    } = serde_json::from_str(json)?;
+    if project.endpoints.is_empty() {
+        if !smb_path.is_empty() {
+            project.endpoints.push(Endpoint {
+                id: format!("{}.smb", project.id),
+                name: String::new(),
+                kind: RemoteKind::Smb,
+                address: smb_path,
+                username: None,
+            });
+        }
+        if !webdav_url.is_empty() {
+            // Legacy WebDAV credentials use the project ID as their key.
+            project.endpoints.push(Endpoint {
+                id: project.id.clone(),
+                name: String::new(),
+                kind: RemoteKind::WebDav,
+                address: webdav_url,
+                username: webdav_user,
+            });
+        }
+    }
+    fill_endpoint_names(&mut project.endpoints);
+    Ok(project)
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_endpoints_preserve_order_and_credential_key() {
+    let id = Uuid::new_v4().to_string();
+    let legacy = serde_json::json!({
+        "id": id, "name": "legacy", "localPath": "local", "smbPath": "share",
+        "webdavUrl": "https://example.test/nas/", "webdavUser": "alice", "intervalMinutes": 0
+    });
+    let migrated = parse_project(&legacy.to_string()).unwrap();
+    assert_eq!(migrated.endpoints[0].kind, RemoteKind::Smb);
+    assert_eq!(migrated.endpoints[0].name, "smb");
+    let dav = &migrated.endpoints[1];
+    assert_eq!(dav.kind, RemoteKind::WebDav);
+    assert_eq!(dav.name, "webdav");
+    assert_eq!(dav.id, id);
+    let mut input = EndpointInput {
+        id: Some(id.clone()),
+        name: String::new(),
+        kind: dav.kind,
+        address: dav.address.clone(),
+        username: "alice".into(),
+        password: None,
+    };
+    assert_eq!(input.prepare(&migrated.endpoints).unwrap(), *dav);
+    input.address = "https://another.test/nas/".into();
+    assert_ne!(input.prepare(&migrated.endpoints).unwrap().id, id);
+    assert_eq!(
+        parse_project(&serde_json::to_string(&migrated).unwrap())
+            .unwrap()
+            .endpoints,
+        migrated.endpoints
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn unnamed_endpoints_receive_distinct_names_without_renaming_saved_entries() {
+    let config = serde_json::json!({
+        "id": "fixture", "name": "project", "localPath": "local", "intervalMinutes": 0,
+        "endpoints": [
+            {"id":"1","kind":"smb","address":"a"},
+            {"id":"2","kind":"smb","address":"b","name":"smb1"},
+            {"id":"3","kind":"webdav","address":"c"},
+            {"id":"4","kind":"smb","address":"d"}
+        ]
+    });
+    let project = parse_project(&config.to_string()).unwrap();
+    let names = project
+        .endpoints
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["smb", "smb1", "webdav", "smb2"]);
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCard {
+    #[serde(flatten)]
+    project: Project,
+    pinned: bool,
+    last_attempt: Option<u64>,
+    last_report: Option<serde_json::Value>,
+    last_error: Option<String>,
+    running: bool,
+    checking_status: bool,
+    file_status: Option<status::Summary>,
+}
+
+struct RunGuard<'a> {
+    store: &'a SyncStore,
+    id: &'a str,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.store.active.lock() {
+            active.remove(self.id);
+        }
+    }
+}
+
+impl SyncStore {
+    pub fn new(directory: &Path) -> Result<Self> {
+        fs::create_dir_all(directory)?;
+        let store = Self {
+            path: directory.join("sync.sqlite3"),
+            active: Mutex::new(HashMap::new()),
+            file_checks: Mutex::new(HashMap::new()),
+        };
+        let mut db = store.connect()?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY, config TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                updated INTEGER NOT NULL, last_attempt INTEGER, last_report TEXT, last_error TEXT
+             );
+             CREATE TABLE IF NOT EXISTS baseline (
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                path TEXT NOT NULL, hash TEXT NOT NULL, tag TEXT,
+                PRIMARY KEY(project_id, path)
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS projects_local_id
+                ON projects(json_extract(config, '$.localId'));",
+        )?;
+        history::initialize(&mut db)?;
+        Ok(store)
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let db = Connection::open(&self.path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        Ok(db)
+    }
+
+    fn claim<'a>(&'a self, id: &'a str) -> Result<RunGuard<'a>> {
+        self.try_claim(id, false)?
+            .context("项目正在执行，请稍后重试")
+    }
+
+    fn try_claim<'a>(&'a self, id: &'a str, checking_status: bool) -> Result<Option<RunGuard<'a>>> {
+        let mut active = self.active.lock().map_err(|_| anyhow!("项目状态不可用"))?;
+        let std::collections::hash_map::Entry::Vacant(entry) = active.entry(id.to_owned()) else {
+            return Ok(None);
+        };
+        entry.insert(checking_status);
+        Ok(Some(RunGuard { store: self, id }))
+    }
+
+    fn clear_file_check(&self, id: &str) {
+        if let Ok(mut checks) = self.file_checks.lock() {
+            checks.remove(id);
+        }
+    }
+
+    fn update_file_check(&self, id: &str, update: impl FnOnce(&mut status::FileCheck)) {
+        if let Ok(mut checks) = self.file_checks.lock() {
+            update(checks.entry(id.to_owned()).or_default());
+        }
+    }
+
+    fn get(db: &Connection, id: &str) -> Result<Project> {
+        let json: String = db
+            .query_row("SELECT config FROM projects WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("项目不存在")?;
+        parse_project(&json)
+    }
+
+    fn cards(&self) -> Result<Vec<ProjectCard>> {
+        let db = self.connect()?;
+        let mut statement = db.prepare(
+            "SELECT config, pinned, last_attempt, last_report, last_error FROM projects
+             ORDER BY pinned DESC, MAX(updated, COALESCE(last_attempt, 0)) DESC, rowid DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        let active = self.active.lock().map_err(|_| anyhow!("项目状态不可用"))?;
+        let checks = self
+            .file_checks
+            .lock()
+            .map_err(|_| anyhow!("项目状态不可用"))?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let project = parse_project(&row.get::<_, String>(0)?)?;
+            let last_report = row
+                .get::<_, Option<String>>(3)?
+                .map(|json| serde_json::from_str(&json))
+                .transpose()?;
+            result.push(ProjectCard {
+                running: active.contains_key(&project.id),
+                checking_status: active.get(&project.id) == Some(&true),
+                file_status: checks
+                    .get(&project.id)
+                    .and_then(|check| check.summary.clone()),
+                project,
+                pinned: row.get(1)?,
+                last_attempt: row.get(2)?,
+                last_report,
+                last_error: row.get(4)?,
+            });
+        }
+        Ok(result)
+    }
+}
+
+fn credential(id: &str) -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new(CREDENTIALS, id).context("无法打开系统凭据存储")?)
+}
+
+fn stored_password(id: &str) -> Result<Option<String>> {
+    match credential(id)?.get_password() {
+        Ok(password) => Ok(Some(password)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error).context("无法读取系统凭据"),
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn notify(app: &AppHandle) {
+    let _ = app.emit(EVENT, ());
+}
+
+fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Result<Project> {
+    let name = input.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 100 {
+        bail!("请输入 1 到 100 个字符的项目名称");
+    }
+    if input.interval_minutes > 1440 {
+        bail!("自动间隔需在 1 到 1440 分钟之间");
+    }
+    if input.endpoints.is_empty() {
+        bail!("请添加至少一个远端路径");
+    }
+    let previous = old
+        .map(|project| project.endpoints.as_slice())
+        .unwrap_or_default();
+    let mut submitted_ids = HashSet::new();
+    let mut endpoints = input
+        .endpoints
+        .iter()
+        .enumerate()
+        .map(|(index, input)| {
+            if input
+                .id
+                .as_ref()
+                .is_some_and(|id| !submitted_ids.insert(id))
+            {
+                bail!("列表中有重复的远端入口 ID");
+            }
+            input
+                .prepare(previous)
+                .with_context(|| format!("第 {} 条远端路径", index + 1))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    fill_endpoint_names(&mut endpoints);
+    let mut names = HashSet::new();
+    if endpoints.iter().any(|entry| !names.insert(&entry.name)) {
+        bail!("远端路径名称不能重复");
+    }
+    Ok(Project {
+        id,
+        name,
+        local_path: input.local_path.trim().to_owned(),
+        endpoints,
+        remote_id: old.and_then(|project| project.remote_id),
+        local_id: old.and_then(|project| project.local_id),
+        interval_minutes: input.interval_minutes,
+    })
+}
+
+fn endpoint_password(endpoint: &Endpoint) -> Result<Option<String>> {
+    if endpoint.username.is_some() {
+        stored_password(&endpoint.id)
+    } else {
+        Ok(None)
+    }
+}
+
+fn save(app: &AppHandle, input: ProjectInput) -> Result<String> {
+    let store = app.state::<SyncStore>();
+    let id = input
+        .id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let guard = store.claim(&id)?;
+    let mut db = store.connect()?;
+    let old = input
+        .id
+        .as_deref()
+        .map(|id| SyncStore::get(&db, id))
+        .transpose()?;
+    let mut project = input_project(&input, old.as_ref(), id.clone())?;
+    let local = engine::local_path(&project.local_path)?;
+    let marker = LocalMarker::read(&local)?;
+    let local_changed = old
+        .as_ref()
+        .is_some_and(|p| p.local_path != project.local_path);
+    let mut retain_baseline = !local_changed && old.as_ref().is_some_and(|p| p.local_id.is_none());
+    if let Some(marker) = &marker {
+        if let Some(old) = &old {
+            if Some(marker.remote_id) != old.remote_id {
+                bail!("本地目录对应不同的 NAS 项目");
+            }
+            retain_baseline = marker.local_id == binding_id(old)?;
+        }
+        if retain_baseline && local_changed {
+            let old = old.as_ref().context("缺少旧项目配置")?;
+            match fs::canonicalize(&old.local_path) {
+                Ok(previous) if previous != local.0 => {
+                    bail!("原目录仍可访问。请确认已移动原目录，再关联新路径")
+                }
+                Ok(_) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error).context("无法确认原目录已移动"),
+            }
+        }
+        let owner: Option<String> = db
+            .query_row(
+                "SELECT id FROM projects WHERE json_extract(config, '$.localId')=?1",
+                [marker.local_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some_and(|owner| owner != id) {
+            bail!("此目录已在本机登记，请通过已有项目卡片编辑本地目录");
+        }
+        project.remote_id = Some(marker.remote_id);
+    }
+    let previous = old
+        .as_ref()
+        .map(|p| p.endpoints.as_slice())
+        .unwrap_or_default();
+    let candidates = project
+        .endpoints
+        .iter()
+        .zip(&input.endpoints)
+        .filter(|(entry, _)| {
+            project.remote_id.is_none()
+                || (local_changed && !retain_baseline)
+                || !previous.iter().any(|old| old.id == entry.id)
+        })
+        .map(|(entry, input)| {
+            (
+                entry,
+                match &input.password {
+                    Some(password) => Ok(Some(password.clone())),
+                    None if previous.iter().any(|old| old.id == entry.id) => {
+                        endpoint_password(entry)
+                    }
+                    None => Ok(None),
+                },
+            )
+        });
+    let verified = engine::verify_endpoints(&local, project.remote_id, candidates)?;
+    project.remote_id = Some(verified);
+    let binding = LocalMarker {
+        local_id: match marker {
+            Some(marker) => marker.local_id,
+            None if retain_baseline => binding_id(&project)?,
+            None => Uuid::new_v4(),
+        },
+        remote_id: verified,
+    };
+    project.local_id = Some(binding.local_id);
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO projects(id, config, updated) VALUES(?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET config=excluded.config, updated=excluded.updated",
+        params![id, serde_json::to_string(&project)?, now()],
+    )?;
+    if old.is_some() && !retain_baseline {
+        tx.execute("DELETE FROM baseline WHERE project_id = ?1", [&id])?;
+        tx.execute(
+            "UPDATE projects SET last_attempt=NULL, last_report=NULL, last_error=NULL WHERE id=?1",
+            [&id],
+        )?;
+    }
+    let mut written = Vec::new();
+    let persist = (|| -> Result<()> {
+        for (entry, input) in project.endpoints.iter().zip(&input.endpoints) {
+            if let Some(password) = &input.password {
+                set_password(&entry.id, Some(password))?;
+                written.push(&entry.id);
+            }
+        }
+        binding.ensure(&local)?;
+        Ok(tx.commit()?)
+    })();
+    if let Err(error) = persist {
+        for id in written {
+            let _ = set_password(id, None);
+        }
+        return Err(error);
+    }
+    for entry in previous.iter().filter(|entry| {
+        entry.username.is_some() && !project.endpoints.iter().any(|saved| saved.id == entry.id)
+    }) {
+        let _ = set_password(&entry.id, None);
+    }
+    store.clear_file_check(&id);
+    drop(guard);
+    Ok(id)
+}
+
+fn set_password(id: &str, password: Option<&str>) -> Result<()> {
+    let entry = credential(id)?;
+    let result = match password {
+        Some(secret) => entry.set_password(secret),
+        None => match entry.delete_credential() {
+            Err(keyring::Error::NoEntry) => Ok(()),
+            result => result,
+        },
+    };
+    Ok(result.context("无法更新系统凭据")?)
+}
+
+fn binding_id(project: &Project) -> Result<Uuid> {
+    match project.local_id {
+        Some(id) => Ok(id),
+        None => Ok(Uuid::parse_str(&project.id).context("本机项目 ID 无效")?),
+    }
+}
+
+fn verified_local(project: &Project) -> Result<(folder::Folder, LocalMarker)> {
+    let local = engine::local_path(&project.local_path)?;
+    let binding = LocalMarker {
+        local_id: binding_id(project)?,
+        remote_id: project.remote_id.context("未获取到 NAS 项目标识")?,
+    };
+    match LocalMarker::read(&local)? {
+        Some(marker) if marker == binding => (),
+        None if project.local_id.is_none() => (),
+        _ => bail!("本地项目标识缺失或不同，请在项目卡片核对并保存本地目录"),
+    }
+    Ok((local, binding))
+}
+
+fn sync(
+    app: &AppHandle,
+    id: &str,
+    preview: bool,
+    endpoint_id: Option<&str>,
+    scheduled: bool,
+) -> Result<Report> {
+    let store = app.state::<SyncStore>();
+    let guard = store.claim(id)?;
+    let mut db = store.connect()?;
+    let mut project = SyncStore::get(&db, id)?;
+    let attempt = now();
+    if !preview {
+        db.execute(
+            "UPDATE projects SET last_attempt=?2 WHERE id=?1",
+            params![id, attempt],
+        )?;
+        notify(app);
+    }
+    let mut result = (|| {
+        let (local, binding) = verified_local(&project)?;
+        if !preview && project.local_id.is_none() {
+            binding.ensure(&local)?;
+            project.local_id = Some(binding.local_id);
+            db.execute(
+                "UPDATE projects SET config=?2 WHERE id=?1",
+                params![id, serde_json::to_string(&project)?],
+            )?;
+        }
+        let mut statement =
+            db.prepare("SELECT path, hash, tag FROM baseline WHERE project_id=?1")?;
+        let baseline = statement
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Version {
+                        hash: row.get(1)?,
+                        tag: row.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        drop(statement);
+        // Load the stored password only if WebDAV is used. SMB should still work when the keyring is unavailable.
+        engine::run(
+            &project,
+            endpoint_id,
+            endpoint_password,
+            &baseline,
+            preview,
+            |path, version| {
+                db.execute(
+                    "INSERT INTO baseline(project_id,path,hash,tag) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(project_id,path) DO UPDATE SET hash=excluded.hash, tag=excluded.tag
+                 WHERE hash IS NOT excluded.hash OR tag IS NOT excluded.tag",
+                    params![id, path, version.hash, version.tag],
+                )?;
+                Ok(())
+            },
+        )
+    })();
+    if preview {
+        store.update_file_check(id, |check| match &mut result {
+            Ok(report) => check.verified(report, now()),
+            Err(error) => check.failed(now(), false, format!("{error:#}")),
+        });
+    } else {
+        store.clear_file_check(id);
+        let update = match &result {
+            Ok(report) => history::record(
+                &mut db,
+                id,
+                attempt,
+                Some(&serde_json::to_string(report)?),
+                None,
+            ),
+            Err(error) => history::record(&mut db, id, attempt, None, Some(&format!("{error:#}"))),
+        };
+        drop(guard);
+        notify(app);
+        if scheduled {
+            let report = result
+                .as_ref()
+                .ok()
+                .filter(|_| update.is_ok())
+                .map(|report| {
+                    serde_json::json!({
+                        "uploaded": report.uploaded,
+                        "downloaded": report.downloaded,
+                        "conflicts": report.conflicts,
+                        "skipped": report.skipped,
+                    })
+                });
+            let _ = app.emit(
+                "scheduled-sync-finished",
+                serde_json::json!({
+                    "name": project.name,
+                    "report": report,
+                    "failed": report.is_none(),
+                }),
+            );
+        }
+        update?;
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn poll_sync_statuses(app: AppHandle) -> Result<(), String> {
+    background(move || {
+        let store = app.state::<SyncStore>();
+        let db = store.connect()?;
+        let ids = db
+            .prepare("SELECT id FROM projects ORDER BY pinned DESC, updated DESC")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            let Some(guard) = store.try_claim(&id, true)? else {
+                continue;
+            };
+            let Ok(project) = SyncStore::get(&db, &id) else {
+                continue;
+            };
+            notify(&app);
+            let result = verified_local(&project)
+                .and_then(|(local, _)| engine::scan_status(&project, &local, endpoint_password));
+            store.update_file_check(&id, |check| match result {
+                Ok(snapshot) => check.scanned(snapshot, now()),
+                Err(error) => check.failed(now(), true, format!("{error:#}")),
+            });
+            drop(guard);
+            notify(&app);
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub fn start_scheduler(app: AppHandle) -> Result<()> {
+    std::thread::Builder::new()
+        .name("gogosync-scheduler".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            let store = app.state::<SyncStore>();
+            let Ok(cards) = store.cards() else {
+                continue;
+            };
+            for card in cards {
+                let minutes = card.project.interval_minutes;
+                let due = card
+                    .last_attempt
+                    .is_none_or(|attempt| now().saturating_sub(attempt) >= u64::from(minutes) * 60);
+                if minutes > 0 && due && !card.running {
+                    let _ = sync(&app, &card.project.id, false, None, true);
+                }
+            }
+        })?;
+    Ok(())
+}
+
+async fn background<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn list_sync_projects(app: AppHandle) -> Result<Vec<ProjectCard>, String> {
+    background(move || app.state::<SyncStore>().cards()).await
+}
+
+#[tauri::command]
+pub async fn test_sync_endpoint(
+    app: AppHandle,
+    project_id: Option<String>,
+    local_path: String,
+    input: EndpointInput,
+) -> Result<String, String> {
+    background(move || {
+        let db = app.state::<SyncStore>().connect()?;
+        let project = project_id
+            .as_deref()
+            .map(|id| SyncStore::get(&db, id))
+            .transpose()?;
+        let previous = project
+            .as_ref()
+            .map(|p| p.endpoints.as_slice())
+            .unwrap_or_default();
+        let entry = input.prepare(previous)?;
+        let local = (!local_path.trim().is_empty())
+            .then(|| engine::local_path(local_path.trim()))
+            .transpose()?;
+        let password = match input.password {
+            Some(password) => Some(password),
+            None if previous.iter().any(|old| old.id == entry.id) => endpoint_password(&entry)?,
+            None => None,
+        };
+        let expected = project.and_then(|p| p.remote_id);
+        Ok(engine::test_endpoint(&entry, local.as_ref(), password, expected)?.to_owned())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_sync_project(app: AppHandle, input: ProjectInput) -> Result<String, String> {
+    background(move || {
+        let id = save(&app, input)?;
+        notify(&app);
+        Ok(id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pin_sync_project(app: AppHandle, id: String, pinned: bool) -> Result<(), String> {
+    background(move || {
+        let count = app.state::<SyncStore>().connect()?.execute(
+            "UPDATE projects SET pinned=?2 WHERE id=?1",
+            params![id, pinned],
+        )?;
+        if count == 0 {
+            bail!("项目不存在");
+        }
+        notify(&app);
+        Ok(())
+    })
+    .await
+}
+
+fn clear_local_project(db: &Connection, project: &Project, app_data: &Path) -> Result<()> {
+    let folder = engine::local_path(&project.local_path)?;
+    let root = &folder.0;
+    if root.parent().is_none() || fs::canonicalize(app_data)?.starts_with(root) {
+        bail!("不能清理磁盘根目录或应用数据所在目录");
+    }
+    #[cfg(windows)]
+    if !matches!(
+        root.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+    ) {
+        bail!("只能清理本机磁盘上的目录");
+    }
+    let marker = LocalMarker::read(&folder)?.context("缺少本地项目标识，无法确认清理范围")?;
+    if Some(marker.local_id) != project.local_id || Some(marker.remote_id) != project.remote_id {
+        bail!("本地项目标识已变化，请检查目录");
+    }
+    let mut query = db.prepare("SELECT config FROM projects WHERE id <> ?1")?;
+    for config in query.query_map([&project.id], |row| row.get::<_, String>(0))? {
+        let other = parse_project(&config?)?;
+        if fs::canonicalize(&other.local_path)
+            .is_ok_and(|path| path.starts_with(root) || root.starts_with(&path))
+        {
+            bail!("本地目录与项目「{}」重叠，无法清理", other.name);
+        }
+    }
+    folder.clear_project_files()
+}
+
+#[tauri::command]
+pub async fn delete_sync_project(
+    app: AppHandle,
+    id: String,
+    local_path: String,
+    clear_local: bool,
+) -> Result<(), String> {
+    background(move || {
+        let project = delete_project(&app.state::<SyncStore>(), &id, &local_path, clear_local)?;
+        for entry in project
+            .endpoints
+            .iter()
+            .filter(|entry| entry.username.is_some())
+        {
+            let _ = set_password(&entry.id, None);
+        }
+        notify(&app);
+        Ok(())
+    })
+    .await
+}
+
+fn delete_project(
+    store: &SyncStore,
+    id: &str,
+    local_path: &str,
+    clear_local: bool,
+) -> Result<Project> {
+    let _guard = store.claim(id)?;
+    let mut db = store.connect()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let project = SyncStore::get(&tx, id)?;
+    if project.local_path != local_path {
+        bail!("项目目录已变化，请重新打开删除确认");
+    }
+    if clear_local {
+        clear_local_project(
+            &tx,
+            &project,
+            store.path.parent().context("缺少应用数据目录")?,
+        )?;
+    }
+    tx.execute("DELETE FROM projects WHERE id=?1", [id])?;
+    tx.commit()?;
+    store.clear_file_check(id);
+    Ok(project)
+}
+
+#[test]
+fn deleting_a_project_only_clears_verified_local_files_when_selected() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = SyncStore::new(&temp.path().join("data"))?;
+    let local = temp.path().join("local");
+    let nested = local.join("nested");
+    fs::create_dir_all(&nested)?;
+    let file = nested.join("example.txt");
+    fs::write(&file, "local content")?;
+    let marker = LocalMarker {
+        local_id: Uuid::new_v4(),
+        remote_id: Uuid::new_v4(),
+    };
+    let project = Project {
+        id: Uuid::new_v4().to_string(),
+        name: "test".into(),
+        local_path: local.to_string_lossy().into_owned(),
+        endpoints: Vec::new(),
+        remote_id: Some(marker.remote_id),
+        local_id: Some(marker.local_id),
+        interval_minutes: 0,
+    };
+    let db = store.connect()?;
+    let insert = || {
+        db.execute(
+            "INSERT INTO projects(id,config,updated) VALUES(?1,?2,0)",
+            params![project.id, serde_json::to_string(&project).unwrap()],
+        )
+    };
+    insert()?;
+    assert!(delete_project(&store, &project.id, &project.local_path, true).is_err());
+    assert!(file.is_file());
+    delete_project(&store, &project.id, &project.local_path, false)?;
+    assert!(file.is_file());
+    insert()?;
+    let folder = engine::local_path(&project.local_path)?;
+    marker.ensure(&folder)?;
+    let guard = store.claim(&project.id)?;
+    assert!(delete_project(&store, &project.id, &project.local_path, true).is_err());
+    drop(guard);
+    delete_project(&store, &project.id, &project.local_path, true)?;
+    assert!(!nested.exists());
+    assert_eq!(LocalMarker::read(&folder)?, Some(marker));
+    assert!(SyncStore::get(&db, &project.id).is_err());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn run_sync_project(
+    app: AppHandle,
+    id: String,
+    preview: bool,
+    endpoint_id: Option<String>,
+) -> Result<Report, String> {
+    background(move || sync(&app, &id, preview, endpoint_id.as_deref(), false)).await
+}
+
+#[tauri::command]
+pub async fn list_sync_logs(
+    app: AppHandle,
+    project_id: String,
+    before_id: Option<i64>,
+) -> Result<history::LogPage, String> {
+    background(move || history::list(&app.state::<SyncStore>().connect()?, &project_id, before_id))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_sync_log(
+    app: AppHandle,
+    project_id: String,
+    id: i64,
+) -> Result<history::LogDetail, String> {
+    background(move || history::detail(&app.state::<SyncStore>().connect()?, &project_id, id)).await
+}
+
+#[tauri::command]
+pub async fn get_sync_log_retention(app: AppHandle) -> Result<u32, String> {
+    background(move || history::retention(&app.state::<SyncStore>().connect()?)).await
+}
+
+#[tauri::command]
+pub async fn set_sync_log_retention(app: AppHandle, limit: u32) -> Result<(), String> {
+    background(move || history::set_retention(&mut app.state::<SyncStore>().connect()?, limit))
+        .await
+}
+
+#[tauri::command]
+pub fn open_sync_database_dir(store: tauri::State<'_, SyncStore>) -> Result<(), String> {
+    let dir = store
+        .path
+        .parent()
+        .ok_or_else(|| "无法定位同步数据库目录".to_owned())?;
+    if !dir.is_dir() {
+        return Err("同步数据库目录不可访问".to_owned());
+    }
+    open_directory(dir).map_err(|error| format!("无法打开同步数据库目录：{error}"))
+}
+
+#[tauri::command]
+pub async fn open_sync_local_folder(local_path: String) -> Result<(), String> {
+    background(move || {
+        engine::local_path(&local_path)?;
+        open_directory(Path::new(&local_path)).context("无法打开本地文件夹")
+    })
+    .await
+}
+
+fn open_directory(dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer expects the quoted folder immediately after the /e, switch.
+        let mut argument = std::ffi::OsString::from("/e,\"");
+        argument.push(dir);
+        argument.push("\"");
+        std::process::Command::new("explorer.exe")
+            .raw_arg(argument)
+            .spawn()?;
+    }
+    #[cfg(not(windows))]
+    tauri_plugin_opener::open_path(dir, None::<&str>)?;
+    Ok(())
+}

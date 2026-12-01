@@ -1,0 +1,66 @@
+/* ============================================
+   controls.css - 控件展示页布局
+   仅包含页面级布局，控件样式见 css/components/
+   ============================================ */
+
+.ctl-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* 控件行 / 纵向堆叠 */
+.ctl-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ctl-row + .ctl-row {
+  margin-top: 12px;
+}
+
+.ctl-row--stack {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+/* ---------- 字段容器 ---------- */
+.ctl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 200px;
+  flex: 1;
+}
+
+/* 表单证据输出（提交后展示 FormData JSON） */
+.ctl-output {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-input);
+  border: var(--border-width) solid var(--border-color);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-family: inherit;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.ctl-label {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+/* ---------- 标签页 Tabs 展示 ---------- */
+.ctl-tabs ui-tabs {
+  margin-bottom: 8px;
+}
+
+.ctl-tab-panel {
+  padding: 12px 2px 4px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-md);
+}

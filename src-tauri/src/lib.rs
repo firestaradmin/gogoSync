@@ -1,0 +1,237 @@
+mod sync;
+
+use std::fs;
+use tauri::Manager;
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_window_state::StateFlags;
+
+const SETTINGS_FILE: &str = "settings.json";
+
+fn settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to get app data dir: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create app data dir: {e}"))?;
+    Ok(dir.join(SETTINGS_FILE))
+}
+
+#[tauri::command]
+fn load_settings(app: tauri::AppHandle) -> Result<String, String> {
+    let path = settings_path(&app)?;
+    match fs::read_to_string(&path) {
+        Ok(content) => Ok(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("failed to read settings: {e}")),
+    }
+}
+
+#[tauri::command]
+fn save_settings(app: tauri::AppHandle, settings: String) -> Result<(), String> {
+    let path = settings_path(&app)?;
+    serde_json::from_str::<serde_json::Value>(&settings)
+        .map_err(|e| format!("settings is not valid JSON: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    let backup = path.with_extension("json.bak");
+    fs::write(&tmp, settings).map_err(|e| format!("failed to write temporary settings: {e}"))?;
+    if path.exists() {
+        let _ = fs::remove_file(&backup);
+        fs::rename(&path, &backup).map_err(|e| format!("failed to stage settings backup: {e}"))?;
+    }
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::rename(&backup, &path);
+        return Err(format!("failed to replace settings: {err}"));
+    }
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
+#[tauri::command]
+fn save_wallpaper(
+    app: tauri::AppHandle,
+    data: Vec<u8>,
+    extension: String,
+    old_name: Option<String>,
+) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to get app data dir: {e}"))?
+        .join("wallpapers");
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create wallpaper dir: {e}"))?;
+    let ext = extension
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>();
+    let ext = if ext.is_empty() {
+        "img".to_string()
+    } else {
+        ext
+    };
+    let name = format!(
+        "wallpaper-{}.{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        ext
+    );
+    fs::write(dir.join(&name), data).map_err(|e| format!("failed to save wallpaper: {e}"))?;
+    if let Some(old) =
+        old_name.filter(|name| !name.is_empty() && !name.contains('/') && !name.contains('\\'))
+    {
+        if old != name {
+            let _ = fs::remove_file(dir.join(old));
+        }
+    }
+    Ok(name)
+}
+
+#[tauri::command]
+fn delete_wallpaper(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to get app data dir: {e}"))?
+        .join("wallpapers");
+    if !name.contains('/') && !name.contains('\\') {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resolve_wallpaper(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    if name.contains('/') || name.contains('\\') {
+        return Err("invalid wallpaper name".into());
+    }
+    let path = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to get app data dir: {e}"))?
+        .join("wallpapers")
+        .join(name);
+    if !path.is_file() {
+        return Err("wallpaper not found".into());
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn greet(name: &str) -> String {
+    format!("Hello, {}! You've been greeted from Rust!", name)
+}
+
+/// 在系统文件管理器中显示 settings.json 所在目录
+#[tauri::command]
+fn open_settings_dir(app: tauri::AppHandle) -> Result<(), String> {
+    let path = settings_path(&app)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| "failed to get settings dir".to_string())?;
+    app.opener()
+        .reveal_item_in_dir(dir)
+        .map_err(|e| format!("failed to open settings dir: {e}"))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        // 仅恢复/保存窗口位置，不保存尺寸与装饰状态：
+        // - 尺寸：由下方 setup 每次强制为默认值，避免历史尺寸越变越大
+        // - 装饰：始终跟随 tauri.conf.json 的 decorations:false（自定义标题栏），
+        //   避免恢复出原生标题栏
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::POSITION)
+                .build(),
+        )
+        .setup(|app| {
+            let store = sync::SyncStore::new(&app.path().app_data_dir()?)
+                .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+            app.manage(store);
+            sync::start_scheduler(app.handle().clone())
+                .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+            // 所有平台均使用自定义标题栏（tauri.conf.json 中 decorations: false）。
+            // Linux 下由组件自研拖拽（startDragging）移动窗口，与 clash-verge-rev 方案一致，
+            // 避免 Tauri 在 Wayland 上原生标题栏的兼容问题。
+            //
+            // Windows：补回 Aero Snap 所需窗口样式（拖到屏幕顶/边触发系统半屏/最大化）
+            #[cfg(target_os = "windows")]
+            enable_window_snap(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            sync::list_sync_projects,
+            sync::test_sync_endpoint,
+            sync::save_sync_project,
+            sync::pin_sync_project,
+            sync::delete_sync_project,
+            sync::run_sync_project,
+            sync::poll_sync_statuses,
+            sync::list_sync_logs,
+            sync::get_sync_log,
+            sync::get_sync_log_retention,
+            sync::set_sync_log_retention,
+            sync::open_sync_database_dir,
+            sync::open_sync_local_folder,
+            greet,
+            load_settings,
+            save_settings,
+            save_wallpaper,
+            delete_wallpaper,
+            resolve_wallpaper,
+            open_settings_dir
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+/// Windows：为无边框窗口补回 Aero Snap 所需的窗口样式。
+///
+/// `decorations: false` 会剥掉 `WS_THICKFRAME`/`WS_MAXIMIZEBOX`，而系统 Snap
+/// （拖到屏幕顶=最大化、左右缘=半屏、Win+方向键）在原生移动循环里是按这些
+/// 样式门控的——不补样式则 `startDragging()` 只能移动窗口、不会触发 snap
+/// （见 tauri#2665）。补回样式后，前端组件自研拖拽（utils/window-drag.js →
+/// startDragging → WM_NCLBUTTONDOWN/HTCAPTION 模态循环）自动获得完整 snap。
+/// 拖拽区仍是 WebView 客户区，不引入非客户区吞事件问题。
+///
+/// 注：若实测窗口外缘出现 DWM 1px 边框线（Win10 上 WS_THICKFRAME 的副作用），
+/// 可再加 `DwmSetWindowAttribute(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED)`
+/// 隐藏（需补 `Win32_Graphics_Dwm` feature）。
+#[cfg(target_os = "windows")]
+fn enable_window_snap(app: &tauri::AppHandle) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+    };
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(hwnd) = win.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as _; // tauri HWND → windows-sys HWND（适配 isize/*mut c_void 差异）
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_STYLE,
+            style | ((WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX) as isize),
+        );
+        // 通知系统窗口样式已变更（否则样式修改不生效）
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+    }
+}

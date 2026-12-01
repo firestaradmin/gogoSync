@@ -1,0 +1,99 @@
+/* ============================================
+   base.css - 基础样式与重置
+   -------------------------------------------------
+   通用设计令牌（圆角、过渡、玻璃不透明度、卡片透明度等）
+   已统一收敛到子仓库 my-tauri-ui-kit 的 base.css。
+   此处只保留主程序特有的 :root 固定变量与基础重置。
+   ============================================ */
+
+:root {
+  font-family: "HarmonyOS Sans SC", "Inter", "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", Avenir, Helvetica, Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+  font-weight: 400;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-text-size-adjust: 100%;
+
+  /* --- 布局尺寸 --- */
+  --ui-sidebar-width: 240px;
+
+  /* --- 覆盖默认圆角 --- */
+  --default-radius-base : 4px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  color: var(--text-primary);
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+  /* 为窗口外阴影预留透明边距 */
+  padding: 8px;
+}
+
+a {
+  font-weight: 500;
+  color: var(--accent-base);
+  text-decoration: inherit;
+}
+
+a:hover {
+  color: var(--accent-hover);
+}
+
+button {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  outline: none;
+  cursor: pointer;
+}
+
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--text-primary);
+  outline: none;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover);
+}

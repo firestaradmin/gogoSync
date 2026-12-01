@@ -1,0 +1,80 @@
+/* ============================================
+   cards.css - 卡片容器视图布局
+   仅包含页面级布局，组件样式见 css/components/
+   ============================================ */
+
+/* 卡片网格：面板/卡片两列排布，小屏自动回退 */
+.cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+/* 固定一行三个 */
+.cards-grid--3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+/* 固定一行五个 */
+.cards-grid--5 {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+/* 固定一行四个 */
+.cards-grid--4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+/* flex 横向排列：卡片固定大小，宽度不够自动换行 */
+.cards-flex {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.cards-flex > * {
+  flex: 0 0 auto;
+  width: 300px;
+}
+
+/* 小尺寸卡片：220px 固定宽度 */
+.cards-flex--sm > * {
+  width: 220px;
+}
+
+.cards-demo-text {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.7;
+}
+
+/* 卡片区域：标题 + 分割线 */
+.cards-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cards-section + .cards-section {
+  margin-top: 8px;
+}
+
+.cards-section__header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cards-section__divider {
+  flex: 1;
+  height: 1px;
+  background: var(--border-color);
+}
+
+.cards-section__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
