@@ -3,6 +3,11 @@ import { navigate } from "../core/router.js";
 
 const names = ["name", "localPath", "intervalMinutes"];
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
+const refreshModes = [
+  { value: "off", label: "不参与", description: "跳过同步设置中配置的自动刷新，仍可手动刷新。" },
+  { value: "light", label: "轻度刷新", description: "检查目录、文件属性和共享索引，不读取文件内容。" },
+  { value: "heavy", label: "重度刷新", description: "核对文件内容，优先使用已有哈希，必要时读取远端文件。" },
+];
 
 function backButton(id) {
   return `<ui-button id="${id}" data-back-to-projects variant="ghost"><i slot="icon" class="ri-arrow-left-line" aria-hidden="true"></i>返回项目列表</ui-button>`;
@@ -29,7 +34,13 @@ export function render() {
             </div>
             <p id="local-sync-folder-feedback" class="sync-project-form__status" role="status" hidden></p>
           </div>
-          <ui-checkbox id="project-auto-refresh-status" label="参与自动刷新同步状态" title="按同步设置中的时机检查本项目。"></ui-checkbox>
+          <section class="sync-project-form__refresh" aria-labelledby="project-refresh-title">
+            <div class="sync-project-form__refresh-copy">
+              <h3 id="project-refresh-title">自动刷新同步状态</h3>
+              <p id="project-refresh-description" aria-live="polite"></p>
+            </div>
+            <ui-segmented-control id="project-refresh-mode" aria-label="自动刷新同步状态"></ui-segmented-control>
+          </section>
           <section class="project-endpoints" aria-labelledby="project-endpoints-title">
             <header class="project-endpoints__header">
               <div>
@@ -105,8 +116,15 @@ export function bindEvents({ project } = {}) {
   title.focus();
 
   const form = document.querySelector(".sync-project-form");
-  const autoRefreshStatus = form.querySelector("#project-auto-refresh-status");
-  autoRefreshStatus.checked = project?.autoRefreshStatus ?? true;
+  const refreshMode = form.querySelector("#project-refresh-mode");
+  const refreshDescription = form.querySelector("#project-refresh-description");
+  refreshMode.options = refreshModes;
+  refreshMode.value = project?.autoRefreshMode ?? (project?.autoRefreshStatus === false ? "off" : "light");
+  const updateRefreshDescription = () => {
+    refreshDescription.textContent = refreshModes.find(({ value }) => value === refreshMode.value)?.description ?? "";
+  };
+  refreshMode.addEventListener("change", updateRefreshDescription);
+  updateRefreshDescription();
   const field = (name) => form.querySelector(`:is(ui-input, ui-stepper)[name="${name}"]`);
   field("intervalMinutes").querySelector("input").id = "project-sync-interval";
   const list = form.querySelector(".project-endpoints__list");
@@ -275,7 +293,7 @@ export function bindEvents({ project } = {}) {
     const input = Object.fromEntries(names.map((name) => [name, field(name).value]));
     input.id = project?.id ?? null;
     input.intervalMinutes = Number(input.intervalMinutes);
-    input.autoRefreshStatus = autoRefreshStatus.checked;
+    input.autoRefreshMode = refreshMode.value;
     input.endpoints = [...list.children].map(readEndpoint);
     if (!Number.isInteger(input.intervalMinutes) || input.intervalMinutes < 0 || input.intervalMinutes > 1440) {
       showStatus(status, "请输入 0 到 1440 之间的整数分钟。", true);

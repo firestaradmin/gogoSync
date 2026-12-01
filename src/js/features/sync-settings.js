@@ -2,7 +2,7 @@ import { config } from "../core/config.js";
 
 export function render() {
   return `
-    <ui-panel heading="自动刷新同步状态设置" desc="可组合选择刷新时机。自动刷新只检查文件状态。">
+    <ui-panel heading="自动刷新同步状态设置" desc="可组合选择刷新时机。是否参与及检查方式由各项目设置决定。">
       <div class="sync-status-settings">
         <div class="sync-status-options" role="group" aria-label="自动刷新时机">
           <ui-checkbox data-refresh-trigger="interval" label="定时刷新"></ui-checkbox>

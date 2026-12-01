@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gogoSync · 项目卡片设计对比</title>
+<style>
+  :root{color-scheme:dark;--bg:#151618;--side:#17181b;--card:#1d1f23;--raised:#24272d;--line:#32353c;--muted:#a2aab9;--ink:#edf0f7;--blue:#4389fb;--blue-ink:#9bc3ff;--blue-bg:#24354e;--green:#8bd8b1;--amber:#f1c581;--red:#f5a5a5;--radius:12px;font:14px/1.5 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink)}
+  button{font:inherit;color:inherit;cursor:pointer}
+  button:focus-visible,summary:focus-visible{outline:2px solid var(--blue-ink);outline-offset:3px}
+  button:disabled{cursor:default;opacity:.35}
+  h1,h2,h3,p{margin:0}
+  svg{width:17px;height:17px;flex:none;vertical-align:middle}
+  .shell{display:grid;grid-template-columns:178px minmax(0,1fr);min-height:100vh}
+  .sidebar{background:var(--side);border-inline-end:1px solid #292b31;padding:24px 14px}
+  .brand{display:flex;align-items:center;gap:10px;padding-inline:8px;font-size:17px;font-weight:700;letter-spacing:-.025em}
+  .mark{display:grid;place-items:center;width:29px;height:29px;border-radius:8px;background:#326fe0;color:white}
+  .nav{margin-top:36px;display:flex;align-items:center;gap:8px;padding:8px 10px;background:#252a32;border-radius:8px;color:#dfe8fa}
+  .workspace{width:min(1120px,100%);margin:0 auto;padding:34px 32px 130px}
+  .heading{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:24px;padding-bottom:20px;border-bottom:1px solid var(--line)}
+  h1{font-size:clamp(25px,3vw,34px);letter-spacing:-.04em;line-height:1.2;margin-bottom:7px}
+  .heading p,.subtle,.meta,time{color:var(--muted)}
+  .heading p,.meta,time{font-size:12px}
+  .variant-name{color:#c6d8f5;background:#222a36;border:1px solid #34445c;border-radius:7px;padding:5px 9px;white-space:nowrap;font-size:12px}
+  .section-title{font-size:15px;font-weight:650;margin-bottom:10px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);min-width:0}
+  .ghost,.primary,.path,.state,.project-name,.endpoint,.picker{
+    border:0;background:transparent;text-align:start;border-radius:7px;display:inline-flex;align-items:center;gap:7px;min-width:0
+  }
+  .ghost{padding:6px 8px;color:#c6cedd;white-space:nowrap}
+  .ghost:hover,.path:hover,.state:hover,.project-name:hover,.endpoint:hover,.picker:hover{background:var(--raised);color:white}
+  .ghost.icon{width:32px;justify-content:center;padding-inline:0}
+  .primary{padding:6px 10px;background:var(--blue);color:#101b2d;font-weight:670;white-space:nowrap}
+  .primary:hover{background:#6ba2ff}
+  .split{display:inline-flex;gap:1px;white-space:nowrap}
+  .split .primary:first-child{border-start-end-radius:0;border-end-end-radius:0}
+  .split .primary+button{border-start-start-radius:0;border-end-start-radius:0;padding-inline:5px;background:#397bea}
+  .split .primary+button:hover{background:#6ba2ff}
+  .project-name{font-weight:680;font-size:17px;line-height:1.3;padding:2px 0;max-width:100%;text-align:start}
+  .clip{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .state{padding:3px 5px;font-size:12px;font-weight:620;white-space:nowrap;max-width:100%}
+  .state svg{width:15px;height:15px}
+  .state[data-state="equal"]{color:var(--green)}
+  .state[data-state="change"]{color:var(--blue-ink)}
+  .state[data-state="attention"]{color:var(--amber)}
+  .state[data-state="pending"]{color:#bdc6d5}
+  .state[data-state="failed"]{color:var(--red)}
+  .path{color:var(--muted);padding:4px 5px;font:12px/1.5 "Cascadia Code",Consolas,"Microsoft YaHei UI",monospace;max-width:100%}
+  .path svg{width:15px;height:15px}
+  .pin{color:var(--blue-ink)}
+  .pin svg{width:13px;height:13px}
+  .card-footer{display:flex;gap:7px;align-items:center;justify-content:space-between}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:13px;align-items:start}
+  .compact{padding:12px 13px;display:grid;gap:8px}
+  .compact .identity{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px}
+  .tile-icon{display:grid;place-items:center;width:34px;height:34px;border-radius:8px;background:var(--blue-bg);color:var(--blue-ink)}
+  .compact .state{justify-self:start}
+  .compact .metadata{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  .compact .card-footer{border-top:1px solid var(--line);padding-top:9px}
+  .table{overflow:hidden}
+  .row{display:grid;grid-template-columns:minmax(130px,1.4fr) minmax(110px,1fr) minmax(88px,.7fr) auto;align-items:center;gap:11px;padding:8px 12px}
+  .row+.row{border-top:1px solid var(--line)}
+  .row.head{background:#24262b;color:var(--muted);font-size:12px;padding-block:7px}
+  .row .project-name{font-size:14px}
+  .row .path{display:flex;width:100%;padding-inline:0}
+  .row .state{justify-self:start}
+  .row-actions{display:flex;gap:3px;justify-content:end;align-items:center}
+  .lanes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px;align-items:start}
+  .lane{border:1px solid #2b2e35;border-radius:12px;background:#181a1e;padding:10px;min-width:0}
+  .lane h2{font-size:13px;padding:0 2px 9px;display:flex;align-items:center;justify-content:space-between}
+  .lane h2 span{color:var(--muted);font-variant-numeric:tabular-nums}
+  .lane-item{padding:10px;display:grid;gap:6px;border-inline-start:3px solid #526178}
+  .lane-item+.lane-item{margin-top:8px}
+  .lane-item[data-state="attention"]{border-inline-start-color:var(--amber)}
+  .lane-item[data-state="equal"]{border-inline-start-color:var(--green)}
+  .lane-item[data-state="change"]{border-inline-start-color:var(--blue)}
+  .lane-item .project-name{font-size:15px}
+  .lane-item .card-footer{margin-top:2px}
+  .master{display:grid;grid-template-columns:minmax(180px,.68fr) minmax(0,1.5fr);overflow:hidden}
+  .master nav{display:grid;align-content:start;gap:3px;padding:7px;background:#191b1f;border-inline-end:1px solid var(--line)}
+  .picker{width:100%;padding:8px;gap:9px}
+  .picker[aria-current="true"]{background:#2a3a54;box-shadow:inset 2px 0 var(--blue)}
+  .picker .tile-icon{width:28px;height:28px}
+  .picker-copy{display:grid;min-width:0}
+  .inspector{padding:20px;display:grid;gap:14px;align-content:start;min-width:0}
+  .inspector header{display:flex;gap:10px;align-items:center;justify-content:space-between}
+  .inspector .project-name{font-size:24px}
+  .inspector dl{margin:0;display:grid;gap:7px}
+  .inspector dl>div{display:grid;grid-template-columns:65px minmax(0,1fr);align-items:center;border-bottom:1px solid var(--line);padding-bottom:6px}
+  dt{color:var(--muted);font-size:12px}
+  dd{margin:0;min-width:0}
+  .routes{padding:13px 13px 11px}
+  .routes header{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
+  .routes h3{min-width:0}
+  .route-map{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:6px;align-items:start;margin-bottom:10px}
+  .route-end{border:1px solid var(--line);background:#181a1e;border-radius:9px;padding:6px;min-width:0}
+  .route-end>span{display:block;color:var(--muted);font-size:11px;padding:1px 4px}
+  .route-link{color:var(--blue-ink);align-self:start;margin-top:19px}
+  .endpoint{width:100%;padding:4px;color:#d6e1f5;font-size:12px}
+  .endpoint svg{width:14px;height:14px}
+  .routes .path{width:100%}
+  .routes .card-footer{border-top:1px solid var(--line);padding-top:8px}
+  .routes .card-footer time{font-size:11px}
+  .switcher{position:fixed;z-index:3;bottom:16px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:3px;max-width:calc(100% - 18px);padding:6px;background:#23262c;border:1px solid #454a56;border-radius:11px;box-shadow:0 8px 30px #000a}
+  .switcher .ghost{font-size:12px;min-height:32px}
+  .switcher [aria-pressed="true"]{background:#3b5275;color:#f2f6ff}
+  .switcher .arrow{padding-inline:4px}
+  .switcher .key{font-weight:650;color:#b9d5ff}
+  .switcher .switch-name{white-space:nowrap}
+  .menu{position:fixed;z-index:5;display:grid;gap:2px;padding:4px;background:#26292f;border:1px solid #454954;border-radius:9px;box-shadow:0 8px 24px #0009;min-width:145px;max-width:calc(100% - 16px)}
+  .menu .ghost{white-space:normal}
+  .menu[hidden],.toast[hidden]{display:none}
+  .toast{position:fixed;z-index:5;bottom:71px;right:16px;max-width:calc(100% - 32px);background:#293242;border:1px solid #475979;border-radius:8px;padding:8px 12px;overflow-wrap:anywhere;font-size:12px}
+  @media(max-width:880px){.shell{grid-template-columns:1fr}.sidebar{display:none}.workspace{padding:25px 22px 110px}}
+  @media(max-width:680px){.row{grid-template-columns:minmax(0,1fr) auto;gap:4px 8px}.row.head{display:none}.row-actions{grid-column:2;grid-row:1/span 2}.row>time{display:none}.lanes{grid-template-columns:1fr}.master{grid-template-columns:1fr}.master nav{display:flex;overflow-x:auto;border-inline-end:0;border-bottom:1px solid var(--line)}.picker{width:auto;min-width:110px}.inspector{padding:14px}.workspace{padding-inline:12px}}
+  @media(max-width:520px){.switcher .switch-name{display:none}.switcher .ghost{padding-inline:8px}.heading{align-items:start}.variant-name{max-width:120px;white-space:normal}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="mark" id="brand-icon"></span>gogoSync</div>
+    <div class="nav" id="nav-home">主页</div>
+  </aside>
+  <main class="workspace">
+    <header class="heading">
+      <div><h1>同步项目</h1><p>布局原型 · 示例数据</p></div>
+      <span class="variant-name" id="variant-name"></span>
+    </header>
+    <div id="view"></div>
+  </main>
+</div>
+<nav class="switcher" id="switcher" aria-label="切换卡片布局"></nav>
+<div class="menu" id="menu" hidden></div>
+<p class="toast" id="toast" role="status" hidden></p>
+<script>
+// Five alternative project views on one standalone page. All operations use memory-only sample data.
+const paths = {
+  sync:'<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 18 17"/>',
+  folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  home:'<path d="m3 10 9-7 9 7v10H3z"/><path d="M9 20v-6h6v6"/>',
+  check:'<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+  change:'<path d="M12 5v14m-5-9 5-5 5 5"/>',
+  warning:'<path d="M10 5a2.3 2.3 0 0 1 4 0l7 12a2 2 0 0 1-1.7 3H4.7A2 2 0 0 1 3 17zM12 9v4m0 3v.1"/>',
+  question:'<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 2.8c-1 .4-1 1-1 2.2m0 2.7v.1"/>',
+  down:'<path d="m6 9 6 6 6-6"/>', left:'<path d="m15 6-6 6 6 6"/>', right:'<path d="m9 6 6 6-6 6"/>',
+  more:'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  pin:'<path d="m9 3 12 12-5 1-2 4-9-9 4-2zM9 16l-6 5"/>',
+  link:'<path d="M3 8h17m-4-4 4 4-4 4M21 16H4m4-4-4 4 4 4"/>',
+  server:'<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 12h16m-12-3h.01M8 16h.01"/>',
+  globe:'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
+};
+const icon = (name) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+paths[name]+'</svg>';
+const projects = [
+  {name:'test1',path:'D:\\temp\\test1',state:'equal',time:'今天 23:47',mode:'手动同步',pinned:true,ends:['SMB','WebDAV · IPv6','WebDAV · IPv4']},
+  {name:'设计资料与归档',path:'D:\\Work\\Materials\\Design-Archive',state:'change',time:'今天 20:12',mode:'每 30 分钟',ends:['SMB','WebDAV · IPv6']},
+  {name:'照片备份',path:'E:\\Photos\\2026',state:'attention',time:'今天 17:36',mode:'手动同步',ends:['WebDAV · IPv6']},
+  {name:'异地工作目录',path:'C:\\Work\\Remote',state:'pending',time:'尚未同步',mode:'手动同步',ends:['WebDAV · IPv6','SMB']},
+];
+const states = {
+  equal:['两端文件一致','check'],change:['发现本地变更','change'],
+  attention:['有文件待处理','warning'],pending:['待确认','question'],failed:['操作失败','warning'],
+};
+const variants = [
+  ['A','紧凑卡片',compact],['B','项目清单',table],['C','状态看板',lanes],
+  ['D','列表与详情',master],['E','连接拓扑',routes],
+];
+const byId = (id) => document.getElementById(id);
+const escape = (value) => String(value).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const button = (cls, action, index, contents, title) =>
+  '<button type="button" class="'+cls+'" data-action="'+action+'" data-project="'+index+'"'+(title?' aria-label="'+escape(title)+'" title="'+escape(title)+'"':'')+'>'+contents+'</button>';
+const name = (p,i) => button('project-name','inspect',i,'<span class="clip">'+escape(p.name)+'</span>',p.name);
+const path = (p,i) => button('path','folder',i,icon('folder')+'<span class="clip">'+escape(p.path)+'</span>','打开文件夹 · '+p.path);
+const state = (p,i) => button('state','check',i,icon(states[p.state][1])+'<span class="clip">'+states[p.state][0]+'</span>','刷新状态 · '+states[p.state][0]).replace('data-action','data-state="'+p.state+'" data-action');
+const stamp = (p) => '<time>'+p.time+'</time>';
+const more = (i) => button('ghost icon','more',i,icon('more'),'更多操作');
+const sync = (i, compact = false) => '<span class="split">'+button('primary','sync',i,icon('sync')+(compact?'':'立即同步'),'立即同步')+button('primary','endpoints',i,icon('down'),'选择同步入口')+'</span>';
+const protocols = (p) => p.ends[0]+' · '+p.ends.length+' 条入口';
+const tile = () => '<span class="tile-icon">'+icon('folder')+'</span>';
+
+function compact() {
+  return '<section class="grid">'+projects.map((p,i)=>'<article class="card compact"><header class="identity">'+tile()+'<div>'+name(p,i)+'<p class="meta">'+protocols(p)+'</p></div>'+(p.pinned?'<span class="pin" title="已置顶">'+icon('pin')+'</span>':'')+'</header>'+path(p,i)+'<div class="metadata">'+state(p,i)+stamp(p)+'</div><footer class="card-footer">'+sync(i)+more(i)+'</footer></article>').join('')+'</section>';
+}
+function table() {
+  return '<section class="card table"><div class="row head"><span>项目 / 本地目录</span><span>同步状态</span><span>上次同步</span><span>操作</span></div>'+projects.map((p,i)=>'<article class="row"><div>'+name(p,i)+path(p,i)+'</div>'+state(p,i)+stamp(p)+'<div class="row-actions">'+sync(i,true)+more(i)+'</div></article>').join('')+'</section>';
+}
+function lanes() {
+  const groups = [['需要处理',['attention','failed']],['等待同步',['change','pending']],['已同步',['equal']]];
+  return '<section class="lanes">'+groups.map(([label,accepted])=>{
+    const matching=projects.map((p,i)=>[p,i]).filter(([p])=>accepted.includes(p.state));
+    return '<section class="lane"><h2>'+label+'<span>'+matching.length+'</span></h2>'+matching.map(([p,i])=>'<article class="card lane-item" data-state="'+p.state+'">'+name(p,i)+state(p,i)+'<div class="card-footer">'+sync(i)+more(i)+'</div></article>').join('')+'</section>';
+  }).join('')+'</section>';
+}
+function master() {
+  const i=inspected, p=projects[i];
+  return '<section class="card master"><nav aria-label="项目列表">'+projects.map((entry,index)=>'<button type="button" class="picker" data-action="inspect" data-project="'+index+'" aria-current="'+(index===i)+'">'+tile()+'<span class="picker-copy"><strong class="clip">'+escape(entry.name)+'</strong><span class="meta">'+states[entry.state][0]+'</span></span></button>').join('')+'</nav><article class="inspector"><header><h2>'+name(p,i)+'</h2>'+more(i)+'</header>'+state(p,i)+'<dl><div><dt>本地目录</dt><dd>'+path(p,i)+'</dd></div><div><dt>远端入口</dt><dd><span class="meta">'+p.ends.join(' / ')+'</span></dd></div><div><dt>上次同步</dt><dd>'+stamp(p)+' <span class="meta"> · '+p.mode+'</span></dd></div></dl><div>'+sync(i)+'</div></article></section>';
+}
+function routes() {
+  return '<section class="grid">'+projects.map((p,i)=>'<article class="card routes"><header><h3>'+name(p,i)+'</h3>'+state(p,i)+'</header><div class="route-map"><div class="route-end"><span>本地</span>'+path(p,i)+'</div><span class="route-link">'+icon('link')+'</span><div class="route-end"><span>远端 · '+p.ends.length+' 条入口</span>'+button('endpoint','endpoints',i,icon(p.ends[0]==='SMB'?'server':'globe')+'<span class="clip">'+p.ends[0]+'</span>'+icon('down'),'选择同步入口')+'</div></div><footer class="card-footer">'+sync(i)+stamp(p)+more(i)+'</footer></article>').join('')+'</section>';
+}
+
+let variant = Math.max(0,variants.findIndex(([key])=>key===new URLSearchParams(location.search).get('variant')?.toUpperCase()));
+let inspected = 0;
+let toastTimer;
+const menu=byId('menu');
+const switcher=byId('switcher');
+byId('brand-icon').innerHTML=icon('sync');
+byId('nav-home').insertAdjacentHTML('afterbegin',icon('home'));
+switcher.innerHTML='<button type="button" class="ghost arrow" data-step="-1" aria-label="上一种布局">'+icon('left')+'</button>'+variants.map(([key,label],i)=>'<button type="button" class="ghost" data-variant="'+i+'" aria-label="'+key+' '+label+'"><span class="key">'+key+'</span><span class="switch-name">'+label+'</span></button>').join('')+'<button type="button" class="ghost arrow" data-step="1" aria-label="下一种布局">'+icon('right')+'</button>';
+function render() {
+  const [key,label,view]=variants[variant];
+  byId('variant-name').textContent=key+' · '+label;
+  byId('view').innerHTML=view();
+  for (const b of switcher.querySelectorAll('[data-variant]')) b.setAttribute('aria-pressed',Number(b.dataset.variant)===variant);
+  menu.hidden=true;
+}
+function choose(index) {
+  variant=(index+variants.length)%variants.length;
+  const url=new URL(location.href);
+  url.searchParams.set('variant',variants[variant][0]);
+  try { history.replaceState(null,'',url); } catch { /* Layout switching remains available for local files. */ }
+  render();
+}
+function notify(text) {
+  const toast=byId('toast');
+  toast.textContent=text;
+  toast.hidden=false;
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>{toast.hidden=true;},2800);
+}
+function showMenu(trigger,contents) {
+  menu.innerHTML=contents;
+  menu.hidden=false;
+  const bounds=trigger.getBoundingClientRect();
+  menu.style.left=Math.max(8,Math.min(bounds.left,innerWidth-menu.offsetWidth-8))+'px';
+  menu.style.top=(bounds.bottom+menu.offsetHeight+12>innerHeight?Math.max(8,bounds.top-menu.offsetHeight-5):bounds.bottom+5)+'px';
+  menu.querySelector('button').focus();
+}
+document.addEventListener('click',(event)=>{
+  const target=event.target.closest('button');
+  if (!target){menu.hidden=true;return;}
+  if (target.dataset.variant!==undefined){choose(Number(target.dataset.variant));return;}
+  if (target.dataset.step){choose(variant+Number(target.dataset.step));return;}
+  const {action,project}=target.dataset;
+  if (!action) return;
+  const i=Number(project),p=projects[i];
+  menu.hidden=true;
+  if(action==='inspect'){
+    if(variant===3){inspected=i;render();byId('view').querySelector('[aria-current=true]').focus();}
+    else notify('示例操作 · 编辑 '+p.name);
+  }
+  if(action==='folder') notify('示例路径 · '+p.path);
+  if(action==='check'){if(p.state==='pending')p.state='equal';render();notify(p.name+' · '+states[p.state][0]);}
+  if(action==='sync'){if(p.state!=='attention'){p.state='equal';p.time='刚刚';}render();notify(p.name+' · '+states[p.state][0]);}
+  if(action==='more') showMenu(target,['同步日志','同步预览','编辑项目'].map(label=>button('ghost','demo',i,escape(label))).join(''));
+  if(action==='endpoints') showMenu(target,p.ends.map((label)=>button('ghost',variant===4?'demo':'sync',i,icon(label==='SMB'?'server':'globe')+escape(label))).join(''));
+  if(action==='demo') notify('示例操作 · '+target.textContent);
+});
+document.addEventListener('keydown',(event)=>{
+  if(event.key==='Escape'){menu.hidden=true;return;}
+  if(!['ArrowLeft','ArrowRight'].includes(event.key)||event.target.matches?.('input,textarea,[contenteditable]'))return;
+  event.preventDefault();
+  choose(variant+(event.key==='ArrowLeft'?-1:1));
+});
+render();
+</script>
+</body>
+</html>

@@ -1171,7 +1171,7 @@ mod tests {
             remote_id: None,
             local_id: None,
             interval_minutes: 0,
-            auto_refresh_status: true,
+            auto_refresh_mode: super::super::RefreshMode::Light,
         }
     }
 

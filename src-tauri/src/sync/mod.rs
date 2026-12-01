@@ -40,8 +40,12 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_id: Option<Uuid>,
     interval_minutes: u32,
-    #[serde(default = "default_auto_refresh_status")]
-    auto_refresh_status: bool,
+    #[serde(
+        default,
+        alias = "autoRefreshStatus",
+        deserialize_with = "refresh_mode"
+    )]
+    auto_refresh_mode: RefreshMode,
 }
 
 #[derive(Deserialize)]
@@ -52,11 +56,43 @@ pub struct ProjectInput {
     local_path: String,
     endpoints: Vec<EndpointInput>,
     interval_minutes: u32,
+    auto_refresh_mode: Option<RefreshMode>,
     auto_refresh_status: Option<bool>,
 }
 
-fn default_auto_refresh_status() -> bool {
-    true
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RefreshMode {
+    Off,
+    #[default]
+    Light,
+    Heavy,
+}
+
+impl From<bool> for RefreshMode {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::Light
+        } else {
+            Self::Off
+        }
+    }
+}
+
+fn refresh_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RefreshMode, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredMode {
+        Mode(RefreshMode),
+        Legacy(bool),
+    }
+
+    Ok(match StoredMode::deserialize(deserializer)? {
+        StoredMode::Mode(mode) => mode,
+        StoredMode::Legacy(enabled) => enabled.into(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -219,7 +255,7 @@ fn legacy_endpoints_preserve_order_and_credential_key() {
         "webdavUrl": "https://example.test/nas/", "webdavUser": "alice", "intervalMinutes": 0
     });
     let migrated = parse_project(&legacy.to_string()).unwrap();
-    assert!(migrated.auto_refresh_status);
+    assert_eq!(migrated.auto_refresh_mode, RefreshMode::Light);
     assert_eq!(migrated.endpoints[0].kind, RemoteKind::Smb);
     assert_eq!(migrated.endpoints[0].name, "smb");
     let dav = &migrated.endpoints[1];
@@ -242,6 +278,33 @@ fn legacy_endpoints_preserve_order_and_credential_key() {
             .unwrap()
             .endpoints,
         migrated.endpoints
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn project_refresh_mode_migrates_and_round_trips() {
+    let mut config = serde_json::json!({
+        "id": "test", "name": "test", "localPath": "local", "intervalMinutes": 0
+    });
+    for (enabled, mode) in [(true, RefreshMode::Light), (false, RefreshMode::Off)] {
+        config["autoRefreshStatus"] = enabled.into();
+        assert_eq!(
+            parse_project(&config.to_string())
+                .unwrap()
+                .auto_refresh_mode,
+            mode
+        );
+    }
+    config.as_object_mut().unwrap().remove("autoRefreshStatus");
+    config["autoRefreshMode"] = "heavy".into();
+    let project = parse_project(&config.to_string()).unwrap();
+    let saved = serde_json::to_value(project).unwrap();
+    assert_eq!(saved["autoRefreshMode"], "heavy");
+    assert!(saved.get("autoRefreshStatus").is_none());
+    assert_eq!(
+        parse_project(&saved.to_string()).unwrap().auto_refresh_mode,
+        RefreshMode::Heavy
     );
 }
 
@@ -468,10 +531,11 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
         remote_id: old.and_then(|project| project.remote_id),
         local_id: old.and_then(|project| project.local_id),
         interval_minutes: input.interval_minutes,
-        auto_refresh_status: input
-            .auto_refresh_status
-            .or_else(|| old.map(|project| project.auto_refresh_status))
-            .unwrap_or_else(default_auto_refresh_status),
+        auto_refresh_mode: input
+            .auto_refresh_mode
+            .or_else(|| input.auto_refresh_status.map(RefreshMode::from))
+            .or_else(|| old.map(|project| project.auto_refresh_mode))
+            .unwrap_or_default(),
     })
 }
 
@@ -737,21 +801,33 @@ pub async fn poll_sync_statuses(app: AppHandle) -> Result<(), String> {
             let Ok(project) = SyncStore::get(&db, &id) else {
                 continue;
             };
-            if !project.auto_refresh_status {
+            let mode = project.auto_refresh_mode;
+            if mode == RefreshMode::Off {
                 continue;
             }
             notify(&app);
-            let result = (|| {
+            let result: Result<()> = (|| {
                 let (local, binding) = verified_local(&project)?;
                 let state = state::ProjectState::open(&local, &binding, &db, &id)?;
-                let snapshot = engine::scan_status(&project, &local, endpoint_password, &state)?;
-                let reference = state.observation(&snapshot)?;
-                Ok::<_, anyhow::Error>((snapshot, reference))
+                if mode == RefreshMode::Heavy {
+                    let mut report =
+                        engine::run(&project, None, endpoint_password, &state, RunMode::Preview)?;
+                    store.update_file_check(&id, |check| check.verified(&mut report, now()));
+                } else {
+                    let snapshot =
+                        engine::scan_status(&project, &local, endpoint_password, &state)?;
+                    let reference = state.observation(&snapshot)?;
+                    store.update_file_check(&id, |check| {
+                        check.scanned_from(snapshot, reference, now())
+                    });
+                }
+                Ok(())
             })();
-            store.update_file_check(&id, |check| match result {
-                Ok((snapshot, reference)) => check.scanned_from(snapshot, reference, now()),
-                Err(error) => check.failed(now(), true, format!("{error:#}")),
-            });
+            if let Err(error) = result {
+                store.update_file_check(&id, |check| {
+                    check.failed(now(), mode == RefreshMode::Light, format!("{error:#}"))
+                });
+            }
             drop(guard);
             notify(&app);
         }
@@ -956,7 +1032,7 @@ fn deleting_a_project_only_clears_verified_local_files_when_selected() -> Result
         remote_id: Some(marker.remote_id),
         local_id: Some(marker.local_id),
         interval_minutes: 0,
-        auto_refresh_status: true,
+        auto_refresh_mode: RefreshMode::Light,
     };
     let db = store.connect()?;
     let insert = || {
