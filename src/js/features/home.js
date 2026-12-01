@@ -1,13 +1,20 @@
 import { UiContextMenu } from "my-tauri-ui-kit";
 import { openModal } from "../components/modal.js";
+import { openMissingFiles } from "./missing-files.js";
 import { navigate } from "../core/router.js";
-import { formatSyncDate, openSyncHistory, openSyncReport, renderMetricTags } from "./sync-report.js";
-import { notifySyncOutcome, syncOutcome } from "./sync-outcome.js";
-import { fileStatusOutcome } from "./sync-status.js";
+import { formatSyncDate, openSyncHistory, openSyncReport } from "./sync-report.js";
+import { notifySyncOutcome } from "./sync-outcome.js";
+import { projectStatusOutcome } from "./sync-status.js";
 
 const tauri = () => window.__TAURI__;
 const invoke = (command, args) => tauri().core.invoke(command, args);
-const protocolLabel = (kind) => kind === "smb" ? "SMB" : "WebDAV";
+const protocolLabels = { smb: "SMB", webdav: "WebDAV", local: "本地目录" };
+const protocolIcons = { smb: "ri-server-line", webdav: "ri-global-line", local: "ri-folder-3-line" };
+const reportActions = {
+  preview: { label: "同步预览", icon: "ri-eye-line" },
+  verify: { label: "完整校验", icon: "ri-file-search-line" },
+  repair: { label: "修复共享索引", icon: "ri-database-2-line" },
+};
 
 export function headerActions() {
   return `<ui-button id="add-sync-project" variant="primary"><i slot="icon" class="ri-add-line" aria-hidden="true"></i>添加项目</ui-button>`;
@@ -27,28 +34,27 @@ export function render() {
               <i class="ri-arrow-right-s-line project-card__chevron" aria-hidden="true"></i>
             </ui-button></h3>
           </header>
-          <p class="project-card__path"><i class="ri-folder-3-line" aria-hidden="true"></i><span data-field="path"></span></p>
+          <ui-button class="project-card__path" variant="ghost" size="sm" data-action="open-folder">
+            <i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i><span data-field="path"></span>
+          </ui-button>
           <div class="project-card__status">
-            <p class="project-card__time"><i class="ri-time-line" aria-hidden="true"></i><span data-field="status"></span></p>
+            <ui-button class="project-card__sync-info" variant="ghost" size="sm" data-action="refresh-status">
+              <i slot="icon" data-field="status-icon" aria-hidden="true"></i>
+              <span class="project-card__sync-info-text">
+                <span data-field="status-label"></span>
+                <span class="project-card__time" data-field="status"></span>
+              </span>
+            </ui-button>
             <p data-field="error" class="is-error" hidden></p>
-            <ul class="sync-metrics" data-field="metrics" aria-label="上次同步统计" role="list" hidden></ul>
           </div>
           <footer class="project-card__actions">
             <div class="project-card__primary-actions">
-              <ui-split-button variant="primary" size="sm" data-action="sync" menu-label="选择同步入口或预览"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>立即同步</ui-split-button>
+              <ui-split-button variant="primary" size="sm" data-action="sync" menu-label="选择同步入口"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>立即同步</ui-split-button>
             </div>
             <div class="project-card__secondary-actions">
-              <ui-button variant="ghost" size="sm" data-action="log"><i slot="icon" class="ri-file-list-3-line" aria-hidden="true"></i>日志</ui-button>
-              <ui-button variant="ghost" size="sm" data-action="edit"><i slot="icon" class="ri-pencil-line" aria-hidden="true"></i>编辑</ui-button>
+              <ui-button variant="ghost" size="sm" data-action="more"><i slot="icon" class="ri-more-2-line" aria-hidden="true"></i>更多操作</ui-button>
             </div>
           </footer>
-          <div class="project-card__outcome" data-field="outcome">
-            <ui-icon-button size="sm" data-action="refresh-status" title="刷新同步状态"><i class="ri-refresh-line" aria-hidden="true"></i></ui-icon-button>
-            <div class="project-card__outcome-message" role="status">
-              <i data-field="outcome-icon" aria-hidden="true"></i>
-              <div><span data-field="outcome-label"></span><small data-field="outcome-detail" hidden></small></div>
-            </div>
-          </div>
         </div>
       </ui-panel>
     </template>`;
@@ -57,7 +63,7 @@ export function render() {
 function protocols(project) {
   const [first] = project.endpoints;
   if (!first) return "未配置远端路径";
-  const label = protocolLabel(first.kind);
+  const label = protocolLabels[first.kind];
   return project.endpoints.length > 1 ? `首选 ${label} · ${project.endpoints.length} 条远端路径` : label;
 }
 
@@ -80,6 +86,7 @@ export function bindEvents() {
   }
 
   function draw() {
+    if (projectMenu && UiContextMenu.current === projectMenu) UiContextMenu.close();
     const focused = document.activeElement?.closest("[data-action]");
     const focusProject = focused?.closest("[data-project]")?.dataset.project;
     const cards = document.createDocumentFragment();
@@ -92,51 +99,36 @@ export function bindEvents() {
       field("name").textContent = project.name;
       field("protocol").textContent = protocols(project);
       field("path").textContent = project.localPath;
-      field("path").title = project.localPath;
+      button("open-folder").title = `打开本地文件夹\n${project.localPath}`;
       const active = project.running || busy.has(project.id);
       const split = button("sync");
-      split.items = [
-        ...project.endpoints.map((entry) => ({
-          value: entry.id,
-          label: `${entry.name || protocolLabel(entry.kind)} · ${entry.address}`,
-          icon: entry.kind === "smb" ? "ri-server-line" : "ri-global-line",
-        })),
-        { value: "preview", label: "同步预览", icon: "ri-eye-line" },
-      ];
+      split.items = project.endpoints.map((entry) => ({
+        value: entry.id,
+        label: `${entry.name || protocolLabels[entry.kind]} · ${entry.address}`,
+        icon: protocolIcons[entry.kind],
+      }));
       split.addEventListener("activate", () => runProject(project));
-      split.addEventListener("select", ({ detail }) => runProject(project, detail.value === "preview"
-        ? { preview: true }
-        : { endpointId: detail.value }));
-      const outcome = active
-        ? { label: busy.get(project.id) ?? (project.checkingStatus ? "正在检查目录…" : "正在同步…"), icon: "ri-loader-4-line", tone: "info" }
-        : project.fileStatus
-          ? fileStatusOutcome(project.fileStatus)
-          : syncOutcome(project.lastReport, !!project.lastError);
-      const outcomePanel = field("outcome");
-      outcomePanel.dataset.tone = outcome.tone;
-      field("outcome-icon").className = outcome.icon;
-      field("outcome-label").textContent = outcome.label;
-      if (!active && project.fileStatus) {
-        const { checkedAt, metadataOnly, error } = project.fileStatus;
-        const detail = field("outcome-detail");
-        detail.textContent = error || `${metadataOnly ? "目录检查" : "内容核对"} · ${formatSyncDate(checkedAt)}`;
-        detail.title = error || "";
-        detail.hidden = false;
-      } else if (!active && project.lastAttempt) {
-        field("outcome-detail").textContent = "上次同步结果";
-        field("outcome-detail").hidden = false;
-      }
+      split.addEventListener("select", ({ detail }) => runProject(project, { endpointId: detail.value }));
+      const outcome = projectStatusOutcome(project, busy.get(project.id));
+      button("refresh-status").title = active ? outcome.label : `点击刷新状态\n${outcome.action}`;
+      split.dataset.syncHint = `${outcome.label}\n${outcome.action}`;
+      const statusIcon = field("status-icon");
+      statusIcon.className = outcome.icon;
+      statusIcon.dataset.tone = outcome.tone;
+      field("status-label").textContent = outcome.label;
       const schedule = project.intervalMinutes ? `每 ${project.intervalMinutes} 分钟` : "手动同步";
       field("status").textContent = !active && project.lastAttempt
         ? `上次同步 · ${formatSyncDate(project.lastAttempt)} · ${schedule}`
         : schedule;
-      if (!active && project.lastError) {
-        field("error").textContent = project.lastError;
+      const error = project.fileStatus?.error || project.lastError;
+      if (!active && error) {
+        field("error").textContent = error;
         field("error").hidden = false;
-      } else if (!active && project.lastReport) {
-        renderMetricTags(field("metrics"), project.lastReport);
+      } else if (!active && project.lastReport?.indexWarning) {
+        field("error").textContent = `共享索引提示 · ${project.lastReport.indexWarning}`;
+        field("error").hidden = false;
       }
-      for (const action of ["sync", "edit", "open", "refresh-status"]) {
+      for (const action of ["sync", "open", "refresh-status"]) {
         const control = button(action);
         control.toggleAttribute("disabled", active);
       }
@@ -150,6 +142,13 @@ export function bindEvents() {
       cards.append(empty);
     }
     grid.replaceChildren(cards);
+    for (const split of grid.querySelectorAll("[data-sync-hint]")) {
+      split.querySelector(".ui-split-button__main button").title = split.dataset.syncHint;
+    }
+    for (const trigger of grid.querySelectorAll('[data-action="more"] button')) {
+      trigger.setAttribute("aria-haspopup", "menu");
+      trigger.setAttribute("aria-expanded", "false");
+    }
     if (focusProject) {
       grid.querySelector(`[data-project="${CSS.escape(focusProject)}"] [data-action="${CSS.escape(focused.dataset.action)}"]`)?.focus();
     }
@@ -165,17 +164,17 @@ export function bindEvents() {
     }
   }
 
-  async function runProject(project, { preview = false, endpointId = null, showPreview = preview } = {}) {
+  async function runProject(project, { preview = false, endpointId = null, operation, showPreview = preview } = {}) {
     const { id } = project;
     if (project.running || busy.has(id)) return;
     const attempt = Math.floor(Date.now() / 1000);
-    busy.set(id, showPreview ? "正在生成预览…" : preview ? "正在核对文件…" : "正在同步…");
+    busy.set(id, operation === "repair" ? "正在修复共享索引…" : preview ? "正在检查…" : "正在同步…");
     message("");
     draw();
     let report;
     let error;
     try {
-      report = await invoke("run_sync_project", { id, preview, endpointId });
+      report = await invoke("run_sync_project", { id, preview, endpointId, operation });
     } catch (err) {
       error = String(err) || "同步失败";
     } finally {
@@ -184,18 +183,30 @@ export function bindEvents() {
     if (!preview) notifySyncOutcome(project.name, report, !!error);
     if (grid.isConnected) {
       if (showPreview) {
-        openSyncReport(project, { preview, report, error, attempt });
+        openSyncReport(project, { preview, report, error, attempt, title: reportActions[operation]?.label });
+      } else if (!preview && report?.localMissing?.length) {
+        offerMissingFiles(project, report);
       } else if (preview && error) {
         message(error);
-      } else if (!preview) {
-        const current = projects.find((item) => item.id === id);
-        if (current) {
-          Object.assign(current, { running: false, lastAttempt: attempt, lastReport: report, lastError: error, fileStatus: null });
-        }
+      } else if (preview && report?.indexWarning) {
+        message(`共享索引不可用 · ${report.indexWarning}`);
       }
-      draw();
+      if (preview) draw();
       refresh();
     }
+  }
+
+  function offerMissingFiles(project, report) {
+    openMissingFiles(project, report, async (action, files) => {
+      if (busy.has(project.id)) throw new Error("项目正在执行，请稍后重试");
+      busy.set(project.id, "正在处理缺失文件…");
+      try {
+        return await invoke("resolve_sync_missing", { id: project.id, endpointId: report.endpointId, files, action });
+      } finally {
+        busy.delete(project.id);
+        if (grid.isConnected) refresh();
+      }
+    });
   }
 
   async function pinProject(project) {
@@ -276,22 +287,22 @@ export function bindEvents() {
     });
   }
 
-  function openProjectMenu(event) {
+  function openTitleMenu(event) {
     const title = event.target.closest('[data-action="open"]');
     if (!title) return;
     const project = projects.find(({ id }) => id === title.closest("[data-project]")?.dataset.project);
     if (!project) return;
     event.preventDefault();
+    const position = event.type === "contextmenu" ? { x: event.clientX, y: event.clientY } : undefined;
+    openProjectMenu(title, project, position);
+  }
+
+  function openProjectMenu(button, project, position) {
+    const trigger = button.querySelector("button");
     const disabled = project.running || busy.has(project.id);
-    projectMenu = UiContextMenu.open({
-      ...(event.type === "keydown"
-        ? { anchor: title, placement: "bottom-start" }
-        : { x: event.clientX, y: event.clientY }),
+    const menu = UiContextMenu.open({
+      ...(position ?? { anchor: trigger, placement: "auto" }),
       keyboardNavigation: true,
-      focusIndex: 0,
-      onClose: () => {
-        if (title.isConnected && !title.disabled) title.focus({ preventScroll: true });
-      },
       items: [
         { label: "打开本地文件夹", icon: "ri-folder-open-line", onClick: () => openLocalFolder(project) },
         { label: "编辑项目", icon: "ri-pencil-line", disabled, onClick: () => navigate("project", { project }) },
@@ -301,9 +312,30 @@ export function bindEvents() {
           onClick: () => pinProject(project),
         },
         { divider: true },
+        { label: "日志", icon: "ri-file-list-3-line", onClick: () => openSyncHistory(project) },
+        ...(project.lastReport?.localMissing?.length ? [{
+          label: "处理缺失文件",
+          icon: "ri-file-warning-line",
+          disabled,
+          onClick: () => offerMissingFiles(project, project.lastReport),
+        }] : []),
+        ...Object.entries(reportActions).map(([operation, item]) => ({
+          ...item,
+          disabled,
+          onClick: () => runProject(project, { preview: true, operation }),
+        })),
+        { divider: true },
         { label: "删除项目", icon: "ri-delete-bin-line", danger: true, disabled, onClick: () => confirmDelete(project) },
       ],
+      onClose() {
+        trigger.setAttribute("aria-expanded", "false");
+        trigger.removeAttribute("aria-controls");
+        if (trigger.isConnected && menu.contains(document.activeElement)) trigger.focus();
+      },
     });
+    projectMenu = menu;
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", menu.id);
   }
 
   if (!tauri()) {
@@ -313,9 +345,9 @@ export function bindEvents() {
     return;
   }
   add.addEventListener("click", () => navigate("project"));
-  grid.addEventListener("contextmenu", openProjectMenu);
+  grid.addEventListener("contextmenu", openTitleMenu);
   grid.addEventListener("keydown", (event) => {
-    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openProjectMenu(event);
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openTitleMenu(event);
   });
   grid.addEventListener("click", (event) => {
     const button = event.target.closest("[data-action]");
@@ -323,9 +355,10 @@ export function bindEvents() {
     const project = projects.find(({ id }) => id === button.closest("[data-project]")?.dataset.project);
     if (!project) return;
     const action = button.dataset.action;
+    if (action === "open-folder") { openLocalFolder(project); return; }
+    if (action === "open") { navigate("project", { project }); return; }
     if (action === "refresh-status") { runProject(project, { preview: true, showPreview: false }); return; }
-    if (action === "edit" || action === "open") { navigate("project", { project }); return; }
-    if (action === "log") openSyncHistory(project);
+    if (action === "more") openProjectMenu(button, project);
   });
   tauri().event.listen("sync-projects-changed", refresh).then((stop) => {
     if (!grid.isConnected) stop();

@@ -6,23 +6,39 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{mpsc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use uuid::Uuid;
 
+use super::index::{FileRecord, SharedIndex};
+use super::state::{HashCache, ProjectState};
 use super::status::Snapshot;
 use super::{folder::Folder, webdav::WebDav, Endpoint, Project, RemoteKind};
 
 const CONTROL: &str = ".gogosync";
+const TRASH: &str = ".gogosync/trash";
 const MARKER: &str = ".gogosync/project.json";
 const LOCK: &str = ".gogosync/run-lock";
 static PROBES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct FileEntry {
     pub tag: Option<String>,
     pub size: Option<u64>,
-    pub modified: Option<SystemTime>,
+    pub modified: Option<i128>,
     pub remote_modified: Option<String>,
+    #[serde(default)]
+    pub identity: Option<String>,
+}
+
+impl FileEntry {
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        if self.tag.is_some() || other.tag.is_some() {
+            return self.tag.is_some() && self.tag == other.tag;
+        }
+        self.size.is_some()
+            && (self.modified.is_some() || self.remote_modified.is_some())
+            && self == other
+    }
 }
 
 #[derive(Clone)]
@@ -36,14 +52,51 @@ pub struct Version {
 pub struct Report {
     pub protocol: &'static str,
     pub endpoint: String,
+    pub endpoint_id: String,
     pub uploaded: usize,
     pub downloaded: usize,
     pub conflicts: usize,
     pub skipped: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub deleted: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_missing: Vec<MissingFile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolution_errors: Vec<ResolutionError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trash_path: Option<String>,
     pub items: Vec<Item>,
     pub fallback: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_warning: Option<String>,
     #[serde(skip)]
     pub(super) snapshot: Option<Snapshot>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingFile {
+    path: String,
+    hash: String,
+    #[serde(default)]
+    can_delete: bool,
+}
+
+#[derive(Serialize)]
+pub struct ResolutionError {
+    path: String,
+    error: String,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MissingAction {
+    Restore,
+    Delete,
 }
 
 #[derive(Serialize)]
@@ -89,22 +142,22 @@ impl LocalMarker {
     }
 }
 
-enum Remote {
-    Smb(Folder),
+pub(super) enum Remote {
+    Filesystem(Folder, RemoteKind),
     Dav(WebDav),
 }
 
 impl Remote {
     fn label(&self) -> &'static str {
         match self {
-            Self::Smb(_) => "SMB",
+            Self::Filesystem(_, kind) => kind.label(),
             Self::Dav(_) => "WebDAV",
         }
     }
 
     fn marker(&self) -> Result<Option<Uuid>> {
         let reader = match self {
-            Self::Smb(root) => root.read(MARKER)?,
+            Self::Filesystem(root, _) => root.read(MARKER)?,
             Self::Dav(dav) => dav.marker(MARKER)?,
         };
         reader
@@ -115,21 +168,21 @@ impl Remote {
 
     fn scan(&self) -> Result<BTreeMap<String, FileEntry>> {
         match self {
-            Self::Smb(root) => root.scan(),
+            Self::Filesystem(root, _) => root.scan(),
             Self::Dav(dav) => dav.scan(),
         }
     }
 
-    fn read(&self, path: &str) -> Result<Option<(Box<dyn Read>, Option<String>)>> {
+    pub(super) fn read(&self, path: &str) -> Result<Option<(Box<dyn Read>, Option<String>)>> {
         Ok(match self {
-            Self::Smb(root) => root.read(path)?.map(|file| (file, None)),
+            Self::Filesystem(root, _) => root.read(path)?.map(|file| (file, None)),
             Self::Dav(dav) => dav
                 .get(path)?
                 .map(|(file, tag)| (Box::new(file) as Box<dyn Read>, tag)),
         })
     }
 
-    fn write(
+    pub(super) fn write(
         &self,
         path: &str,
         file: File,
@@ -137,15 +190,88 @@ impl Remote {
         folders: &mut BTreeSet<String>,
     ) -> Result<()> {
         match self {
-            Self::Smb(root) => root.write(path, file, version),
+            Self::Filesystem(root, _) => root.write(path, file, version),
             Self::Dav(dav) => dav.write(path, file, version, folders),
+        }
+    }
+
+    pub(super) fn control_files(&self) -> Result<BTreeMap<String, FileEntry>> {
+        match self {
+            Self::Filesystem(root, _) => root.control_files(CONTROL),
+            Self::Dav(dav) => dav.control_files(CONTROL),
+        }
+    }
+
+    fn trash_batches(&self) -> Result<BTreeMap<String, FileEntry>> {
+        match self {
+            Self::Filesystem(root, _) => root.control_directories(TRASH),
+            Self::Dav(dav) => dav.trash_batches(CONTROL, TRASH),
+        }
+    }
+
+    fn purge_trash_batch(&self, batch: &str) -> Result<()> {
+        let key = format!("{TRASH}/{batch}");
+        match self {
+            Self::Filesystem(root, _) => root.purge_control_directory(&key),
+            Self::Dav(dav) => dav.purge_control_directory(&key),
+        }
+    }
+
+    pub(super) fn remove_control_file(&self, path: &str, tag: Option<&str>) -> Result<()> {
+        match self {
+            Self::Filesystem(root, _) => root.remove_file(path),
+            Self::Dav(dav) => dav.remove_file(path, tag),
+        }
+    }
+
+    pub(super) fn publish_head(
+        &self,
+        key: &str,
+        file: File,
+        expected: Option<&Version>,
+        folders: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        match self {
+            Self::Dav(dav) if expected.is_some_and(|version| version.tag.is_none()) => {
+                dav.replace_index_head(key, file, folders)
+            }
+            _ => self.write(key, file, expected, folders),
+        }
+    }
+
+    fn inspect(&self, key: &str, keep: bool) -> Result<Inspection> {
+        match self {
+            Self::Filesystem(folder, _) => inspect_folder(folder, key, keep),
+            Self::Dav(dav) => {
+                let (response, tag) = dav.get(key)?.context("远端文件在扫描后移除")?;
+                let attributes = WebDav::response_attributes(&response, tag.clone());
+                let (hash, staged) = hash_file(Box::new(response), keep)?;
+                Ok(Inspection {
+                    version: Version { hash, tag },
+                    attributes: Some(attributes),
+                    staged,
+                })
+            }
+        }
+    }
+
+    fn move_to_trash(
+        &self,
+        key: &str,
+        target: &str,
+        version: &Version,
+        folders: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        match self {
+            Self::Filesystem(root, _) => root.move_to_trash(key, target, version),
+            Self::Dav(dav) => dav.move_to_trash(key, target, version, folders),
         }
     }
 
     fn init_marker(&self) -> Result<Uuid> {
         let id = Uuid::new_v4();
         match self {
-            Self::Smb(root) => root.mkdir(CONTROL)?,
+            Self::Filesystem(root, _) => root.mkdir(CONTROL)?,
             Self::Dav(dav) => dav.mkdir(CONTROL)?,
         }
         let mut file = tempfile::tempfile()?;
@@ -168,7 +294,7 @@ impl Remote {
 
     fn lock(&self) -> Result<RemoteLock<'_>> {
         match self {
-            Self::Smb(root) => root.try_lock(LOCK)?,
+            Self::Filesystem(root, _) => root.try_lock(LOCK)?,
             Self::Dav(dav) => dav.try_lock(LOCK)?,
         }
         Ok(RemoteLock {
@@ -192,7 +318,7 @@ impl RemoteLock<'_> {
 
     fn unlock(&self) -> Result<()> {
         match self.remote {
-            Remote::Smb(root) => root.unlock(LOCK),
+            Remote::Filesystem(root, _) => root.unlock(LOCK),
             Remote::Dav(dav) => dav.unlock(LOCK),
         }
     }
@@ -215,7 +341,11 @@ fn read_marker<T: serde::de::DeserializeOwned>(reader: Box<dyn Read>) -> Result<
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn probe_smb(local: Option<&Path>, path: &str) -> Result<(Remote, Option<Uuid>)> {
+fn probe_folder(
+    local: Option<&Path>,
+    path: &str,
+    kind: RemoteKind,
+) -> Result<(Remote, Option<Uuid>)> {
     let mut probes = PROBES.lock().map_err(|_| anyhow!("SMB 连接状态不可用"))?;
     if !probes.insert(path.to_owned()) {
         bail!("SMB 连接仍在等待系统响应");
@@ -228,18 +358,18 @@ fn probe_smb(local: Option<&Path>, path: &str) -> Result<(Remote, Option<Uuid>)>
         .name("gogosync-smb-probe".into())
         .spawn(move || {
             let result = (|| {
-                let root =
-                    fs::canonicalize(&address).context("SMB 目录不可访问，请先在系统里连接共享")?;
+                let root = fs::canonicalize(&address)
+                    .with_context(|| format!("{}目录不可访问", kind.label()))?;
                 if !root.is_dir() {
-                    bail!("SMB 路径需要指向共享目录");
+                    bail!("远端路径需要指向目录");
                 }
                 if local
                     .as_ref()
                     .is_some_and(|local| root.starts_with(local) || local.starts_with(&root))
                 {
-                    bail!("本地目录与 SMB 目录不能重叠");
+                    bail!("本地目录与远端目录不能重叠");
                 }
-                let remote = Remote::Smb(Folder(root));
+                let remote = Remote::Filesystem(Folder(root), kind);
                 let id = remote.marker()?;
                 Ok((remote, id))
             })();
@@ -264,7 +394,11 @@ fn probe(
     password: Option<String>,
 ) -> Result<(Remote, Option<Uuid>)> {
     match endpoint.kind {
-        RemoteKind::Smb => probe_smb(local.map(|folder| folder.0.as_path()), &endpoint.address),
+        RemoteKind::Smb | RemoteKind::Local => probe_folder(
+            local.map(|folder| folder.0.as_path()),
+            &endpoint.address,
+            endpoint.kind,
+        ),
         RemoteKind::WebDav => {
             let dav = WebDav::new(&endpoint.address, endpoint.username.clone(), password)?;
             let remote = Remote::Dav(dav);
@@ -392,15 +526,23 @@ pub(super) fn scan_status(
     project: &Project,
     local: &Folder,
     password: impl Fn(&Endpoint) -> Result<Option<String>>,
+    state: &ProjectState,
 ) -> Result<Snapshot> {
     let (remote, endpoint, _) = select(project, local, None, password)?;
     let local_files = local.scan()?;
     let remote_files = remote.scan()?;
     check_case(&local_files.keys().chain(remote_files.keys()).collect())?;
+    let shared = SharedIndex::load(
+        &remote,
+        project.remote_id.context("项目尚未验证")?,
+        state,
+        false,
+    )?;
     Ok(Snapshot {
         endpoint_id: endpoint.id.clone(),
         local: local_files,
         remote: remote_files,
+        shared_change: shared.differs_from(&state.baseline()?),
     })
 }
 
@@ -425,24 +567,43 @@ fn compare(local: Option<&Version>, remote: Option<&Version>, base: Option<&Vers
     }
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RunMode {
+    Preview,
+    Verify,
+    Sync,
+    Repair,
+}
+
+impl RunMode {
+    pub(super) fn transfers(self) -> bool {
+        self == Self::Sync
+    }
+    fn full(self) -> bool {
+        matches!(self, Self::Verify | Self::Repair)
+    }
+}
+
 pub(super) fn run(
     project: &Project,
     chosen: Option<&str>,
     password: impl Fn(&Endpoint) -> Result<Option<String>>,
-    baseline: &BTreeMap<String, Version>,
-    preview: bool,
-    mut record: impl FnMut(&str, &Version) -> Result<()>,
+    state: &ProjectState,
+    mode: RunMode,
 ) -> Result<Report> {
     let local = local_path(&project.local_path)?;
     let (remote, endpoint, fallback) = select(project, &local, chosen, password)?;
+    let remote_scope = format!("remote:{}", endpoint.id);
     let cache_prefix = format!("{}:", endpoint.id);
+    let baseline = state.baseline()?;
     // ETags are only comparable within the same access path. Keep raw tags for conditional writes.
-    let mut record = |path: &str, version: &Version| {
+    let record = |path: &str, version: &Version| {
         let tag = version
             .tag
             .as_ref()
             .map(|tag| format!("{cache_prefix}{tag}"));
-        record(
+        state.record(
             path,
             &Version {
                 hash: version.hash.clone(),
@@ -450,9 +611,19 @@ pub(super) fn run(
             },
         )
     };
-    let lock = if preview { None } else { Some(remote.lock()?) };
-    let local_files = local.scan()?;
-    let remote_files = remote.scan()?;
+    let publish = mode.transfers() || mode == RunMode::Repair;
+    let lock = if publish { Some(remote.lock()?) } else { None };
+    let project_id = project.remote_id.context("项目尚未验证")?;
+    let shared = SharedIndex::load(&remote, project_id, state, mode == RunMode::Repair);
+    let revision = shared
+        .as_ref()
+        .ok()
+        .and_then(SharedIndex::revision)
+        .map(|id| id.to_string());
+    let revision_key = format!("cache-revision:{remote_scope}");
+    let new_revision = revision.is_some() && revision != state.get(&revision_key)?;
+    let mut local_files = local.scan()?;
+    let mut remote_files = remote.scan()?;
     let paths = local_files
         .keys()
         .chain(remote_files.keys())
@@ -462,65 +633,140 @@ pub(super) fn run(
     let mut report = Report {
         protocol: remote.label(),
         endpoint: endpoint.address.clone(),
+        endpoint_id: endpoint.id.clone(),
         fallback,
         ..Report::default()
     };
+    let local_cache = state.cache("local")?;
+    let remote_cache = state.cache(&remote_scope)?;
+    let mut observed_local = HashCache::new();
+    let mut observed_remote = HashCache::new();
+    let mut manifest = BTreeMap::new();
     for key in paths {
         let base = baseline.get(key);
-        let local_version = if local_files.contains_key(key) {
-            Some(Version {
-                hash: sha256(local.read(key)?.context("本地文件在扫描后移除")?)?,
-                tag: None,
-            })
-        } else {
-            None
+        let local_version = inspected(
+            key,
+            local_files.get(key),
+            &local_cache,
+            &mut observed_local,
+            mode,
+            || inspect_folder(&local, key, false),
+        )?
+        .map(|result| result.version);
+        let keep = mode.transfers()
+            && match (&local_version, base) {
+                (None, None) => true,
+                (Some(local), Some(base)) => local.hash == base.hash,
+                _ => false,
+            };
+        let shared_disagrees = |version: &Version| {
+            new_revision
+                && shared
+                    .as_ref()
+                    .is_ok_and(|index| index.disagrees_with(key, &version.hash))
         };
-        let remote_version = if let Some(entry) = remote_files.get(key) {
-            match base {
-                Some(base)
-                    if entry.tag.is_some()
-                        && base
+        let recheck_remote = remote_cache
+            .get(key)
+            .is_some_and(|(_, version)| shared_disagrees(version));
+        let mut remote_inspection = inspected(
+            key,
+            remote_files.get(key),
+            &remote_cache,
+            &mut observed_remote,
+            if recheck_remote {
+                RunMode::Verify
+            } else {
+                mode
+            },
+            || {
+                if !mode.full() {
+                    if let (Some(base), Some(entry)) = (
+                        base.filter(|version| !shared_disagrees(version)),
+                        remote_files.get(key),
+                    ) {
+                        let tag = base
                             .tag
                             .as_deref()
-                            .and_then(|tag| tag.strip_prefix(&cache_prefix))
-                            == entry.tag.as_deref() =>
-                {
-                    Some(Version {
-                        hash: base.hash.clone(),
-                        tag: entry.tag.clone(),
-                    })
+                            .and_then(|tag| tag.strip_prefix(&cache_prefix));
+                        if tag.is_some() && tag == entry.tag.as_deref() {
+                            return Ok(Inspection {
+                                version: Version {
+                                    hash: base.hash.clone(),
+                                    tag: entry.tag.clone(),
+                                },
+                                attributes: Some(entry.clone()),
+                                staged: None,
+                            });
+                        }
+                    }
                 }
-                _ => Some(remote_version(&remote, key)?),
+                remote.inspect(key, keep)
+            },
+        )?;
+        let remote_version = remote_inspection.as_ref().map(|result| &result.version);
+        if publish {
+            if let Some(version) = remote_version {
+                manifest.insert(
+                    key.clone(),
+                    FileRecord {
+                        hash: version.hash.clone(),
+                        size: remote_inspection
+                            .as_ref()
+                            .and_then(|result| result.attributes.as_ref())
+                            .and_then(|entry| entry.size),
+                    },
+                );
             }
-        } else {
-            None
-        };
-        let action = compare(local_version.as_ref(), remote_version.as_ref(), base);
+        }
+        let action = compare(local_version.as_ref(), remote_version, base);
         let name = match action {
             Action::Equal => {
-                if !preview {
-                    record(key, remote_version.as_ref().context("缺少远端版本")?)?;
+                if mode.transfers() {
+                    record(key, remote_version.context("缺少远端版本")?)?;
                 }
                 continue;
             }
             Action::Upload => {
-                if !preview {
+                if mode.transfers() {
                     let source = local.read(key)?.context("上传前本地文件已移除")?;
                     let version = local_version.as_ref().context("缺少本地版本")?;
                     let file = stage(source, version, key)?;
-                    remote.write(key, file, remote_version.as_ref(), &mut folders)?;
-                    let saved = remote_version_after_write(&remote, key, version)?;
-                    record(key, &saved)?;
+                    let size = file.metadata()?.len();
+                    remote.write(key, file, remote_version, &mut folders)?;
+                    let saved = remote.inspect(key, false)?;
+                    if saved.version.hash != version.hash {
+                        bail!("上传后的远端文件验证失败：{key}");
+                    }
+                    manifest.insert(
+                        key.clone(),
+                        FileRecord {
+                            hash: saved.version.hash.clone(),
+                            size: Some(size),
+                        },
+                    );
+                    remember(key, &mut observed_remote, &saved);
+                    record(key, &saved.version)?;
                 }
                 report.uploaded += 1;
                 "upload"
             }
             Action::Download => {
-                if !preview {
-                    let (source, _) = remote.read(key)?.context("下载前 NAS 文件已移除")?;
-                    let version = remote_version.as_ref().context("缺少远端版本")?;
-                    let file = stage(source, version, key)?;
+                if mode.transfers() {
+                    let inspection = remote_inspection.as_mut().context("缺少远端版本")?;
+                    let version = &inspection.version;
+                    let file = match inspection.staged.take() {
+                        Some(file) => file,
+                        None => {
+                            let (source, _) = remote.read(key)?.context("下载前远端文件已移除")?;
+                            stage(source, version, key)?
+                        }
+                    };
                     local.write(key, file, local_version.as_ref())?;
+                    let saved = inspect_folder(&local, key, false)?;
+                    if saved.version.hash != version.hash {
+                        bail!("下载后的本地文件验证失败：{key}");
+                    }
+                    remember(key, &mut observed_local, &saved);
                     record(key, version)?;
                 }
                 report.downloaded += 1;
@@ -532,6 +778,14 @@ pub(super) fn run(
             }
             Action::Missing => {
                 report.skipped += 1;
+                if let (None, Some(version), Some(base)) = (&local_version, remote_version, base) {
+                    report.local_missing.push(MissingFile {
+                        path: key.clone(),
+                        hash: version.hash.clone(),
+                        can_delete: base.hash == version.hash
+                            && (!matches!(remote, Remote::Dav(_)) || version.tag.is_some()),
+                    });
+                }
                 "missing"
             }
         };
@@ -540,34 +794,276 @@ pub(super) fn run(
             action: name,
         });
     }
+    // Persist only attributes that were paired with an observed hash.
+    state.save_cache("local", &local_cache, &observed_local)?;
+    state.save_cache(&remote_scope, &remote_cache, &observed_remote)?;
+    if let Some(revision) = &revision {
+        state.put(&revision_key, revision)?;
+    }
+    let index_result = shared.and_then(|index| {
+        if publish {
+            index.publish(&remote, project_id, state, manifest)
+        } else {
+            Ok(None)
+        }
+    });
+    report.index_warning = match index_result {
+        Ok(warning) => warning,
+        Err(error) if mode == RunMode::Repair => return Err(error.context("无法修复共享索引")),
+        Err(error) => Some(format!("{error:#}")),
+    };
     if let Some(lock) = lock {
         lock.release()
             .context("文件同步已结束，NAS 同步锁释放失败")?;
     }
-    if preview {
-        report.snapshot = Some(Snapshot {
-            endpoint_id: endpoint.id.clone(),
-            local: local_files,
-            remote: remote_files,
-        });
+    if mode.transfers() {
+        state.reset_observations()?;
+        for item in &report.items {
+            let (listing, observed) = match item.action {
+                "upload" => (&mut remote_files, &observed_remote),
+                "download" => (&mut local_files, &observed_local),
+                _ => continue,
+            };
+            if let Some((attributes, _)) = observed.get(&item.path) {
+                listing.insert(item.path.clone(), attributes.clone());
+            }
+        }
+    }
+    let snapshot = Snapshot {
+        endpoint_id: endpoint.id.clone(),
+        local: local_files,
+        remote: remote_files,
+        shared_change: false,
+    };
+    state.set_observation(&snapshot)?;
+    if !mode.transfers() {
+        report.snapshot = Some(snapshot);
     }
     Ok(report)
 }
 
-fn remote_version(remote: &Remote, key: &str) -> Result<Version> {
-    let (reader, tag) = remote.read(key)?.context("远端文件在扫描后移除")?;
-    Ok(Version {
-        hash: sha256(reader)?,
-        tag,
+pub(super) fn resolve_missing(
+    project: &Project,
+    endpoint_id: &str,
+    password: impl Fn(&Endpoint) -> Result<Option<String>>,
+    state: &ProjectState,
+    files: &[MissingFile],
+    action: MissingAction,
+) -> Result<Report> {
+    let paths = files.iter().map(|file| &file.path).collect::<BTreeSet<_>>();
+    if paths.is_empty() || paths.len() != files.len() {
+        bail!("请选择要处理的文件，路径不能重复");
+    }
+    for path in &paths {
+        for part in path.split('/') {
+            validate_segment(part)?;
+            if is_internal(part) {
+                bail!("无法处理内部路径：{path}");
+            }
+        }
+    }
+    check_case(&paths)?;
+
+    let local = local_path(&project.local_path)?;
+    let (remote, endpoint, _) = select(project, &local, Some(endpoint_id), password)?;
+    let lock = remote.lock()?;
+    let project_id = project.remote_id.context("项目尚未验证")?;
+    let baseline = state.baseline()?;
+    let trash = format!("{TRASH}/{}-{}", super::now(), Uuid::new_v4());
+    let mut folders = BTreeSet::new();
+    let mut removed = Vec::new();
+    let mut report = Report {
+        protocol: remote.label(),
+        endpoint: endpoint.address.clone(),
+        endpoint_id: endpoint.id.clone(),
+        ..Report::default()
+    };
+    for requested in files {
+        let path = requested.path.as_str();
+        let change = (|| {
+            let base = baseline
+                .get(path)
+                .context("此文件已不在同步基线中，请重新同步")?;
+            if local.read(path)?.is_some() {
+                bail!("本地文件已存在，请重新同步后处理");
+            }
+            if action == MissingAction::Delete && base.hash != requested.hash {
+                bail!("远端文件已改动，可以下载回来");
+            }
+            let mut current = remote.inspect(path, action == MissingAction::Restore)?;
+            if current.version.hash != requested.hash {
+                bail!("远端文件已变化，请重新同步后处理");
+            }
+            match action {
+                MissingAction::Restore => {
+                    let file = current.staged.take().context("缺少已核对的下载文件")?;
+                    local.write(path, file, None)?;
+                    report.downloaded += 1;
+                    report.items.push(Item {
+                        path: path.into(),
+                        action: "download",
+                    });
+                    let tag = current
+                        .version
+                        .tag
+                        .map(|tag| format!("{}:{tag}", endpoint.id));
+                    state.record(
+                        path,
+                        &Version {
+                            hash: current.version.hash,
+                            tag,
+                        },
+                    )?;
+                }
+                MissingAction::Delete => {
+                    if local.read(path)?.is_some() {
+                        bail!("本地文件已重新出现，请重新同步后处理");
+                    }
+                    remote.move_to_trash(
+                        path,
+                        &format!("{trash}/{path}"),
+                        &current.version,
+                        &mut folders,
+                    )?;
+                    removed.push(path.into());
+                    report.deleted += 1;
+                    report.items.push(Item {
+                        path: path.into(),
+                        action: "delete_remote",
+                    });
+                    state.forget(path)?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = change {
+            report.skipped += 1;
+            report.resolution_errors.push(ResolutionError {
+                path: path.into(),
+                error: format!("{error:#}"),
+            });
+        }
+    }
+    if !removed.is_empty() {
+        report.trash_path = Some(trash);
+        report.index_warning = match SharedIndex::load(&remote, project_id, state, false)
+            .and_then(|index| index.publish_removals(&remote, project_id, state, &removed))
+        {
+            Ok(warning) => warning,
+            Err(error) => Some(format!("{error:#}")),
+        };
+    }
+    if report.deleted > 0 || report.downloaded > 0 {
+        state.reset_observations()?;
+    }
+    lock.release()?;
+    Ok(report)
+}
+
+pub(super) fn cleanup_trash(
+    project: &Project,
+    local: &Folder,
+    password: impl Fn(&Endpoint) -> Result<Option<String>>,
+    cutoff: i64,
+    still_enabled: impl Fn() -> Result<bool>,
+) -> Result<()> {
+    let (remote, _, _) = select(project, local, None, password)?;
+    let expired = |batch: &str, entry: &FileEntry| {
+        super::trash::batch_created(batch, entry).is_some_and(|created| created < cutoff)
+    };
+    if !remote
+        .trash_batches()?
+        .iter()
+        .any(|(batch, entry)| expired(batch, entry))
+    {
+        return Ok(());
+    }
+    let lock = remote.lock()?;
+    for (batch, entry) in remote.trash_batches()? {
+        if expired(&batch, &entry) && still_enabled()? {
+            remote
+                .purge_trash_batch(&batch)
+                .with_context(|| format!("无法清理远端回收批次 {batch}"))?;
+        }
+    }
+    lock.release()
+}
+
+struct Inspection {
+    version: Version,
+    attributes: Option<FileEntry>,
+    staged: Option<File>,
+}
+
+fn inspected(
+    key: &str,
+    entry: Option<&FileEntry>,
+    cache: &HashCache,
+    observed: &mut HashCache,
+    mode: RunMode,
+    read: impl FnOnce() -> Result<Inspection>,
+) -> Result<Option<Inspection>> {
+    let Some(entry) = entry else { return Ok(None) };
+    let inspected = match cache.get(key) {
+        Some((attributes, version)) if !mode.full() && entry.matches(attributes) => Inspection {
+            version: version.clone(),
+            attributes: Some(entry.clone()),
+            staged: None,
+        },
+        _ => read()?,
+    };
+    if let Some(attributes) = &inspected.attributes {
+        if entry.tag.is_some() && attributes.tag.is_some() && entry.tag != attributes.tag {
+            bail!("远端文件在扫描后已变化：{key}");
+        }
+        if entry.matches(attributes) {
+            remember(key, observed, &inspected);
+        }
+    }
+    Ok(Some(inspected))
+}
+
+fn remember(key: &str, observed: &mut HashCache, inspection: &Inspection) {
+    if let Some(attributes) = &inspection.attributes {
+        if attributes.matches(attributes) {
+            observed.insert(
+                key.to_owned(),
+                (attributes.clone(), inspection.version.clone()),
+            );
+        }
+    }
+}
+
+fn inspect_folder(folder: &Folder, key: &str, keep: bool) -> Result<Inspection> {
+    let before = folder.attributes(key)?;
+    let (hash, staged) = hash_file(folder.read(key)?.context("文件在扫描后移除")?, keep)?;
+    let after = folder.attributes(key)?;
+    if before != after {
+        bail!("文件在核对期间已变化：{key}");
+    }
+    Ok(Inspection {
+        version: Version { hash, tag: None },
+        attributes: Some(after),
+        staged,
     })
 }
 
-fn remote_version_after_write(remote: &Remote, key: &str, expected: &Version) -> Result<Version> {
-    let version = remote_version(remote, key)?;
-    if version.hash != expected.hash {
-        bail!("上传后的远端文件验证失败：{key}");
+fn hash_file(mut reader: Box<dyn Read>, keep: bool) -> Result<(String, Option<File>)> {
+    if !keep {
+        return Ok((sha256(reader)?, None));
     }
-    Ok(version)
+    let mut file = tempfile::tempfile()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let len = reader.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        file.write_all(&buffer[..len])?;
+        hasher.update(&buffer[..len]);
+    }
+    Ok((format!("{:x}", hasher.finalize()), Some(file)))
 }
 
 fn stage(mut read: Box<dyn Read>, version: &Version, key: &str) -> Result<File> {
@@ -675,22 +1171,117 @@ mod tests {
             remote_id: None,
             local_id: None,
             interval_minutes: 0,
+            auto_refresh_status: true,
         }
     }
 
-    fn sync(project: &Project, saved: &mut BTreeMap<String, Version>) -> Report {
-        run(
-            project,
+    fn sync(project: &Project, state: &ProjectState) -> Report {
+        run(project, None, |_| Ok(None), state, RunMode::Sync).unwrap()
+    }
+
+    #[test]
+    fn purges_only_expired_trash_batches_when_enabled() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = tmp.path().join("local");
+        let remote = tmp.path().join("remote");
+        fs::create_dir(&local)?;
+        fs::create_dir(&remote)?;
+        let mut project = project(&local, &remote);
+        let folder = local_path(&project.local_path)?;
+        project.remote_id = Some(verify_endpoints(
+            &folder,
             None,
-            |_| Ok(None),
-            &saved.clone(),
-            false,
-            |key, version| {
-                saved.insert(key.to_owned(), version.clone());
-                Ok(())
-            },
-        )
-        .unwrap()
+            project.endpoints.iter().map(|entry| (entry, Ok(None))),
+        )?);
+        let old = remote.join(TRASH).join(format!("100-{}", Uuid::new_v4()));
+        let recent = remote.join(TRASH).join(format!("300-{}", Uuid::new_v4()));
+        let unrelated = remote.join(TRASH).join("other");
+        for batch in [&old, &recent, &unrelated] {
+            fs::create_dir_all(batch.join("nested"))?;
+            fs::write(batch.join("nested/file.txt"), "content")?;
+        }
+        let legacy = remote.join(TRASH).join(Uuid::new_v4().to_string());
+        fs::create_dir(&legacy)?;
+        fs::write(remote.join("keep.txt"), "project content")?;
+        cleanup_trash(&project, &folder, |_| Ok(None), 200, || Ok(false))?;
+        assert!(old.is_dir());
+        cleanup_trash(&project, &folder, |_| Ok(None), 200, || Ok(true))?;
+        assert!(!old.exists());
+        assert!(recent.join("nested/file.txt").is_file());
+        assert!(unrelated.is_dir());
+        assert!(legacy.is_dir());
+        assert!(remote.join("keep.txt").is_file());
+        assert!(!remote.join(LOCK).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_selected_missing_files_and_preserves_changed_remote_versions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local = temp.path().join("local");
+        let remote = temp.path().join("remote");
+        fs::create_dir(&local)?;
+        fs::create_dir(&remote)?;
+        let mut project = project(&local, &remote);
+        let folder = local_path(&project.local_path)?;
+        project.remote_id = Some(verify_endpoints(
+            &folder,
+            None,
+            project.endpoints.iter().map(|entry| (entry, Ok(None))),
+        )?);
+        let state = ProjectState::memory()?;
+        for name in ["restore.txt", "delete.txt", "changed.txt"] {
+            fs::write(local.join(name), name)?;
+        }
+        assert_eq!(sync(&project, &state).uploaded, 3);
+        for name in ["restore.txt", "delete.txt", "changed.txt"] {
+            fs::remove_file(local.join(name))?;
+        }
+        fs::write(remote.join("changed.txt"), "new remote content")?;
+        let missing = sync(&project, &state);
+        assert_eq!(missing.local_missing.len(), 3);
+        assert!(!local.join("restore.txt").exists());
+        let file = |name: &str| {
+            missing
+                .local_missing
+                .iter()
+                .find(|item| item.path == name)
+                .unwrap()
+        };
+        let resolve = |name: &str, action| {
+            resolve_missing(
+                &project,
+                &missing.endpoint_id,
+                |_| Ok(None),
+                &state,
+                std::slice::from_ref(file(name)),
+                action,
+            )
+        };
+        assert_eq!(
+            resolve("restore.txt", MissingAction::Restore)?.downloaded,
+            1
+        );
+        assert_eq!(fs::read(local.join("restore.txt"))?, b"restore.txt");
+        assert_eq!(resolve("changed.txt", MissingAction::Delete)?.skipped, 1);
+        assert_eq!(fs::read(remote.join("changed.txt"))?, b"new remote content");
+        let deleted = resolve("delete.txt", MissingAction::Delete)?;
+        assert_eq!(deleted.deleted, 1);
+        assert!(!remote.join("delete.txt").exists());
+        assert_eq!(
+            fs::read(remote.join(deleted.trash_path.unwrap()).join("delete.txt"))?,
+            b"delete.txt"
+        );
+        assert!(!state.baseline()?.contains_key("delete.txt"));
+        let target = Remote::Filesystem(Folder(remote), RemoteKind::Smb);
+        let index = SharedIndex::load(&target, project.remote_id.unwrap(), &state, false)?;
+        assert!(index.disagrees_with("delete.txt", &file("delete.txt").hash));
+        assert_eq!(
+            resolve("changed.txt", MissingAction::Restore)?.downloaded,
+            1
+        );
+        assert_eq!(fs::read(local.join("changed.txt"))?, b"new remote content");
+        Ok(())
     }
 
     #[test]
@@ -735,40 +1326,54 @@ mod tests {
         fs::create_dir(a.join("资料/.gogosync")).unwrap();
         fs::write(a.join("资料/.gogosync/project.json"), b"nested marker").unwrap();
         fs::write(a.join(file), b"v1").unwrap();
-        let mut a_base = BTreeMap::new();
-        let mut b_base = BTreeMap::new();
-        let preview = run(
-            &first,
-            None,
-            |_| Ok(None),
-            &a_base,
-            true,
-            |_, _| panic!("preview wrote a baseline"),
-        )
-        .unwrap();
+        let a_base = ProjectState::memory().unwrap();
+        let b_base = ProjectState::memory().unwrap();
+        let preview = run(&first, None, |_| Ok(None), &a_base, RunMode::Preview).unwrap();
+        assert!(a_base.baseline().unwrap().is_empty());
+        assert!(!nas.join(".gogosync/HEAD").exists());
         assert_eq!(preview.uploaded, 1);
         assert!(!nas.join(file).exists());
-        assert_eq!(sync(&first, &mut a_base).uploaded, 1);
-        assert_eq!(sync(&second, &mut b_base).downloaded, 1);
+        assert_eq!(sync(&first, &a_base).uploaded, 1);
+        assert!(nas.join(".gogosync/HEAD").is_file());
+        assert_eq!(sync(&second, &b_base).downloaded, 1);
         fs::write(b.join(file), b"v2").unwrap();
-        assert_eq!(sync(&second, &mut b_base).uploaded, 1);
-        assert_eq!(sync(&first, &mut a_base).downloaded, 1);
+        assert_eq!(sync(&second, &b_base).uploaded, 1);
+        assert_eq!(sync(&first, &a_base).downloaded, 1);
         assert_eq!(fs::read(a.join(file)).unwrap(), b"v2");
+        let previous_head = fs::read(nas.join(".gogosync/HEAD")).unwrap();
+        fs::write(nas.join(file), b"outside modification").unwrap();
+        let current = scan_status(&first, &local, |_| Ok(None), &a_base).unwrap();
+        assert_eq!(current.remote[file].size, Some(20));
+        let reference = a_base.observation(&current).unwrap().unwrap();
+        assert_eq!(reference.remote[file].size, Some(2));
+        assert_eq!(fs::read(nas.join(".gogosync/HEAD")).unwrap(), previous_head);
+        let preview = run(&first, None, |_| Ok(None), &a_base, RunMode::Verify).unwrap();
+        assert_eq!(preview.downloaded, 1);
+        assert_eq!(fs::read(nas.join(".gogosync/HEAD")).unwrap(), previous_head);
+        assert_eq!(fs::read(a.join(file)).unwrap(), b"v2");
+        let old_base = a_base.baseline().unwrap()[file].hash.clone();
+        run(&first, None, |_| Ok(None), &a_base, RunMode::Repair).unwrap();
+        assert_ne!(fs::read(nas.join(".gogosync/HEAD")).unwrap(), previous_head);
+        assert_eq!(a_base.baseline().unwrap()[file].hash, old_base);
+        let current = scan_status(&first, &local, |_| Ok(None), &a_base).unwrap();
+        assert!(current.shared_change);
+        assert_eq!(sync(&first, &a_base).downloaded, 1);
+        assert_eq!(sync(&second, &b_base).downloaded, 1);
 
         fs::write(a.join(file), b"home").unwrap();
         fs::write(b.join(file), b"away").unwrap();
-        assert_eq!(sync(&first, &mut a_base).uploaded, 1);
-        let conflict = sync(&second, &mut b_base);
+        assert_eq!(sync(&first, &a_base).uploaded, 1);
+        let conflict = sync(&second, &b_base);
         assert_eq!(conflict.conflicts, 1);
         assert_eq!(fs::read(nas.join(file)).unwrap(), b"home");
         assert_eq!(fs::read(b.join(file)).unwrap(), b"away");
 
         fs::remove_file(a.join(file)).unwrap();
-        assert_eq!(sync(&first, &mut a_base).skipped, 1);
+        assert_eq!(sync(&first, &a_base).skipped, 1);
         assert!(nas.join(file).is_file());
 
         fs::create_dir(nas.join(LOCK)).unwrap();
-        let locked = run(&first, None, |_| Ok(None), &a_base, false, |_, _| Ok(()));
+        let locked = run(&first, None, |_| Ok(None), &a_base, RunMode::Sync);
         assert!(locked.is_err());
         assert!(nas.join(LOCK).is_dir());
     }
@@ -793,45 +1398,27 @@ mod tests {
         let mut alias = project.endpoints[0].clone();
         alias.id = Uuid::new_v4().to_string();
         alias.address = nas.join(".").display().to_string();
+        alias.kind = RemoteKind::Local;
         project.endpoints.push(alias);
-        let preview = |chosen| {
-            run(
-                &project,
-                chosen,
-                |_| Ok(None),
-                &BTreeMap::new(),
-                true,
-                |_, _| Ok(()),
-            )
+        let state = ProjectState::memory().unwrap();
+        let preview = |project: &Project, chosen: Option<&str>| {
+            run(project, chosen, |_| Ok(None), &state, RunMode::Preview)
         };
         assert_eq!(
-            preview(None).unwrap().endpoint,
+            preview(&project, None).unwrap().endpoint,
             project.endpoints[0].address
         );
         assert_eq!(
-            preview(Some(&project.endpoints[1].id)).unwrap().endpoint,
+            preview(&project, Some(&project.endpoints[1].id))
+                .unwrap()
+                .endpoint,
             project.endpoints[1].address
         );
         project.endpoints[0].address = sample.path().join("offline").display().to_string();
-        let report = run(
-            &project,
-            None,
-            |_| Ok(None),
-            &BTreeMap::new(),
-            true,
-            |_, _| Ok(()),
-        )
-        .unwrap();
+        let report = preview(&project, None).unwrap();
         assert_eq!(report.endpoint, project.endpoints[1].address);
+        assert_eq!(report.protocol, "本地目录");
         assert!(report.fallback.is_some());
-        assert!(run(
-            &project,
-            Some(&project.endpoints[0].id),
-            |_| Ok(None),
-            &BTreeMap::new(),
-            true,
-            |_, _| Ok(())
-        )
-        .is_err());
+        assert!(preview(&project, Some(&project.endpoints[0].id)).is_err());
     }
 }

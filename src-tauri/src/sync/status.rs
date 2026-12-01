@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::engine::{FileEntry, Report};
 
+#[derive(Deserialize, Serialize)]
 pub(super) struct Snapshot {
     pub endpoint_id: String,
     pub local: BTreeMap<String, FileEntry>,
     pub remote: BTreeMap<String, FileEntry>,
+    #[serde(default)]
+    pub shared_change: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -22,6 +25,7 @@ enum State {
     Unverified,
     Unchanged,
     Failed,
+    SyncFailed,
 }
 
 #[derive(Clone, Serialize)]
@@ -41,6 +45,23 @@ pub(super) struct FileCheck {
 }
 
 impl FileCheck {
+    pub fn synced(&mut self, report: Option<&Report>, time: u64) {
+        self.reference = None;
+        self.verified = report.map(|report| {
+            if report.conflicts > 0 || report.skipped > 0 {
+                State::NeedsAttention
+            } else {
+                State::Equal
+            }
+        });
+        self.set(
+            self.verified.unwrap_or(State::SyncFailed),
+            time,
+            false,
+            None,
+        );
+    }
+
     pub fn verified(&mut self, report: &mut Report, time: u64) {
         let state = if report.conflicts > 0 || report.skipped > 0 {
             State::NeedsAttention
@@ -52,7 +73,7 @@ impl FileCheck {
         self.set(state, time, false, None);
     }
 
-    pub fn scanned(&mut self, current: Snapshot, time: u64) {
+    pub fn scanned_from(&mut self, current: Snapshot, saved: Option<Snapshot>, time: u64) {
         if self
             .reference
             .as_ref()
@@ -60,6 +81,9 @@ impl FileCheck {
         {
             self.reference = None;
             self.verified = None;
+        }
+        if self.reference.is_none() {
+            self.reference = saved;
         }
         let fallback = if different_listing(&current) {
             self.verified
@@ -78,10 +102,12 @@ impl FileCheck {
         };
         let state = if let Some(reference) = &self.reference {
             directions(
-                reference.local != current.local,
-                reference.remote != current.remote,
+                listing_changed(&reference.local, &current.local),
+                current.shared_change || listing_changed(&reference.remote, &current.remote),
                 fallback,
             )
+        } else if current.shared_change {
+            State::RemoteChanged
         } else {
             fallback
         };
@@ -103,6 +129,18 @@ impl FileCheck {
             error,
         });
     }
+}
+
+fn listing_changed(
+    previous: &BTreeMap<String, FileEntry>,
+    current: &BTreeMap<String, FileEntry>,
+) -> bool {
+    previous.len() != current.len()
+        || current.iter().any(|(path, entry)| {
+            previous
+                .get(path)
+                .is_none_or(|old| old != entry && !old.matches(entry))
+        })
 }
 
 fn different_listing(snapshot: &Snapshot) -> bool {
@@ -133,15 +171,14 @@ fn directions(local: bool, remote: bool, fallback: State) -> State {
 
 #[test]
 fn scans_keep_unverified_changes_visible_and_reset_when_the_endpoint_changes() {
-    use std::time::UNIX_EPOCH;
-
     let snapshot = |endpoint: &str, local_size, remote_size| Snapshot {
         endpoint_id: endpoint.to_owned(),
+        shared_change: false,
         local: BTreeMap::from([(
             "a.txt".into(),
             FileEntry {
                 size: Some(local_size),
-                modified: Some(UNIX_EPOCH),
+                modified: Some(0),
                 ..FileEntry::default()
             },
         )]),
@@ -149,18 +186,18 @@ fn scans_keep_unverified_changes_visible_and_reset_when_the_endpoint_changes() {
             "a.txt".into(),
             FileEntry {
                 size: Some(remote_size),
-                modified: Some(UNIX_EPOCH),
+                modified: Some(0),
                 ..FileEntry::default()
             },
         )]),
     };
     let state = |check: &FileCheck| check.summary.as_ref().unwrap().state;
     let mut check = FileCheck::default();
-    check.scanned(snapshot("smb", 6, 6), 1);
+    check.scanned_from(snapshot("smb", 6, 6), None, 1);
     assert_eq!(state(&check), State::Unverified);
-    check.scanned(snapshot("smb", 7, 6), 2);
+    check.scanned_from(snapshot("smb", 7, 6), None, 2);
     assert_eq!(state(&check), State::LocalChanged);
-    check.scanned(snapshot("smb", 7, 6), 3);
+    check.scanned_from(snapshot("smb", 7, 6), None, 3);
     assert_eq!(state(&check), State::LocalChanged);
 
     let mut report = Report {
@@ -170,11 +207,11 @@ fn scans_keep_unverified_changes_visible_and_reset_when_the_endpoint_changes() {
     check.verified(&mut report, 4);
     assert_eq!(state(&check), State::Equal);
     assert!(!check.summary.as_ref().unwrap().metadata_only);
-    check.scanned(snapshot("smb", 7, 7), 5);
+    check.scanned_from(snapshot("smb", 7, 7), None, 5);
     assert_eq!(state(&check), State::Equal);
     assert!(check.summary.as_ref().unwrap().metadata_only);
-    check.scanned(snapshot("smb", 7, 8), 6);
+    check.scanned_from(snapshot("smb", 7, 8), None, 6);
     assert_eq!(state(&check), State::RemoteChanged);
-    check.scanned(snapshot("webdav", 7, 8), 7);
+    check.scanned_from(snapshot("webdav", 7, 8), None, 7);
     assert_eq!(state(&check), State::Different);
 }

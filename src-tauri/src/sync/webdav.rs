@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use percent_encoding::percent_decode_str;
 use reqwest::blocking::{Body, Client, RequestBuilder, Response};
-use reqwest::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
+use reqwest::header::{ETAG, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,55 +197,113 @@ impl WebDav {
             if !visited.insert(parent.clone()) {
                 bail!("WebDAV 重复返回目录：{parent}");
             }
-            let mut seen_parent = false;
-            for entry in self.properties(&parent, "1")? {
-                let key = self.relative(&entry.href)?;
-                let mut props = entry
-                    .propstat
-                    .into_iter()
-                    .filter(|prop| prop.status.split_whitespace().nth(1) == Some("200"));
-                let mut directory = None;
-                let mut file = FileEntry::default();
-                for prop in &mut props {
-                    if let Some(kind) = prop.prop.resourcetype {
-                        directory = Some(kind.collection.is_some());
-                    }
-                    if let Some(etag) = prop.prop.getetag {
-                        file.tag = strong_tag(&etag);
-                    }
-                    if let Some(size) = prop.prop.getcontentlength {
-                        file.size = size.trim().parse().ok();
-                    }
-                    if let Some(modified) = prop.prop.getlastmodified {
-                        file.remote_modified = Some(modified);
-                    }
-                }
-                if key == parent {
-                    seen_parent = directory == Some(true);
-                    continue;
-                }
-                let (actual_parent, name) = key.rsplit_once('/').unwrap_or(("", key.as_str()));
-                if actual_parent != parent {
-                    bail!("WebDAV 返回了超出请求深度的路径：{key}");
-                }
-                if is_internal(name) {
-                    continue;
-                }
-                match directory {
-                    Some(true) => pending.push(key),
-                    Some(false) => {
-                        if files.insert(key, file).is_some() {
-                            bail!("WebDAV 返回了重复文件");
-                        }
-                    }
-                    None => bail!("WebDAV 未返回文件类型：{key}"),
-                }
-            }
-            if !seen_parent {
-                bail!("WebDAV 未确认同步目录：{parent}");
-            }
+            let (directories, entries) = self.list(&parent, false)?;
+            pending.extend(directories.into_keys());
+            files.extend(entries);
         }
         Ok(files)
+    }
+
+    pub fn control_files(&self, directory: &str) -> Result<BTreeMap<String, FileEntry>> {
+        let (_, entries) = self.list(directory, true)?;
+        Ok(entries
+            .into_iter()
+            .map(|(path, file)| {
+                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                (name, file)
+            })
+            .collect())
+    }
+
+    pub fn trash_batches(&self, control: &str, trash: &str) -> Result<BTreeMap<String, FileEntry>> {
+        let (directories, _) = self.list(control, true)?;
+        if !directories.contains_key(trash) {
+            return Ok(BTreeMap::new());
+        }
+        let (batches, _) = self.list(trash, true)?;
+        Ok(batches
+            .into_iter()
+            .filter_map(|(path, file)| {
+                path.strip_prefix(trash)?
+                    .strip_prefix('/')
+                    .map(|name| (name.to_owned(), file))
+            })
+            .collect())
+    }
+
+    fn list(
+        &self,
+        parent: &str,
+        include_internal: bool,
+    ) -> Result<(BTreeMap<String, FileEntry>, BTreeMap<String, FileEntry>)> {
+        let mut directories = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        let mut seen_parent = false;
+        for entry in self.properties(parent, "1")? {
+            let key = self.relative(&entry.href)?;
+            let mut props = entry
+                .propstat
+                .into_iter()
+                .filter(|prop| prop.status.split_whitespace().nth(1) == Some("200"));
+            let mut directory = None;
+            let mut file = FileEntry::default();
+            for prop in &mut props {
+                if let Some(kind) = prop.prop.resourcetype {
+                    directory = Some(kind.collection.is_some());
+                }
+                if let Some(etag) = prop.prop.getetag {
+                    file.tag = strong_tag(&etag);
+                }
+                if let Some(size) = prop.prop.getcontentlength {
+                    file.size = size.trim().parse().ok();
+                }
+                if let Some(modified) = prop.prop.getlastmodified {
+                    file.remote_modified = Some(modified);
+                }
+            }
+            if key == parent {
+                seen_parent = directory == Some(true);
+                continue;
+            }
+            let (actual_parent, name) = key.rsplit_once('/').unwrap_or(("", key.as_str()));
+            if actual_parent != parent {
+                bail!("WebDAV 返回了超出请求深度的路径：{key}");
+            }
+            if !include_internal && is_internal(name) {
+                continue;
+            }
+            match directory {
+                Some(true) => {
+                    if files.contains_key(&key) || directories.insert(key, file).is_some() {
+                        bail!("WebDAV 返回了重复目录");
+                    }
+                }
+                Some(false) => {
+                    if directories.contains_key(&key) || files.insert(key, file).is_some() {
+                        bail!("WebDAV 返回了重复文件");
+                    }
+                }
+                None => bail!("WebDAV 未返回文件类型：{key}"),
+            }
+        }
+        if !seen_parent {
+            bail!("WebDAV 未确认同步目录：{parent}");
+        }
+        Ok((directories, files))
+    }
+
+    pub fn purge_control_directory(&self, key: &str) -> Result<()> {
+        let response = self
+            .request(Method::DELETE, key, true)?
+            .timeout(Duration::from_secs(30))
+            .send()?;
+        if matches!(
+            response.status(),
+            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND
+        ) {
+            return Ok(());
+        }
+        Err(status_error("DELETE", key, &response))
     }
 
     pub fn get(&self, key: &str) -> Result<Option<(Response, Option<String>)>> {
@@ -330,6 +388,24 @@ impl WebDav {
         Err(status_error("DELETE", key, &response))
     }
 
+    pub fn remove_file(&self, key: &str, tag: Option<&str>) -> Result<()> {
+        let request = self
+            .request(Method::DELETE, key, false)?
+            .timeout(Duration::from_secs(15));
+        let request = match tag {
+            Some(tag) => request.header(IF_MATCH, tag),
+            None => request,
+        };
+        let response = request.send()?;
+        if matches!(
+            response.status(),
+            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND
+        ) {
+            return Ok(());
+        }
+        Err(status_error("DELETE", key, &response))
+    }
+
     pub fn write(
         &self,
         key: &str,
@@ -337,19 +413,7 @@ impl WebDav {
         expected: Option<&Version>,
         folders: &mut BTreeSet<String>,
     ) -> Result<()> {
-        if let Some((parent, _)) = key.rsplit_once('/') {
-            let mut path = String::new();
-            for part in parent.split('/') {
-                if !path.is_empty() {
-                    path.push('/');
-                }
-                path.push_str(part);
-                if !folders.contains(&path) {
-                    self.mkdir(&path)?;
-                    folders.insert(path.clone());
-                }
-            }
-        }
+        self.ensure_parent_directories(key, folders)?;
         let request = self.request(Method::PUT, key, false)?;
         let request = match expected {
             Some(version) => request.header(
@@ -371,6 +435,93 @@ impl WebDav {
             return Err(status_error("PUT", key, &response));
         }
         Ok(())
+    }
+
+    fn ensure_parent_directories(&self, key: &str, folders: &mut BTreeSet<String>) -> Result<()> {
+        if let Some((parent, _)) = key.rsplit_once('/') {
+            let mut path = String::new();
+            for part in parent.split('/') {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(part);
+                if !folders.contains(&path) {
+                    self.mkdir(&path)?;
+                    folders.insert(path.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn move_to_trash(
+        &self,
+        key: &str,
+        target: &str,
+        expected: &Version,
+        folders: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let tag = expected
+            .tag
+            .as_deref()
+            .context("WebDAV 未提供强 ETag，无法安全删除此文件")?;
+        self.ensure_parent_directories(target, folders)?;
+        let response = self
+            .request(Method::from_bytes(b"MOVE")?, key, false)?
+            .header("Destination", self.url(target, false)?.as_str())
+            .header("Overwrite", "F")
+            .header(IF_MATCH, tag)
+            .timeout(Duration::from_secs(15))
+            .send()?;
+        if response.status() != StatusCode::CREATED {
+            return Err(status_error("MOVE", key, &response));
+        }
+        Ok(())
+    }
+
+    pub fn replace_index_head(
+        &self,
+        key: &str,
+        file: File,
+        folders: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let temporary = format!(".gogosync/.gogosync-tmp-{}", uuid::Uuid::new_v4());
+        self.write(&temporary, file, None, folders)?;
+        let result = (|| {
+            let response = self
+                .request(Method::from_bytes(b"MOVE")?, &temporary, false)?
+                .header("Destination", self.url(key, false)?.as_str())
+                .header("Overwrite", "T")
+                .timeout(Duration::from_secs(15))
+                .send()?;
+            if !matches!(
+                response.status(),
+                StatusCode::CREATED | StatusCode::NO_CONTENT
+            ) {
+                return Err(status_error("MOVE", key, &response));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self
+                .request(Method::DELETE, &temporary, false)?
+                .timeout(Duration::from_secs(8))
+                .send();
+        }
+        result
+    }
+
+    pub fn response_attributes(response: &Response, tag: Option<String>) -> FileEntry {
+        FileEntry {
+            tag,
+            size: response.content_length(),
+            remote_modified: response
+                .headers()
+                .get(LAST_MODIFIED)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            ..FileEntry::default()
+        }
     }
 }
 
@@ -402,8 +553,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let leaf = "/nas/%E8%B5%84%E6%96%99/plan.txt";
+            let index = "/nas/.gogosync/index-old.json";
             let mut received = Vec::new();
-            for _ in 0..7 {
+            for _ in 0..15 {
                 let (mut connection, _) = listener.accept().unwrap();
                 connection
                     .set_read_timeout(Some(Duration::from_secs(3)))
@@ -447,6 +599,35 @@ mod tests {
                     ("PUT", "/nas/new.txt") => ("201 Created", "", String::new()),
                     ("MKCOL", "/nas/.gogosync/run-lock/") => ("201 Created", "", String::new()),
                     ("DELETE", "/nas/.gogosync/run-lock/") => ("204 No Content", "", String::new()),
+                    ("PROPFIND", "/nas/.gogosync/") => (
+                        "207 Multi-Status",
+                        "",
+                        listing(&[
+                            ("/nas/.gogosync/", true),
+                            (index, false),
+                            ("/nas/.gogosync/run-lock/", true),
+                            ("/nas/.gogosync/trash/", true),
+                        ]),
+                    ),
+                    ("PROPFIND", "/nas/.gogosync/trash/") => (
+                        "207 Multi-Status",
+                        "",
+                        listing(&[
+                            ("/nas/.gogosync/trash/", true),
+                            ("/nas/.gogosync/trash/batch/", true),
+                        ]),
+                    ),
+                    ("DELETE", "/nas/.gogosync/trash/batch/") => {
+                        ("204 No Content", "", String::new())
+                    }
+                    ("DELETE", path) if path == index => ("204 No Content", "", String::new()),
+                    ("PUT", path) if path.starts_with("/nas/.gogosync/.gogosync-tmp-") => {
+                        ("201 Created", "", String::new())
+                    }
+                    ("MOVE", path) if path.starts_with("/nas/.gogosync/.gogosync-tmp-") => {
+                        ("204 No Content", "", String::new())
+                    }
+                    ("MOVE", path) if path == leaf => ("201 Created", "", String::new()),
                     _ => panic!("Unexpected fixture request {request}"),
                 };
                 write!(connection, "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
@@ -497,11 +678,48 @@ mod tests {
         dav.write("new.txt", staged, None, &mut dirs).unwrap();
         dav.try_lock(".gogosync/run-lock").unwrap();
         dav.unlock(".gogosync/run-lock").unwrap();
+        let mut head = tempfile::tempfile().unwrap();
+        head.write_all(b"new head").unwrap();
+        dirs.insert(".gogosync".into());
+        dav.replace_index_head(".gogosync/HEAD", head, &mut dirs)
+            .unwrap();
+        let control_files = dav.control_files(".gogosync").unwrap();
+        assert_eq!(control_files.len(), 1);
+        let index = &control_files["index-old.json"];
+        dav.remove_file(".gogosync/index-old.json", index.tag.as_deref())
+            .unwrap();
+        dirs.extend([".gogosync/trash".into(), ".gogosync/trash/batch".into()]);
+        dav.move_to_trash(
+            "资料/plan.txt",
+            ".gogosync/trash/batch/plan.txt",
+            &expected,
+            &mut dirs,
+        )
+        .unwrap();
+        let batches = dav.trash_batches(".gogosync", ".gogosync/trash").unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches["batch"].remote_modified.as_deref(),
+            Some("Tue, 01 Dec 2026 00:00:00 GMT")
+        );
+        dav.purge_control_directory(".gogosync/trash/batch")
+            .unwrap();
         let requests = server.join().unwrap();
         assert_eq!(requests[0].0["depth"], "1");
         assert_eq!(requests[3].0["if-match"], "\"v1\"");
         assert_eq!(requests[4].0["if-none-match"], "*");
         assert_eq!(requests[4].1, b"new content");
+        assert_eq!(requests[7].0["if-none-match"], "*");
+        assert_eq!(requests[7].1, b"new head");
+        assert_eq!(
+            requests[8].0["destination"],
+            format!("http://{address}/nas/.gogosync/HEAD")
+        );
+        assert_eq!(requests[8].0["overwrite"], "T");
+        assert_eq!(requests[9].0["depth"], "1");
+        assert_eq!(requests[10].0["if-match"], "\"v1\"");
+        assert_eq!(requests[11].0["if-match"], "\"v1\"");
+        assert_eq!(requests[11].0["overwrite"], "F");
     }
 
     fn listing(entries: &[(&str, bool)]) -> String {

@@ -1,4 +1,5 @@
 import { config } from "../core/config.js";
+import { getActiveRoute } from "../core/router.js";
 
 export function initSyncStatusRefresh() {
   const core = window.__TAURI__?.core;
@@ -6,15 +7,17 @@ export function initSyncStatusRefresh() {
   let timer;
   let running = false;
 
-  function schedule(immediate = false) {
+  function scheduleInterval() {
     clearTimeout(timer);
-    const { autoRefreshSyncStatus, syncStatusIntervalMinutes } = config.get();
-    if (autoRefreshSyncStatus && !running) {
-      timer = setTimeout(poll, immediate ? 0 : syncStatusIntervalMinutes * 60_000);
+    const { syncStatusRefreshTriggers, syncStatusIntervalMinutes } = config.get();
+    if (syncStatusRefreshTriggers.includes("interval") && !running) {
+      timer = setTimeout(() => poll("interval"), syncStatusIntervalMinutes * 60_000);
     }
   }
 
-  async function poll() {
+  async function poll(trigger) {
+    if (running || !config.get().syncStatusRefreshTriggers.includes(trigger)) return;
+    clearTimeout(timer);
     running = true;
     try {
       await core.invoke("poll_sync_statuses");
@@ -22,32 +25,46 @@ export function initSyncStatusRefresh() {
       console.error("[sync] 自动检查状态失败", error);
     } finally {
       running = false;
-      schedule();
+      scheduleInterval();
     }
   }
 
   config.subscribe((key) => {
-    if (key === "autoRefreshSyncStatus") schedule(true);
-    if (key === "syncStatusIntervalMinutes") schedule();
+    if (key === "syncStatusRefreshTriggers" || key === "syncStatusIntervalMinutes") scheduleInterval();
   });
-  schedule();
+  let previousRoute = getActiveRoute();
+  document.addEventListener("routechange", ({ detail }) => {
+    const returningHome = detail.path === "home" && previousRoute !== "home";
+    previousRoute = detail.path;
+    if (returningHome) void poll("home");
+  });
+  scheduleInterval();
+  void poll("startup");
 }
 
-const checks = {
-  equal: { label: "两端文件一致", icon: "ri-checkbox-circle-line", tone: "success" },
-  localChanged: { label: "本地有变更", icon: "ri-upload-cloud-2-line", tone: "warning" },
-  remoteChanged: { label: "远端有变更", icon: "ri-download-cloud-2-line", tone: "warning" },
-  bothChanged: { label: "两端均有变更", icon: "ri-arrow-left-right-line", tone: "warning" },
-  needsAttention: { label: "有冲突或缺失文件", icon: "ri-alert-line", tone: "warning" },
-  different: { label: "两端文件清单有差异", icon: "ri-file-list-3-line", tone: "warning" },
-  unverified: { label: "目录已检查，内容待核对", icon: "ri-file-search-line", tone: "info" },
-  unchanged: { label: "目录元数据未变", icon: "ri-file-search-line", tone: "info" },
-  failed: { label: "状态检查失败", icon: "ri-error-warning-line", tone: "error" },
-};
+const pending = { label: "待确认", icon: "ri-question-line", tone: "info", action: "文件状态尚未确认，也可以直接点击「立即同步」。" };
+const changed = { label: "发现变更", icon: "ri-arrow-left-right-line", tone: "info" };
+const failed = { label: "操作失败", icon: "ri-error-warning-line", tone: "error" };
 
-export function fileStatusOutcome(summary) {
-  const outcome = checks[summary.state];
-  return summary.metadataOnly && summary.state === "equal"
-    ? { ...outcome, label: "目录未变 · 上次核对一致" }
-    : outcome;
+const checks = new Map(Object.entries({
+  equal: { label: "两端文件一致", icon: "ri-checkbox-circle-line", tone: "success", action: "目前无需同步。" },
+  localChanged: { ...changed, icon: "ri-arrow-up-line", action: "本地有变更。点击「立即同步」处理。" },
+  remoteChanged: { ...changed, icon: "ri-arrow-down-line", action: "远端有变更。点击「立即同步」处理。" },
+  bothChanged: { ...changed, action: "两端都有变更。点击「立即同步」处理。" },
+  different: { ...changed, action: "两端文件有差异。点击「立即同步」处理。" },
+  needsAttention: { label: "有文件待处理", icon: "ri-alert-line", tone: "warning", action: "发现冲突或缺失文件。可在「更多操作 → 同步预览」查看明细。" },
+  failed: { ...failed, action: "状态检查失败。点击状态重试。" },
+  syncFailed: { ...failed, action: "同步失败。查看日志，或点击「立即同步」重试。" },
+}));
+
+export function projectStatusOutcome(project, busyLabel) {
+  if (busyLabel || project.running) {
+    return {
+      label: busyLabel ?? (project.checkingStatus ? "正在检查…" : "正在同步…"),
+      icon: "ri-loader-4-line ui-spin",
+      tone: "info",
+      action: "请等待当前操作完成。",
+    };
+  }
+  return checks.get(project.fileStatus?.state) ?? pending;
 }

@@ -108,3 +108,46 @@
   .sync-report__stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sync-report, .sync-report-modal .modal-header { padding-inline: 14px; }
 }
+.missing-files { display: grid; gap: 10px; overflow-wrap: anywhere; }
+.missing-files p { margin: 0; }
+.missing-files--workspace { display: flex; flex-direction: column; min-height: 100%; }
+.missing-files [hidden] { display: none; }
+.missing-files__endpoint, .missing-files__note,
+.missing-files__directory, .missing-files__range, .missing-files__selection { color: var(--text-secondary); font-size: 0.85rem; }
+.missing-files__endpoint, .missing-files__directory { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.missing-files__controls { display: grid; flex: none; gap: 8px; }
+.missing-files__filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(7.5rem, .35fr); gap: 8px; }
+.missing-files__selection, .missing-files__pager {
+  display: flex; flex: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px;
+}
+.missing-files__selection-buttons, .missing-files__page-buttons { display: flex; flex-wrap: wrap; gap: 4px; }
+.missing-files__choices, .missing-files__confirm-list, .missing-files__failures {
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.missing-files__choices {
+  flex: 1 1 0;
+  min-height: 6rem;
+  max-height: 46vh;
+  border-block: 1px solid var(--border-color);
+}
+.missing-files__choices li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: 4px 12px; padding: 5px 8px;
+}
+.missing-files__choices li + li, .missing-files__confirm-list li + li { border-top: 1px solid var(--border-color); }
+.missing-files__choices li:hover { background: var(--surface-hover); cursor: pointer; }
+.missing-files__choices li.is-selected { background: var(--accent-selected); }
+.missing-files__file { display: grid; min-width: 0; gap: 1px; }
+.missing-files__file .ui-checkbox__label { min-width: 0; }
+.missing-files__file .ui-checkbox__text { min-width: 0; overflow-wrap: anywhere; }
+.missing-files__directory { margin-inline-start: 28px; font-size: 0.78rem; }
+.missing-files__note { white-space: nowrap; font-size: 0.78rem; }
+.missing-files__empty { flex: 1 0 6rem; display: grid; place-items: center; color: var(--text-secondary); text-align: center; }
+.missing-files__confirm-list { max-height: 36vh; border-block: 1px solid var(--border-color); }
+.missing-files__confirm-list li, .missing-files__failures li { padding: 5px 8px; }
+.missing-files__failures { color: var(--danger, #f87171); max-height: 16vh; }
+.missing-files__status:empty, .missing-files__failures:empty { display: none; }
+.modal:has(.missing-files) .modal-footer { flex-wrap: wrap; }

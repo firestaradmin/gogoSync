@@ -9,6 +9,7 @@
 
 const FALLBACK_KEY = "gogosync:settings";
 export const CONFIG_VERSION = 1;
+const STATUS_REFRESH_TRIGGERS = ["interval", "home", "startup"];
 
 /** 高频更新（如滑块拖动）持久化防抖延迟 ms */
 const PERSIST_DEBOUNCE = 200;
@@ -55,7 +56,7 @@ export const DEFAULT_SETTINGS = {
   version: CONFIG_VERSION,
   syncNotifications: true,
   syncSounds: true,
-  autoRefreshSyncStatus: false,
+  syncStatusRefreshTriggers: [],
   syncStatusIntervalMinutes: 10,
   theme: "dark", // light | dark
   accent: "blue",
@@ -96,9 +97,9 @@ export function normalizeSettings(raw) {
     version: CONFIG_VERSION,
     syncNotifications: typeof input.syncNotifications === "boolean" ? input.syncNotifications : defaults.syncNotifications,
     syncSounds: typeof input.syncSounds === "boolean" ? input.syncSounds : defaults.syncSounds,
-    autoRefreshSyncStatus: typeof input.autoRefreshSyncStatus === "boolean"
-      ? input.autoRefreshSyncStatus
-      : defaults.autoRefreshSyncStatus,
+    syncStatusRefreshTriggers: Array.isArray(input.syncStatusRefreshTriggers)
+      ? STATUS_REFRESH_TRIGGERS.filter((trigger) => input.syncStatusRefreshTriggers.includes(trigger))
+      : input.autoRefreshSyncStatus === true ? ["interval"] : defaults.syncStatusRefreshTriggers,
     syncStatusIntervalMinutes: Math.round(numberInRange(
       input.syncStatusIntervalMinutes ?? defaults.syncStatusIntervalMinutes,
       defaults.syncStatusIntervalMinutes,

@@ -1,14 +1,17 @@
 mod engine;
 mod folder;
 mod history;
+mod index;
+mod state;
 mod status;
+mod trash;
 mod webdav;
 
 use anyhow::{anyhow, bail, Context, Result};
-use engine::{LocalMarker, Report, Version};
+use engine::{LocalMarker, Report, RunMode};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,6 +40,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_id: Option<Uuid>,
     interval_minutes: u32,
+    #[serde(default = "default_auto_refresh_status")]
+    auto_refresh_status: bool,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +52,11 @@ pub struct ProjectInput {
     local_path: String,
     endpoints: Vec<EndpointInput>,
     interval_minutes: u32,
+    auto_refresh_status: Option<bool>,
+}
+
+fn default_auto_refresh_status() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -54,6 +64,7 @@ pub struct ProjectInput {
 enum RemoteKind {
     Smb,
     WebDav,
+    Local,
 }
 
 impl RemoteKind {
@@ -61,6 +72,7 @@ impl RemoteKind {
         match self {
             Self::Smb => "smb",
             Self::WebDav => "webdav",
+            Self::Local => "local",
         }
     }
 
@@ -68,6 +80,7 @@ impl RemoteKind {
         match self {
             Self::Smb => "SMB",
             Self::WebDav => "WebDAV",
+            Self::Local => "本地目录",
         }
     }
 }
@@ -102,6 +115,9 @@ impl EndpointInput {
         match self.kind {
             RemoteKind::Smb if !Path::new(&address).is_absolute() => {
                 bail!("SMB 路径需要使用共享 UNC 路径或已挂载的绝对路径");
+            }
+            RemoteKind::Local if !Path::new(&address).is_absolute() => {
+                bail!("本地入口需要使用绝对目录路径");
             }
             RemoteKind::WebDav => {
                 webdav::WebDav::parse_address(&address)?;
@@ -203,6 +219,7 @@ fn legacy_endpoints_preserve_order_and_credential_key() {
         "webdavUrl": "https://example.test/nas/", "webdavUser": "alice", "intervalMinutes": 0
     });
     let migrated = parse_project(&legacy.to_string()).unwrap();
+    assert!(migrated.auto_refresh_status);
     assert_eq!(migrated.endpoints[0].kind, RemoteKind::Smb);
     assert_eq!(migrated.endpoints[0].name, "smb");
     let dav = &migrated.endpoints[1];
@@ -295,10 +312,12 @@ impl SyncStore {
                 path TEXT NOT NULL, hash TEXT NOT NULL, tag TEXT,
                 PRIMARY KEY(project_id, path)
              );
+             CREATE TABLE IF NOT EXISTS sync_device (id INTEGER PRIMARY KEY CHECK(id=1), uuid TEXT NOT NULL);
              CREATE UNIQUE INDEX IF NOT EXISTS projects_local_id
                 ON projects(json_extract(config, '$.localId'));",
         )?;
         history::initialize(&mut db)?;
+        trash::initialize(&db)?;
         Ok(store)
     }
 
@@ -449,6 +468,10 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
         remote_id: old.and_then(|project| project.remote_id),
         local_id: old.and_then(|project| project.local_id),
         interval_minutes: input.interval_minutes,
+        auto_refresh_status: input
+            .auto_refresh_status
+            .or_else(|| old.map(|project| project.auto_refresh_status))
+            .unwrap_or_else(default_auto_refresh_status),
     })
 }
 
@@ -622,7 +645,7 @@ fn verified_local(project: &Project) -> Result<(folder::Folder, LocalMarker)> {
 fn sync(
     app: &AppHandle,
     id: &str,
-    preview: bool,
+    mode: RunMode,
     endpoint_id: Option<&str>,
     scheduled: bool,
 ) -> Result<Report> {
@@ -631,6 +654,7 @@ fn sync(
     let mut db = store.connect()?;
     let mut project = SyncStore::get(&db, id)?;
     let attempt = now();
+    let preview = !mode.transfers();
     if !preview {
         db.execute(
             "UPDATE projects SET last_attempt=?2 WHERE id=?1",
@@ -648,37 +672,8 @@ fn sync(
                 params![id, serde_json::to_string(&project)?],
             )?;
         }
-        let mut statement =
-            db.prepare("SELECT path, hash, tag FROM baseline WHERE project_id=?1")?;
-        let baseline = statement
-            .query_map([id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    Version {
-                        hash: row.get(1)?,
-                        tag: row.get(2)?,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        drop(statement);
-        // Load the stored password only if WebDAV is used. SMB should still work when the keyring is unavailable.
-        engine::run(
-            &project,
-            endpoint_id,
-            endpoint_password,
-            &baseline,
-            preview,
-            |path, version| {
-                db.execute(
-                    "INSERT INTO baseline(project_id,path,hash,tag) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(project_id,path) DO UPDATE SET hash=excluded.hash, tag=excluded.tag
-                 WHERE hash IS NOT excluded.hash OR tag IS NOT excluded.tag",
-                    params![id, path, version.hash, version.tag],
-                )?;
-                Ok(())
-            },
-        )
+        let state = state::ProjectState::open(&local, &binding, &db, id)?;
+        engine::run(&project, endpoint_id, endpoint_password, &state, mode)
     })();
     if preview {
         store.update_file_check(id, |check| match &mut result {
@@ -686,7 +681,7 @@ fn sync(
             Err(error) => check.failed(now(), false, format!("{error:#}")),
         });
     } else {
-        store.clear_file_check(id);
+        store.update_file_check(id, |check| check.synced(result.as_ref().ok(), now()));
         let update = match &result {
             Ok(report) => history::record(
                 &mut db,
@@ -742,11 +737,19 @@ pub async fn poll_sync_statuses(app: AppHandle) -> Result<(), String> {
             let Ok(project) = SyncStore::get(&db, &id) else {
                 continue;
             };
+            if !project.auto_refresh_status {
+                continue;
+            }
             notify(&app);
-            let result = verified_local(&project)
-                .and_then(|(local, _)| engine::scan_status(&project, &local, endpoint_password));
+            let result = (|| {
+                let (local, binding) = verified_local(&project)?;
+                let state = state::ProjectState::open(&local, &binding, &db, &id)?;
+                let snapshot = engine::scan_status(&project, &local, endpoint_password, &state)?;
+                let reference = state.observation(&snapshot)?;
+                Ok::<_, anyhow::Error>((snapshot, reference))
+            })();
             store.update_file_check(&id, |check| match result {
-                Ok(snapshot) => check.scanned(snapshot, now()),
+                Ok((snapshot, reference)) => check.scanned_from(snapshot, reference, now()),
                 Err(error) => check.failed(now(), true, format!("{error:#}")),
             });
             drop(guard);
@@ -758,6 +761,7 @@ pub async fn poll_sync_statuses(app: AppHandle) -> Result<(), String> {
 }
 
 pub fn start_scheduler(app: AppHandle) -> Result<()> {
+    trash::start(app.clone())?;
     std::thread::Builder::new()
         .name("gogosync-scheduler".into())
         .spawn(move || loop {
@@ -772,7 +776,7 @@ pub fn start_scheduler(app: AppHandle) -> Result<()> {
                     .last_attempt
                     .is_none_or(|attempt| now().saturating_sub(attempt) >= u64::from(minutes) * 60);
                 if minutes > 0 && due && !card.running {
-                    let _ = sync(&app, &card.project.id, false, None, true);
+                    let _ = sync(&app, &card.project.id, RunMode::Sync, None, true);
                 }
             }
         })?;
@@ -922,6 +926,8 @@ fn delete_project(
             &project,
             store.path.parent().context("缺少应用数据目录")?,
         )?;
+        let (local, binding) = verified_local(&project)?;
+        state::ProjectState::open(&local, &binding, &tx, id)?.clear()?;
     }
     tx.execute("DELETE FROM projects WHERE id=?1", [id])?;
     tx.commit()?;
@@ -950,6 +956,7 @@ fn deleting_a_project_only_clears_verified_local_files_when_selected() -> Result
         remote_id: Some(marker.remote_id),
         local_id: Some(marker.local_id),
         interval_minutes: 0,
+        auto_refresh_status: true,
     };
     let db = store.connect()?;
     let insert = || {
@@ -982,8 +989,62 @@ pub async fn run_sync_project(
     id: String,
     preview: bool,
     endpoint_id: Option<String>,
+    operation: Option<RunMode>,
 ) -> Result<Report, String> {
-    background(move || sync(&app, &id, preview, endpoint_id.as_deref(), false)).await
+    let mode = operation.unwrap_or(if preview {
+        RunMode::Preview
+    } else {
+        RunMode::Sync
+    });
+    background(move || sync(&app, &id, mode, endpoint_id.as_deref(), false)).await
+}
+
+#[tauri::command]
+pub async fn resolve_sync_missing(
+    app: AppHandle,
+    id: String,
+    endpoint_id: String,
+    files: Vec<engine::MissingFile>,
+    action: engine::MissingAction,
+) -> Result<Report, String> {
+    background(move || {
+        let store = app.state::<SyncStore>();
+        let guard = store.claim(&id)?;
+        let mut db = store.connect()?;
+        let project = SyncStore::get(&db, &id)?;
+        let attempt = now();
+        notify(&app);
+        let result = (|| {
+            let (local, marker) = verified_local(&project)?;
+            let state = state::ProjectState::open(&local, &marker, &db, &id)?;
+            engine::resolve_missing(
+                &project,
+                &endpoint_id,
+                endpoint_password,
+                &state,
+                &files,
+                action,
+            )
+        })();
+        let logged = match &result {
+            Ok(report) => {
+                store.clear_file_check(&id);
+                history::record(
+                    &mut db,
+                    &id,
+                    attempt,
+                    Some(&serde_json::to_string(report)?),
+                    None,
+                )
+            }
+            Err(error) => history::record(&mut db, &id, attempt, None, Some(&format!("{error:#}"))),
+        };
+        drop(guard);
+        notify(&app);
+        logged?;
+        result
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1014,6 +1075,16 @@ pub async fn get_sync_log_retention(app: AppHandle) -> Result<u32, String> {
 pub async fn set_sync_log_retention(app: AppHandle, limit: u32) -> Result<(), String> {
     background(move || history::set_retention(&mut app.state::<SyncStore>().connect()?, limit))
         .await
+}
+
+#[tauri::command]
+pub async fn get_sync_trash_retention(app: AppHandle) -> Result<u32, String> {
+    background(move || trash::retention(&app.state::<SyncStore>().connect()?)).await
+}
+
+#[tauri::command]
+pub async fn set_sync_trash_retention(app: AppHandle, months: u32) -> Result<(), String> {
+    background(move || trash::set_retention(&app.state::<SyncStore>().connect()?, months)).await
 }
 
 #[tauri::command]

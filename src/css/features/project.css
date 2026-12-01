@@ -22,7 +22,7 @@
   margin-inline: auto;
   padding: 8px 8px 18px;
 }
-.sync-project-form label { display: grid; min-width: 0; gap: 5px; }
+.sync-project-form label:has(ui-input, ui-stepper) { display: grid; min-width: 0; gap: 5px; }
 .sync-project-form__row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .sync-project-form__identity { grid-template-columns: minmax(0, 2fr) minmax(10rem, 1fr); }
 .sync-project-form__with-button { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }

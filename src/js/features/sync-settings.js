@@ -2,10 +2,15 @@ import { config } from "../core/config.js";
 
 export function render() {
   return `
-    <ui-panel heading="同步状态" desc="定时读取目录和文件元数据，发现可能的变更。卡片上的刷新按钮可核对文件内容。">
+    <ui-panel heading="自动刷新同步状态设置" desc="可组合选择刷新时机。自动刷新只检查文件状态。">
       <div class="sync-status-settings">
-        <ui-switch data-sync-setting="autoRefreshSyncStatus" label="自动更新状态"></ui-switch>
-        <label for="sync-status-interval">检查间隔（分钟）
+        <div class="sync-status-options" role="group" aria-label="自动刷新时机">
+          <ui-checkbox data-refresh-trigger="interval" label="定时刷新"></ui-checkbox>
+          <ui-checkbox data-refresh-trigger="home" label="切换到主页时刷新"></ui-checkbox>
+          <ui-checkbox data-refresh-trigger="startup" label="程序启动时刷新"></ui-checkbox>
+          <ui-checkbox id="disable-sync-status-refresh" label="不自动刷新"></ui-checkbox>
+        </div>
+        <label class="sync-status-interval" for="sync-status-interval">检查间隔（分钟）
           <ui-stepper id="sync-status-interval-field" min="1" max="1440" step="1"></ui-stepper>
         </label>
       </div>
@@ -25,13 +30,68 @@ export function render() {
         <p id="sync-log-retention-feedback" role="status" hidden></p>
       </div>
     </ui-panel>
-    <ui-panel heading="同步数据库" desc="项目配置和本机的同步记录保存在 sync.sqlite3 中。">
+    <ui-panel heading="远端回收区" desc="程序运行时会检查各项目的回收区，并永久清理超过保留期的文件。填 0 停止自动清理。">
+      <div class="sync-log-settings">
+        <label for="sync-trash-retention">保留月数
+          <ui-input id="sync-trash-retention-field" type="number" placeholder="3" disabled></ui-input>
+        </label>
+        <ui-button id="save-sync-trash-retention" variant="primary" disabled>保存</ui-button>
+        <p id="sync-trash-retention-feedback" role="status" hidden></p>
+      </div>
+    </ui-panel>
+    <ui-panel heading="同步数据库" desc="项目配置和日志保存在应用的 sync.sqlite3 中。文件基线和哈希缓存位于各项目的 .gogosync/state.sqlite3。">
       <ui-button id="open-sync-database-dir" variant="secondary">
         <i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i>打开数据库目录
       </ui-button>
       <p id="sync-database-feedback" role="status" hidden></p>
     </ui-panel>
   `;
+}
+
+function bindRetention(core, { name, resource, argument, min, max, saved }) {
+  const field = document.getElementById(`sync-${name}-retention-field`);
+  const save = document.getElementById(`save-sync-${name}-retention`);
+  const feedback = document.getElementById(`sync-${name}-retention-feedback`);
+  field.querySelector("input").id = `sync-${name}-retention`;
+  const message = (text) => {
+    feedback.textContent = text;
+    feedback.hidden = !text;
+  };
+  if (!core) {
+    message(`请在桌面应用中设置${resource}。`);
+    return;
+  }
+  core.invoke(`get_sync_${name}_retention`).then((value) => {
+    field.value = String(value);
+    field.disabled = false;
+    save.disabled = false;
+  }).catch((error) => message(String(error)));
+
+  async function saveRetention() {
+    if (save.disabled) return;
+    const raw = String(field.value).trim();
+    const value = Number(raw);
+    if (!raw || !Number.isInteger(value) || value < min || value > max) {
+      message(`请输入 ${min} 到 ${max.toLocaleString("zh-CN")} 之间的整数。`);
+      field.focus();
+      return;
+    }
+    field.disabled = true;
+    save.disabled = true;
+    try {
+      await core.invoke(`set_sync_${name}_retention`, { [argument]: value });
+      message(saved(value));
+    } catch (error) {
+      message(String(error));
+    } finally {
+      field.disabled = false;
+      save.disabled = false;
+    }
+  }
+  save.addEventListener("click", saveRetention);
+  field.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) saveRetention();
+  });
 }
 
 export function bindEvents() {
@@ -41,13 +101,35 @@ export function bindEvents() {
     toggle.checked = settings[key];
     toggle.addEventListener("change", () => config.set(key, toggle.checked, { immediate: true }));
   }
-  const autoRefresh = document.querySelector('[data-sync-setting="autoRefreshSyncStatus"]');
+  const triggers = [...document.querySelectorAll("[data-refresh-trigger]")];
+  const noRefresh = document.getElementById("disable-sync-status-refresh");
   const interval = document.getElementById("sync-status-interval-field");
   const intervalInput = interval.querySelector("input");
   intervalInput.id = "sync-status-interval";
   interval.value = settings.syncStatusIntervalMinutes;
-  interval.disabled = !autoRefresh.checked;
-  autoRefresh.addEventListener("change", () => { interval.disabled = !autoRefresh.checked; });
+  function showTriggers(selected) {
+    for (const checkbox of triggers) {
+      checkbox.checked = selected.includes(checkbox.dataset.refreshTrigger);
+    }
+    noRefresh.checked = selected.length === 0;
+    interval.disabled = !selected.includes("interval");
+  }
+  function saveTriggers(selected) {
+    showTriggers(selected);
+    config.set("syncStatusRefreshTriggers", selected);
+  }
+  showTriggers(settings.syncStatusRefreshTriggers);
+  for (const checkbox of triggers) {
+    checkbox.addEventListener("change", (event) => {
+      if (event.target !== checkbox) return;
+      saveTriggers(triggers.filter((option) => option.checked).map((option) => option.dataset.refreshTrigger));
+    });
+  }
+  noRefresh.addEventListener("change", (event) => {
+    if (event.target !== noRefresh) return;
+    if (noRefresh.checked) saveTriggers([]);
+    else showTriggers(config.get().syncStatusRefreshTriggers);
+  });
   interval.addEventListener("input", () => {
     const minutes = interval.value;
     if (Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440) {
@@ -58,51 +140,20 @@ export function bindEvents() {
   const button = document.getElementById("open-sync-database-dir");
   const feedback = document.getElementById("sync-database-feedback");
   const core = window.__TAURI__?.core;
-  const retention = document.getElementById("sync-log-retention-field");
-  const save = document.getElementById("save-sync-log-retention");
-  const logFeedback = document.getElementById("sync-log-retention-feedback");
-  retention.querySelector("input").id = "sync-log-retention";
-  const showLogFeedback = (text) => {
-    logFeedback.textContent = text;
-    logFeedback.hidden = !text;
-  };
+  bindRetention(core, {
+    name: "log", resource: "日志保留条数", argument: "limit", min: 1, max: 0xffffffff,
+    saved: (limit) => `已保存。每个项目保留最近 ${limit} 条日志。`,
+  });
+  bindRetention(core, {
+    name: "trash", resource: "回收区保留月数", argument: "months", min: 0, max: 1200,
+    saved: (months) => months ? `已保存。远端回收区保留 ${months} 个月。` : "已停止自动清理远端回收区。",
+  });
   if (!core) {
     button.setAttribute("disabled", "");
     feedback.textContent = "请在桌面应用中打开数据库目录。";
     feedback.hidden = false;
-    showLogFeedback("请在桌面应用中设置日志保留条数。");
     return;
   }
-  core.invoke("get_sync_log_retention").then((limit) => {
-    retention.value = String(limit);
-    retention.disabled = false;
-    save.disabled = false;
-  }).catch((error) => showLogFeedback(String(error)));
-
-  async function saveRetention() {
-    if (save.disabled) return;
-    const limit = Number(retention.value);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 0xffffffff) {
-      showLogFeedback("请输入 1 到 4,294,967,295 之间的整数。");
-      retention.focus();
-      return;
-    }
-    retention.disabled = true;
-    save.disabled = true;
-    try {
-      await core.invoke("set_sync_log_retention", { limit });
-      showLogFeedback(`已保存。每个项目保留最近 ${limit} 条日志。`);
-    } catch (error) {
-      showLogFeedback(String(error));
-    } finally {
-      retention.disabled = false;
-      save.disabled = false;
-    }
-  }
-  save.addEventListener("click", saveRetention);
-  retention.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.isComposing) saveRetention();
-  });
   button.addEventListener("click", async () => {
     button.setAttribute("disabled", "");
     feedback.hidden = true;

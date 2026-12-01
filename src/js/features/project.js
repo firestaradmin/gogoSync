@@ -29,6 +29,7 @@ export function render() {
             </div>
             <p id="local-sync-folder-feedback" class="sync-project-form__status" role="status" hidden></p>
           </div>
+          <ui-checkbox id="project-auto-refresh-status" label="参与自动刷新同步状态" title="按同步设置中的时机检查本项目。"></ui-checkbox>
           <section class="project-endpoints" aria-labelledby="project-endpoints-title">
             <header class="project-endpoints__header">
               <div>
@@ -104,6 +105,8 @@ export function bindEvents({ project } = {}) {
   title.focus();
 
   const form = document.querySelector(".sync-project-form");
+  const autoRefreshStatus = form.querySelector("#project-auto-refresh-status");
+  autoRefreshStatus.checked = project?.autoRefreshStatus ?? true;
   const field = (name) => form.querySelector(`:is(ui-input, ui-stepper)[name="${name}"]`);
   field("intervalMinutes").querySelector("input").id = "project-sync-interval";
   const list = form.querySelector(".project-endpoints__list");
@@ -144,8 +147,10 @@ export function bindEvents({ project } = {}) {
 
     const webdav = endpoint.kind === "webdav";
     row.querySelector("[data-webdav]").hidden = !webdav;
-    row.querySelector("[data-address-label]").textContent = webdav ? "WebDAV 地址" : "SMB 路径";
-    address.setAttribute("placeholder", webdav ? "https://nas.example.com/dav/folder/" : "\\\\nas\\share\\folder 或已挂载的路径");
+    row.querySelector("[data-address-label]").textContent = webdav ? "WebDAV 地址" : endpoint.kind === "local" ? "目标目录路径" : "SMB 路径";
+    address.setAttribute("placeholder", webdav
+      ? "https://nas.example.com/dav/folder/"
+      : endpoint.kind === "local" ? "目标文件夹的绝对路径" : "\\\\nas\\share\\folder 或已挂载的路径");
     row.addEventListener("input", () => showStatus(rowStatus, ""));
     testButton.addEventListener("click", async () => {
       const input = readEndpoint(row);
@@ -201,6 +206,7 @@ export function bindEvents({ project } = {}) {
       items: [
         { label: "SMB", icon: "ri-server-line", onClick: () => addEndpoint({ kind: "smb" }).focus() },
         { label: "WebDAV", icon: "ri-global-line", onClick: () => addEndpoint({ kind: "webdav" }).focus() },
+        { label: "本地目录", icon: "ri-folder-3-line", onClick: () => addEndpoint({ kind: "local" }).focus() },
       ],
       onClose() {
         trigger.setAttribute("aria-expanded", "false");
@@ -269,6 +275,7 @@ export function bindEvents({ project } = {}) {
     const input = Object.fromEntries(names.map((name) => [name, field(name).value]));
     input.id = project?.id ?? null;
     input.intervalMinutes = Number(input.intervalMinutes);
+    input.autoRefreshStatus = autoRefreshStatus.checked;
     input.endpoints = [...list.children].map(readEndpoint);
     if (!Number.isInteger(input.intervalMinutes) || input.intervalMinutes < 0 || input.intervalMinutes > 1440) {
       showStatus(status, "请输入 0 到 1440 之间的整数分钟。", true);

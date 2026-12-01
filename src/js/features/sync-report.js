@@ -5,6 +5,7 @@ const metrics = [
   { count: "downloaded", action: "download", label: "下载", icon: "ri-download-cloud-2-line", description: "从 NAS 传到这台电脑的文件数。" },
   { count: "conflicts", action: "conflict", label: "冲突", icon: "ri-error-warning-line", description: "两端的同名文件内容不同，且无法安全判断应采用哪一份。两端文件都会保留。" },
   { count: "skipped", action: "missing", label: "缺失", icon: "ri-file-warning-line", description: "以前同步过、现在只在一端存在的文件数。本轮保留现有文件。" },
+  { count: "deleted", action: "delete_remote", label: "远端删除", icon: "ri-delete-bin-line", description: "手动确认后，从远端目录移入回收区的文件数。" },
 ];
 const dates = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 const logDates = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "medium" });
@@ -27,28 +28,19 @@ function icon(className) {
 }
 
 function protocolFor(report) {
+  if (report.protocol === "本地目录") {
+    return { label: report.protocol, icon: "ri-folder-3-line", description: "本轮访问同一台电脑上的目标目录。" };
+  }
   return report.protocol === "SMB"
     ? { label: "SMB", icon: "ri-server-line", description: "本轮通过 SMB 共享目录访问 NAS。" }
     : { label: "WebDAV", icon: "ri-global-line", description: "本轮通过 WebDAV（HTTPS）访问 NAS。" };
-}
-
-export function renderMetricTags(list, report) {
-  list.hidden = false;
-  for (const metric of metrics) {
-    const value = report[metric.count];
-    const tag = document.createElement("li");
-    tag.title = metric.description;
-    tag.tabIndex = 0;
-    if (value > 0 && (metric.action === "conflict" || metric.action === "missing")) tag.dataset.tone = "attention";
-    tag.append(icon(metric.icon), element("span", `${metric.label} ${value}`));
-    list.append(tag);
-  }
 }
 
 function summaryFor(report, preview, error) {
   if (error) return { tone: "failure", label: preview ? "预览失败" : "同步失败", icon: "ri-error-warning-line" };
   if (!report) return { tone: "neutral", label: "暂无同步日志", icon: "ri-history-line" };
   if (report.conflicts || report.skipped) return { tone: "attention", label: "有文件需要留意", icon: "ri-alert-line" };
+  if (report.deleted) return { tone: "success", label: "远端文件已移入回收区", icon: "ri-delete-bin-line" };
   if (report.uploaded || report.downloaded) {
     return preview
       ? { tone: "neutral", label: "有文件待同步", icon: "ri-folder-transfer-line" }
@@ -70,7 +62,8 @@ function renderStats(report) {
   stats.setAttribute("role", "list");
   stats.setAttribute("aria-label", "同步统计");
   for (const metric of metrics) {
-    const value = report[metric.count];
+    const value = report[metric.count] ?? 0;
+    if (metric.count === "deleted" && !value) continue;
     const stat = element("li", "", "sync-report__stat");
     if (value > 0) stat.dataset.action = metric.action;
     stat.title = metric.description;
@@ -100,7 +93,7 @@ function renderItems(items) {
   heading.append(element("h4", "文件明细"), element("span", `${items.length} 项`));
   section.append(heading);
 
-  const order = ["conflict", "missing", "upload", "download"];
+  const order = ["conflict", "missing", "upload", "download", "delete_remote"];
   const sorted = [...items].sort((a, b) => order.indexOf(a.action) - order.indexOf(b.action));
   const list = element("ul", "", "sync-report__list");
   list.setAttribute("role", "list");
@@ -141,13 +134,20 @@ function openReportModal(title, project, body, { files, attempt } = {}) {
   return panel;
 }
 
-export function openSyncReport(project, { preview = false, report, error, attempt = project.lastAttempt } = {}) {
+export function openSyncReport(project, { preview = false, report, error, attempt = project.lastAttempt, title } = {}) {
   const body = element("div", "", "sync-report");
   body.append(renderSummary(report, preview, error));
   if (error) body.append(element("p", error, "sync-report__error"));
   if (report) {
     if (error) body.append(element("h4", "此前完成的同步", "sync-report__previous"));
     body.append(renderConnection(report), renderStats(report));
+    if (report.indexWarning) {
+      body.append(element("p", `共享索引提示 · ${report.indexWarning}`, "sync-report__error"));
+    }
+    if (report.trashPath) body.append(element("p", `远端回收位置 ${report.trashPath}`));
+    for (const failure of report.resolutionErrors ?? []) {
+      body.append(element("p", `${failure.path} · ${failure.error}`, "sync-report__error"));
+    }
     if (report.fallback) {
       const details = element("details", "", "sync-report__fallback");
       const toggle = element("summary", "已切换到备用入口");
@@ -157,7 +157,7 @@ export function openSyncReport(project, { preview = false, report, error, attemp
     }
     if (report.items.length) body.append(renderItems(report.items));
   }
-  openReportModal(preview ? "同步预览" : "同步日志", project, body, {
+  openReportModal(title ?? (preview ? "同步预览" : "同步日志"), project, body, {
     files: report?.items.length,
     attempt: preview ? null : attempt,
   });

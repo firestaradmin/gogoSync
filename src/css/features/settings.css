@@ -200,7 +200,8 @@
 .sync-log-settings label { display: grid; gap: 5px; }
 .sync-notification-settings { display: flex; flex-wrap: wrap; gap: 12px 24px; }
 .sync-status-settings { display: grid; justify-items: start; gap: 14px; }
-.sync-status-settings label { display: grid; width: min(100%, 12rem); gap: 5px; }
+.sync-status-options { display: flex; flex-wrap: wrap; gap: 10px 20px; }
+.sync-status-interval { display: grid; width: min(100%, 12rem); gap: 5px; }
 .sync-log-settings p { grid-column: 1 / -1; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
 #content-body:has(.sync-log-settings) > ui-panel + ui-panel { margin-top: 12px; }
 

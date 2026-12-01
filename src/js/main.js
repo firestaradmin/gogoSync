@@ -87,7 +87,6 @@ async function init() {
   initGlassSettings();
   initWindowControls();
   initSyncNotifications();
-  initSyncStatusRefresh();
 
   // 初始化侧边栏折叠状态同步（需在 initNavigation 之前，以便正确控制按钮初始可见性）
   initSidebar();
@@ -99,6 +98,7 @@ async function init() {
 
   // 默认导航到主页
   navigate("home");
+  initSyncStatusRefresh();
 }
 
 document.addEventListener("DOMContentLoaded", init);

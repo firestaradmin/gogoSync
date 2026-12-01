@@ -1511,6 +1511,7 @@ name = "gogosync"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "keyring",
  "percent-encoding",
  "quick-xml",
