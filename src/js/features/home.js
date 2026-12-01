@@ -1,10 +1,11 @@
 import { UiContextMenu } from "my-tauri-ui-kit";
 import { openModal } from "../components/modal.js";
 import { openMissingFiles } from "./missing-files.js";
+import { chooseLocalRecovery, selectProjectDirectory } from "./project-files.js";
 import { navigate } from "../core/router.js";
 import { formatSyncDate, openSyncHistory, openSyncReport } from "./sync-report.js";
 import { notifySyncOutcome } from "./sync-outcome.js";
-import { projectStatusOutcome } from "./sync-status.js";
+import { isLocalDirectoryMissing, missingDirectoryMessage, projectStatusOutcome } from "./sync-status.js";
 
 const tauri = () => window.__TAURI__;
 const invoke = (command, args) => tauri().core.invoke(command, args);
@@ -17,11 +18,16 @@ const reportActions = {
 };
 
 export function headerActions() {
-  return `<ui-button id="add-sync-project" variant="primary"><i slot="icon" class="ri-add-line" aria-hidden="true"></i>添加项目</ui-button>`;
+  return `<ui-button id="import-sync-project" variant="secondary"><i slot="icon" class="ri-import-line" aria-hidden="true"></i>导入/恢复项目</ui-button>
+    <ui-button id="add-sync-project" variant="primary"><i slot="icon" class="ri-add-line" aria-hidden="true"></i>添加项目</ui-button>`;
 }
 
 export function render() {
   return `
+    <div class="projects-filters">
+      <label>搜索项目<ui-input id="search-projects" type="search" placeholder="项目名称、本地路径或标签"></ui-input></label>
+      <label>项目标签<ui-select id="filter-project-tags"><option value="">全部标签</option></ui-select></label>
+    </div>
     <p id="projects-feedback" class="projects-feedback" role="status" hidden></p>
     <div id="recent-projects" class="projects-grid" aria-label="最近的同步项目"></div>
     <template id="project-card-template">
@@ -30,7 +36,13 @@ export function render() {
           <header class="project-card__header">
             <h3 class="project-card__title"><ui-button class="project-card__name" variant="ghost" size="lg" data-action="open">
               <i slot="icon" class="ri-folder-transfer-line project-card__icon" aria-hidden="true"></i>
-              <span class="project-card__name-label"><span data-field="name"></span><span data-field="protocol"></span></span>
+              <span class="project-card__name-label">
+                <span class="project-card__name-row">
+                  <span data-field="name"></span>
+                  <span class="project-card__tags" data-field="tags" hidden></span>
+                </span>
+                <span data-field="protocol"></span>
+              </span>
               <i class="ri-arrow-right-s-line project-card__chevron" aria-hidden="true"></i>
             </ui-button></h3>
           </header>
@@ -49,7 +61,7 @@ export function render() {
           </div>
           <footer class="project-card__actions">
             <div class="project-card__primary-actions">
-              <ui-split-button variant="primary" size="sm" data-action="sync" menu-label="选择同步入口"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>立即同步</ui-split-button>
+              <ui-split-button variant="primary" size="sm" data-action="sync" menu-label="选择同步入口"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span data-field="primary-label">立即同步</span></ui-split-button>
             </div>
             <div class="project-card__secondary-actions">
               <ui-button variant="ghost" size="sm" data-action="more"><i slot="icon" class="ri-more-2-line" aria-hidden="true"></i>更多操作</ui-button>
@@ -71,6 +83,9 @@ export function bindEvents() {
   const grid = document.getElementById("recent-projects");
   const feedback = document.getElementById("projects-feedback");
   const add = document.getElementById("add-sync-project");
+  const importButton = document.getElementById("import-sync-project");
+  const search = document.getElementById("search-projects");
+  const tagFilter = document.getElementById("filter-project-tags");
   const template = document.getElementById("project-card-template");
   const busy = new Map();
   let projects = [];
@@ -78,6 +93,20 @@ export function bindEvents() {
   let unlisten;
   let projectMenu;
   let deleteDialog;
+  let tagChoices = "";
+
+  function updateTags() {
+    const tags = new Map();
+    for (const project of projects) {
+      for (const tag of project.tags ?? []) tags.set(tag.toLowerCase(), tag);
+    }
+    const options = [...tags].sort(([, left], [, right]) => left.localeCompare(right, "zh-CN"));
+    const key = JSON.stringify(options);
+    if (key === tagChoices) return;
+    tagChoices = key;
+    const selected = tagFilter.value;
+    tagFilter.options = [{ value: "", label: "全部标签" }, ...options.map(([value, label]) => ({ value, label, selected: value === selected }))];
+  }
 
   function message(text, error = true) {
     feedback.textContent = text;
@@ -90,7 +119,13 @@ export function bindEvents() {
     const focused = document.activeElement?.closest("[data-action]");
     const focusProject = focused?.closest("[data-project]")?.dataset.project;
     const cards = document.createDocumentFragment();
-    for (const project of projects) {
+    const query = search.value.trim().toLowerCase();
+    const tag = tagFilter.value;
+    const visible = projects.filter((project) => {
+      const tags = (project.tags ?? []).map((value) => value.toLowerCase());
+      return (!tag || tags.includes(tag)) && (!query || [project.name.toLowerCase(), project.localPath.toLowerCase(), ...tags].some((value) => value.includes(query)));
+    });
+    for (const project of visible) {
       const card = template.content.cloneNode(true).querySelector("ui-panel");
       const field = (name) => card.querySelector(`[data-field="${name}"]`);
       const button = (action) => card.querySelector(`[data-action="${action}"]`);
@@ -99,18 +134,39 @@ export function bindEvents() {
       field("name").textContent = project.name;
       field("protocol").textContent = protocols(project);
       field("path").textContent = project.localPath;
+      const tags = project.tags ?? [];
+      const list = field("tags");
+      list.hidden = tags.length === 0;
+      for (const tag of tags.slice(0, 3)) {
+        const item = document.createElement("span");
+        item.textContent = tag;
+        item.title = tag;
+        list.append(item);
+      }
+      if (tags.length > 3) {
+        const item = document.createElement("span");
+        item.textContent = `+${tags.length - 3}`;
+        item.title = tags.slice(3).join("、");
+        list.append(item);
+      }
       button("open-folder").title = `打开本地文件夹\n${project.localPath}`;
       const active = project.running || busy.has(project.id);
+      const missingDirectory = isLocalDirectoryMissing(project);
       const split = button("sync");
-      split.items = project.endpoints.map((entry) => ({
+      split.items = missingDirectory ? [] : project.endpoints.map((entry) => ({
         value: entry.id,
         label: `${entry.name || protocolLabels[entry.kind]} · ${entry.address}`,
         icon: protocolIcons[entry.kind],
       }));
-      split.addEventListener("activate", () => runProject(project));
+      if (missingDirectory) {
+        split.classList.add("project-card__handle-missing");
+        split.querySelector('[slot="icon"]').className = "ri-folder-warning-line";
+        field("primary-label").textContent = "处理";
+      }
+      split.addEventListener("activate", () => missingDirectory ? recoverLocalDirectory(project) : runProject(project));
       split.addEventListener("select", ({ detail }) => runProject(project, { endpointId: detail.value }));
       const outcome = projectStatusOutcome(project, busy.get(project.id));
-      button("refresh-status").title = active ? outcome.label : `点击刷新状态\n${outcome.action}`;
+      button("refresh-status").title = active || missingDirectory ? `${outcome.label}\n${outcome.action}` : `点击刷新状态\n${outcome.action}`;
       split.dataset.syncHint = `${outcome.label}\n${outcome.action}`;
       const statusIcon = field("status-icon");
       statusIcon.className = outcome.icon;
@@ -121,10 +177,10 @@ export function bindEvents() {
         ? `上次同步 · ${formatSyncDate(project.lastAttempt)} · ${schedule}`
         : schedule;
       const error = project.fileStatus?.error || project.lastError;
-      if (!active && error) {
+      if (!active && !missingDirectory && error) {
         field("error").textContent = error;
         field("error").hidden = false;
-      } else if (!active && project.lastReport?.indexWarning) {
+      } else if (!active && !missingDirectory && project.lastReport?.indexWarning) {
         field("error").textContent = `共享索引提示 · ${project.lastReport.indexWarning}`;
         field("error").hidden = false;
       }
@@ -134,11 +190,11 @@ export function bindEvents() {
       }
       cards.append(card);
     }
-    if (!projects.length) {
+    if (!visible.length) {
       const empty = document.createElement("ui-panel");
       empty.className = "projects-empty";
-      empty.setAttribute("heading", "暂无同步项目");
-      empty.setAttribute("desc", "添加一个项目，连接此电脑上的文件夹和 NAS。");
+      empty.setAttribute("heading", projects.length ? "没有匹配的项目" : "暂无同步项目");
+      empty.setAttribute("desc", projects.length ? "可以更换搜索词或选择其他标签。" : "添加一个项目，连接此电脑上的文件夹和 NAS。");
       cards.append(empty);
     }
     grid.replaceChildren(cards);
@@ -158,7 +214,7 @@ export function bindEvents() {
     const request = ++revision;
     try {
       const updated = await invoke("list_sync_projects");
-      if (request === revision && grid.isConnected) { projects = updated; draw(); }
+      if (request === revision && grid.isConnected) { projects = updated; updateTags(); draw(); }
     } catch (err) {
       if (request === revision) message(String(err));
     }
@@ -180,9 +236,12 @@ export function bindEvents() {
     } finally {
       busy.delete(id);
     }
-    if (!preview) notifySyncOutcome(project.name, report, !!error);
+    const missingDirectory = error === missingDirectoryMessage;
+    if (!preview && !missingDirectory) notifySyncOutcome(project.name, report, !!error);
     if (grid.isConnected) {
-      if (showPreview) {
+      if (missingDirectory) {
+        recoverLocalDirectory(project);
+      } else if (showPreview) {
         openSyncReport(project, { preview, report, error, attempt, title: reportActions[operation]?.label });
       } else if (!preview && report?.localMissing?.length) {
         offerMissingFiles(project, report);
@@ -194,6 +253,29 @@ export function bindEvents() {
       if (preview) draw();
       refresh();
     }
+  }
+
+  function recoverLocalDirectory(project) {
+    chooseLocalRecovery(project, {
+      async redownload() {
+        if (busy.has(project.id)) throw new Error("项目正在执行，请稍后重试");
+        busy.set(project.id, "正在下载项目…");
+        draw();
+        try {
+          const report = await invoke("redownload_sync_local_project", { id: project.id });
+          if (grid.isConnected) message(`本地目录已恢复，下载 ${report.downloaded} 个文件。`, false);
+        } finally {
+          busy.delete(project.id);
+          if (grid.isConnected) void refresh();
+        }
+      },
+      chooseMoved() {
+        selectProjectDirectory({ project, restoreProject: true, onComplete: () => {
+          if (grid.isConnected) { message("已重新关联本地目录。", false); void refresh(); }
+        } });
+      },
+      removeProject() { confirmDelete(project, { missingDirectory: true }); },
+    });
   }
 
   function offerMissingFiles(project, report) {
@@ -229,7 +311,7 @@ export function bindEvents() {
     }
   }
 
-  function confirmDelete(project) {
+  function confirmDelete(project, { missingDirectory = false } = {}) {
     if (deleteDialog || busy.has(project.id)) return;
     deleteDialog = openModal({
       title: `删除项目「${project.name}」？`,
@@ -238,8 +320,8 @@ export function bindEvents() {
         <div class="project-delete">
           <p>删除此电脑上的项目配置和同步日志。NAS 上的文件会保留。</p>
           <div class="project-delete__path">本地目录 <strong></strong></div>
-          <ui-checkbox label="同时清理本地文件"></ui-checkbox>
-          <p class="project-delete__warning is-error" hidden>本地文件将被永久删除。项目目录及其 .gogosync 标识会保留。</p>
+          ${missingDirectory ? "" : `<ui-checkbox label="同时清理本地文件"></ui-checkbox>
+          <p class="project-delete__warning is-error" hidden>本地文件将被永久删除。项目目录及其 .gogosync 标识会保留。</p>`}
           <p class="is-error" role="alert" hidden></p>
         </div>`,
       footer: `
@@ -253,16 +335,16 @@ export function bindEvents() {
         const error = bodyEl.querySelector("[role=alert]");
         const confirm = footerEl.querySelector("[data-confirm]");
         const confirmLabel = confirm.querySelector("[data-confirm-label]");
-        checkbox.addEventListener("change", () => {
+        checkbox?.addEventListener("change", () => {
           warning.hidden = !checkbox.checked;
           confirmLabel.textContent = checkbox.checked ? "删除项目并清理文件" : "删除项目";
         });
         footerEl.querySelector("[data-cancel]").addEventListener("click", close);
         confirm.addEventListener("click", async () => {
           if (busy.has(project.id)) return;
-          const clearLocal = checkbox.checked;
+          const clearLocal = checkbox?.checked ?? false;
           confirm.disabled = true;
-          checkbox.disabled = true;
+          if (checkbox) checkbox.disabled = true;
           error.hidden = true;
           busy.set(project.id, "正在删除项目…");
           draw();
@@ -274,7 +356,7 @@ export function bindEvents() {
               error.textContent = String(err);
               error.hidden = false;
               confirm.disabled = false;
-              checkbox.disabled = false;
+              if (checkbox) checkbox.disabled = false;
             } else if (grid.isConnected) {
               message(String(err));
             }
@@ -306,6 +388,9 @@ export function bindEvents() {
       items: [
         { label: "打开本地文件夹", icon: "ri-folder-open-line", onClick: () => openLocalFolder(project) },
         { label: "编辑项目", icon: "ri-pencil-line", disabled, onClick: () => navigate("project", { project }) },
+        { label: "迁移本地文件夹", icon: "ri-folder-transfer-line", disabled, onClick: () => selectProjectDirectory({
+          project, onComplete: () => { if (grid.isConnected) { message("本地文件夹已迁移。", false); void refresh(); } },
+        }) },
         {
           label: project.pinned ? "取消置顶" : "置顶",
           icon: project.pinned ? "ri-pushpin-fill" : "ri-pushpin-line",
@@ -340,11 +425,36 @@ export function bindEvents() {
 
   if (!tauri()) {
     add.setAttribute("disabled", "");
+    importButton.setAttribute("disabled", "");
     message("请打开桌面应用来连接目录并运行同步。", false);
     draw();
     return;
   }
   add.addEventListener("click", () => navigate("project"));
+  importButton.addEventListener("click", () => {
+    const trigger = importButton.querySelector("button");
+    const menu = UiContextMenu.open({
+      anchor: trigger, placement: "auto", keyboardNavigation: true,
+      items: [
+        { label: "导入远端项目", icon: "ri-download-cloud-line", onClick: () => navigate("project", { importExisting: true }) },
+        { label: "恢复本地项目", icon: "ri-folder-history-line", onClick: () => selectProjectDirectory({
+          onComplete: () => { if (grid.isConnected) { message("本地项目已恢复。", false); void refresh(); } },
+        }) },
+      ],
+      onClose() {
+        trigger.setAttribute("aria-expanded", "false");
+        trigger.removeAttribute("aria-controls");
+        if (trigger.isConnected && menu.contains(document.activeElement)) trigger.focus();
+      },
+    });
+    projectMenu = menu;
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", menu.id);
+  });
+  importButton.querySelector("button").setAttribute("aria-haspopup", "menu");
+  importButton.querySelector("button").setAttribute("aria-expanded", "false");
+  search.addEventListener("input", draw);
+  tagFilter.addEventListener("change", draw);
   grid.addEventListener("contextmenu", openTitleMenu);
   grid.addEventListener("keydown", (event) => {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openTitleMenu(event);
@@ -355,6 +465,7 @@ export function bindEvents() {
     const project = projects.find(({ id }) => id === button.closest("[data-project]")?.dataset.project);
     if (!project) return;
     const action = button.dataset.action;
+    if (isLocalDirectoryMissing(project) && ["open-folder", "refresh-status"].includes(action)) { recoverLocalDirectory(project); return; }
     if (action === "open-folder") { openLocalFolder(project); return; }
     if (action === "open") { navigate("project", { project }); return; }
     if (action === "refresh-status") { runProject(project, { preview: true, showPreview: false }); return; }

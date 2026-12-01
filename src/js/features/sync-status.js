@@ -45,6 +45,12 @@ export function initSyncStatusRefresh() {
 const pending = { label: "待确认", icon: "ri-question-line", tone: "info", action: "文件状态尚未确认，也可以直接点击「立即同步」。" };
 const changed = { label: "发现变更", icon: "ri-arrow-left-right-line", tone: "info" };
 const failed = { label: "操作失败", icon: "ri-error-warning-line", tone: "error" };
+export const missingDirectoryMessage = "找不到本地项目目录";
+
+export function isLocalDirectoryMissing(project) {
+  return project.fileStatus?.state === "localDirectoryMissing"
+    || (!project.fileStatus && project.lastError === missingDirectoryMessage);
+}
 
 const checks = new Map(Object.entries({
   equal: { label: "两端文件一致", icon: "ri-checkbox-circle-line", tone: "success", action: "目前无需同步。" },
@@ -65,6 +71,9 @@ export function projectStatusOutcome(project, busyLabel) {
       tone: "info",
       action: "请等待当前操作完成。",
     };
+  }
+  if (isLocalDirectoryMissing(project)) {
+    return { label: "本地目录缺失", icon: "ri-folder-warning-line", tone: "warning", action: "点击选择恢复方式。" };
   }
   return checks.get(project.fileStatus?.state) ?? pending;
 }

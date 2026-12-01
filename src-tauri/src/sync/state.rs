@@ -25,6 +25,33 @@ pub(super) fn device_id(db: &Connection) -> Result<String> {
 }
 
 impl ProjectState {
+    fn database(local: &Folder, marker: &LocalMarker) -> Result<Self> {
+        marker.ensure(local)?;
+        let path = local.path(".gogosync/state.sqlite3")?;
+        // SQLite may open these alongside the database during recovery.
+        local.path(".gogosync/state.sqlite3-journal")?;
+        local.path(".gogosync/state.sqlite3-wal")?;
+        local.path(".gogosync/state.sqlite3-shm")?;
+        Self::initialize(Connection::open(path).context("无法打开项目状态数据库")?)
+    }
+
+    pub fn restore_baseline(
+        local: &Folder,
+        marker: &LocalMarker,
+        registry: &Connection,
+        versions: &BTreeMap<String, Version>,
+    ) -> Result<()> {
+        let device = device_id(registry)?;
+        let owner = format!("{device}:{}:{}", marker.local_id, marker.remote_id);
+        let state = Self::database(local, marker)?;
+        let tx = state.0.unchecked_transaction()?;
+        state.put("owner", &owner)?;
+        for (path, version) in versions {
+            state.record(path, version)?;
+        }
+        Ok(tx.commit()?)
+    }
+
     pub fn open(
         local: &Folder,
         marker: &LocalMarker,
@@ -33,13 +60,7 @@ impl ProjectState {
     ) -> Result<Self> {
         let device = device_id(registry)?;
         let owner = format!("{device}:{}:{}", marker.local_id, marker.remote_id);
-        marker.ensure(local)?;
-        let path = local.path(".gogosync/state.sqlite3")?;
-        // SQLite may open these alongside the database during recovery.
-        local.path(".gogosync/state.sqlite3-journal")?;
-        local.path(".gogosync/state.sqlite3-wal")?;
-        local.path(".gogosync/state.sqlite3-shm")?;
-        let state = Self::initialize(Connection::open(path).context("无法打开项目状态数据库")?)?;
+        let state = Self::database(local, marker)?;
         let tx = state.0.unchecked_transaction()?;
         let previous: Option<String> = tx
             .query_row("SELECT value FROM settings WHERE key='owner'", [], |row| {
@@ -203,7 +224,10 @@ impl ProjectState {
     pub fn observation(&self, snapshot: &Snapshot) -> Result<Option<Snapshot>> {
         let key = format!("observation:{}", snapshot.endpoint_id);
         if let Some(previous) = self.get(&key)? {
-            return Ok(Some(serde_json::from_str(&previous)?));
+            let previous: Snapshot = serde_json::from_str(&previous)?;
+            if previous.rules_revision == snapshot.rules_revision {
+                return Ok(Some(previous));
+            }
         }
         self.set_observation(snapshot)?;
         Ok(None)

@@ -6,6 +6,37 @@
 }
 
 .projects-empty { grid-column: 1 / -1; }
+.content__header:has(#import-sync-project) { flex-wrap: wrap; }
+.content__header-actions:has(#import-sync-project) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-inline-size: 100%;
+}
+.projects-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px 14px;
+  max-inline-size: 38rem;
+  margin-block-end: 16px;
+}
+.projects-filters label { display: grid; gap: 5px; min-inline-size: 0; color: var(--text-secondary); }
+.projects-filters label:first-child { flex: 1 1 14rem; }
+.projects-filters label:last-child { flex: 0 1 10rem; }
+.project-card__tags { display: flex; flex-wrap: wrap; gap: 4px; min-inline-size: 0; max-inline-size: 100%; }
+.project-card__tags[hidden] { display: none; }
+.project-card__tags > span {
+  background: var(--accent-selected);
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  font-size: 0.78rem;
+}
 .projects-feedback { margin: 0 0 16px; overflow-wrap: anywhere; }
 .projects-feedback.is-error,
 .project-card__status .is-error,
@@ -30,6 +61,7 @@
   text-align: start;
   white-space: normal;
 }
+.project-card__name-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; min-inline-size: 0; }
 .project-card__name [data-field="name"] { color: var(--text-primary); font-weight: 650; }
 .project-card__name [data-field="protocol"] { color: var(--text-secondary); font-size: 0.82rem; }
 .project-card__chevron { flex: none; color: var(--text-secondary); font-size: 0.87em; }
@@ -84,4 +116,10 @@
 }
 .project-card__primary-actions, .project-card__secondary-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .project-card__primary-actions { --control-padding-sm: 6px 9px; }
+.project-card__handle-missing {
+  --accent-base: #e9a545;
+  --accent-hover: #f0b25d;
+  --accent-active: #d89537;
+  --text-on-accent: #241606;
+}
 .project-card__secondary-actions { --control-padding-sm: 6px 7px; margin-inline-start: auto; }

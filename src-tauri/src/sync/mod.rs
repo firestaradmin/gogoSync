@@ -2,6 +2,8 @@ mod engine;
 mod folder;
 mod history;
 mod index;
+pub(crate) mod project_files;
+mod rules;
 mod state;
 mod status;
 mod trash;
@@ -40,6 +42,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_id: Option<Uuid>,
     interval_minutes: u32,
+    #[serde(default)]
+    tags: Vec<String>,
     #[serde(
         default,
         alias = "autoRefreshStatus",
@@ -56,6 +60,9 @@ pub struct ProjectInput {
     local_path: String,
     endpoints: Vec<EndpointInput>,
     interval_minutes: u32,
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    import_existing: bool,
     auto_refresh_mode: Option<RefreshMode>,
     auto_refresh_status: Option<bool>,
 }
@@ -523,6 +530,27 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
     if endpoints.iter().any(|entry| !names.insert(&entry.name)) {
         bail!("远端路径名称不能重复");
     }
+    let mut tags = Vec::new();
+    let mut tag_keys = HashSet::new();
+    if let Some(values) = &input.tags {
+        for tag in values
+            .iter()
+            .map(|tag| tag.trim())
+            .filter(|tag| !tag.is_empty())
+        {
+            if tag.chars().count() > 32 || tag.chars().any(char::is_control) {
+                bail!("每个标签最多 32 个字符，且不能包含控制字符");
+            }
+            if tag_keys.insert(tag.to_lowercase()) {
+                tags.push(tag.to_owned());
+            }
+        }
+        if tags.len() > 20 {
+            bail!("每个项目最多支持 20 个标签");
+        }
+    } else if let Some(previous) = old {
+        tags.clone_from(&previous.tags);
+    }
     Ok(Project {
         id,
         name,
@@ -531,6 +559,7 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
         remote_id: old.and_then(|project| project.remote_id),
         local_id: old.and_then(|project| project.local_id),
         interval_minutes: input.interval_minutes,
+        tags,
         auto_refresh_mode: input
             .auto_refresh_mode
             .or_else(|| input.auto_refresh_status.map(RefreshMode::from))
@@ -622,7 +651,8 @@ fn save(app: &AppHandle, input: ProjectInput) -> Result<String> {
                 },
             )
         });
-    let verified = engine::verify_endpoints(&local, project.remote_id, candidates)?;
+    let verified =
+        engine::verify_endpoints(&local, project.remote_id, candidates, input.import_existing)?;
     project.remote_id = Some(verified);
     let binding = LocalMarker {
         local_id: match marker {
@@ -692,12 +722,36 @@ fn binding_id(project: &Project) -> Result<Uuid> {
     }
 }
 
-fn verified_local(project: &Project) -> Result<(folder::Folder, LocalMarker)> {
-    let local = engine::local_path(&project.local_path)?;
-    let binding = LocalMarker {
+#[derive(Debug)]
+struct LocalDirectoryMissing;
+
+impl std::fmt::Display for LocalDirectoryMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("找不到本地项目目录")
+    }
+}
+
+impl std::error::Error for LocalDirectoryMissing {}
+
+fn project_marker(project: &Project) -> Result<LocalMarker> {
+    Ok(LocalMarker {
         local_id: binding_id(project)?,
         remote_id: project.remote_id.context("未获取到 NAS 项目标识")?,
-    };
+    })
+}
+
+fn verified_local(project: &Project) -> Result<(folder::Folder, LocalMarker)> {
+    let local = engine::local_path(&project.local_path).map_err(|error| {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            LocalDirectoryMissing.into()
+        } else {
+            error
+        }
+    })?;
+    let binding = project_marker(project)?;
     match LocalMarker::read(&local)? {
         Some(marker) if marker == binding => (),
         None if project.local_id.is_none() => (),
@@ -742,10 +796,13 @@ fn sync(
     if preview {
         store.update_file_check(id, |check| match &mut result {
             Ok(report) => check.verified(report, now()),
-            Err(error) => check.failed(now(), false, format!("{error:#}")),
+            Err(error) => check.failed(now(), false, error),
         });
     } else {
-        store.update_file_check(id, |check| check.synced(result.as_ref().ok(), now()));
+        store.update_file_check(id, |check| match &result {
+            Err(error) if error.is::<LocalDirectoryMissing>() => check.failed(now(), false, error),
+            _ => check.synced(result.as_ref().ok(), now()),
+        });
         let update = match &result {
             Ok(report) => history::record(
                 &mut db,
@@ -825,7 +882,7 @@ pub async fn poll_sync_statuses(app: AppHandle) -> Result<(), String> {
             })();
             if let Err(error) = result {
                 store.update_file_check(&id, |check| {
-                    check.failed(now(), mode == RefreshMode::Light, format!("{error:#}"))
+                    check.failed(now(), mode == RefreshMode::Light, &error)
                 });
             }
             drop(guard);
@@ -879,6 +936,7 @@ pub async fn test_sync_endpoint(
     project_id: Option<String>,
     local_path: String,
     input: EndpointInput,
+    import_existing: Option<bool>,
 ) -> Result<String, String> {
     background(move || {
         let db = app.state::<SyncStore>().connect()?;
@@ -900,7 +958,14 @@ pub async fn test_sync_endpoint(
             None => None,
         };
         let expected = project.and_then(|p| p.remote_id);
-        Ok(engine::test_endpoint(&entry, local.as_ref(), password, expected)?.to_owned())
+        Ok(engine::test_endpoint(
+            &entry,
+            local.as_ref(),
+            password,
+            expected,
+            import_existing.unwrap_or_default(),
+        )?
+        .to_owned())
     })
     .await
 }
@@ -1032,6 +1097,7 @@ fn deleting_a_project_only_clears_verified_local_files_when_selected() -> Result
         remote_id: Some(marker.remote_id),
         local_id: Some(marker.local_id),
         interval_minutes: 0,
+        tags: Vec::new(),
         auto_refresh_mode: RefreshMode::Light,
     };
     let db = store.connect()?;

@@ -189,7 +189,10 @@ impl WebDav {
         Ok(segments.join("/"))
     }
 
-    pub fn scan(&self) -> Result<BTreeMap<String, FileEntry>> {
+    pub fn scan(
+        &self,
+        exclude: impl Fn(&str, bool) -> bool,
+    ) -> Result<BTreeMap<String, FileEntry>> {
         let mut pending = vec![String::new()];
         let mut visited = BTreeSet::new();
         let mut files = BTreeMap::new();
@@ -198,8 +201,12 @@ impl WebDav {
                 bail!("WebDAV 重复返回目录：{parent}");
             }
             let (directories, entries) = self.list(&parent, false)?;
-            pending.extend(directories.into_keys());
-            files.extend(entries);
+            pending.extend(directories.into_keys().filter(|path| !exclude(path, true)));
+            files.extend(
+                entries
+                    .into_iter()
+                    .filter(|(path, _)| !exclude(path, false)),
+            );
         }
         Ok(files)
     }
@@ -646,7 +653,7 @@ mod tests {
             user: None,
             password: None,
         };
-        let files = dav.scan().unwrap();
+        let files = dav.scan(|_, _| false).unwrap();
         assert_eq!(files["资料/plan.txt"].tag.as_deref(), Some("\"v1\""));
         assert_eq!(files["资料/plan.txt"].size, Some(4));
         assert_eq!(

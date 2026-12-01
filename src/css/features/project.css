@@ -30,6 +30,22 @@
 .sync-project-form__local-folder > label { flex: 1 1 15rem; }
 .sync-project-form__folder-actions { display: flex; gap: 8px; margin-inline-start: auto; }
 .sync-project-form__local-folder > .sync-project-form__status { flex-basis: 100%; }
+.sync-project-form__intro { margin: 0; color: var(--text-secondary); }
+.project-tags { display: grid; gap: 8px; }
+.project-tags h3 { margin: 0; font-size: 1rem; }
+.project-tags__choices, #project-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-inline-size: 0; }
+#project-tags:empty { display: none; }
+#project-tags ui-button { max-inline-size: 100%; }
+#project-tags button { white-space: normal; overflow-wrap: anywhere; }
+#project-tags button[aria-pressed="true"] { background: var(--accent-selected); border-color: var(--accent-base); font-weight: 600; }
+.project-tags__entry { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.project-tags__label { flex: 0 1 18rem; }
+.sync-project-form__ignore small { color: var(--text-secondary); }
+.project-file-dialog { display: grid; gap: 12px; overflow-wrap: anywhere; }
+.project-file-dialog p { margin: 0; }
+.project-file-dialog [data-source] { color: var(--text-secondary); }
+.project-file-dialog__field { display: grid; gap: 5px; min-inline-size: 0; }
+.project-file-dialog__row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .sync-project-form__refresh {
   display: flex;
   flex-wrap: wrap;

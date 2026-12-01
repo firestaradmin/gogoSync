@@ -29,7 +29,7 @@ impl Folder {
         }
         Ok(path)
     }
-    pub fn scan(&self) -> Result<BTreeMap<String, FileEntry>> {
+    pub fn scan(&self, rules: &super::rules::Rules) -> Result<BTreeMap<String, FileEntry>> {
         let mut pending = vec![String::new()];
         let mut files = BTreeMap::new();
         while let Some(parent) = pending.pop() {
@@ -59,6 +59,9 @@ impl Folder {
                 } else {
                     format!("{parent}/{name}")
                 };
+                if rules.excludes_entry(&key, metadata.is_dir()) {
+                    continue;
+                }
                 if metadata.is_dir() {
                     pending.push(key);
                 } else if metadata.is_file() {
@@ -292,7 +295,7 @@ fn plan_cleanup(
     Ok(())
 }
 
-fn is_link(metadata: &Metadata) -> bool {
+pub(super) fn is_link(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }

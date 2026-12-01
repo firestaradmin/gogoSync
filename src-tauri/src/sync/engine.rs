@@ -10,6 +10,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use super::index::{FileRecord, SharedIndex};
+use super::rules::{self, Rules};
 use super::state::{HashCache, ProjectState};
 use super::status::Snapshot;
 use super::{folder::Folder, webdav::WebDav, Endpoint, Project, RemoteKind};
@@ -166,10 +167,10 @@ impl Remote {
             .context("NAS 项目标识无效")
     }
 
-    fn scan(&self) -> Result<BTreeMap<String, FileEntry>> {
+    fn scan(&self, rules: &super::rules::Rules) -> Result<BTreeMap<String, FileEntry>> {
         match self {
-            Self::Filesystem(root, _) => root.scan(),
-            Self::Dav(dav) => dav.scan(),
+            Self::Filesystem(root, _) => root.scan(rules),
+            Self::Dav(dav) => dav.scan(|path, directory| rules.excludes_entry(path, directory)),
         }
     }
 
@@ -418,12 +419,16 @@ pub(super) fn test_endpoint(
     local: Option<&Folder>,
     password: Option<String>,
     expected: Option<Uuid>,
+    require_existing: bool,
 ) -> Result<&'static str> {
     let (_, id) = probe(endpoint, local, password)?;
     if let Some(expected) = expected {
         if id != Some(expected) {
             bail!("该目录的项目标识与当前项目不符");
         }
+    }
+    if require_existing && id.is_none() {
+        bail!("连接成功，但远端目录没有 gogoSync 项目标识");
     }
     Ok(if id.is_some() {
         "连接成功，已读取项目标识"
@@ -436,6 +441,7 @@ pub(super) fn verify_endpoints<'a>(
     local: &Folder,
     expected: Option<Uuid>,
     candidates: impl Iterator<Item = (&'a Endpoint, Result<Option<String>>)>,
+    require_existing: bool,
 ) -> Result<Uuid> {
     let remotes = candidates
         .map(|(endpoint, password)| {
@@ -460,6 +466,9 @@ pub(super) fn verify_endpoints<'a>(
     }
     if let Some(id) = initial {
         return Ok(*id);
+    }
+    if require_existing {
+        bail!("远端目录没有 gogoSync 项目标识，请核对目录或使用「添加项目」初始化");
     }
     let id = first.init_marker()?;
     for (remote, _) in &remotes {
@@ -529,8 +538,9 @@ pub(super) fn scan_status(
     state: &ProjectState,
 ) -> Result<Snapshot> {
     let (remote, endpoint, _) = select(project, local, None, password)?;
-    let local_files = local.scan()?;
-    let remote_files = remote.scan()?;
+    let rules = super::rules::Rules::load(local)?;
+    let local_files = local.scan(&rules)?;
+    let remote_files = remote.scan(&rules)?;
     check_case(&local_files.keys().chain(remote_files.keys()).collect())?;
     let shared = SharedIndex::load(
         &remote,
@@ -542,8 +552,63 @@ pub(super) fn scan_status(
         endpoint_id: endpoint.id.clone(),
         local: local_files,
         remote: remote_files,
-        shared_change: shared.differs_from(&state.baseline()?),
+        shared_change: shared.differs_from(&state.baseline()?, &rules),
+        rules_revision: rules.revision,
     })
+}
+
+pub(super) fn download_project(
+    project: &Project,
+    destination: &Folder,
+    staging: &Folder,
+    password: impl Fn(&Endpoint) -> Result<Option<String>>,
+) -> Result<(Report, BTreeMap<String, Version>)> {
+    let (remote, endpoint, fallback) = select(project, destination, None, password)?;
+    let plan = plan_rules(staging, &remote, None)?.context("无法确定远端忽略规则")?;
+    let mut listing = remote.scan(&plan.rules)?;
+    check_case(&listing.keys().collect())?;
+    let rule = listing.remove(rules::FILE);
+    if rule.is_some() != plan.remote.is_some() {
+        bail!("远端 .ggsignore 在扫描期间已变化，请重试");
+    }
+    let mut report = Report {
+        protocol: remote.label(),
+        endpoint: endpoint.address.clone(),
+        endpoint_id: endpoint.id.clone(),
+        fallback,
+        ..Report::default()
+    };
+    let mut versions = BTreeMap::new();
+    for (path, entry) in rule
+        .into_iter()
+        .map(|entry| (rules::FILE.to_owned(), entry))
+        .chain(listing)
+    {
+        let inspection = remote.inspect(&path, true)?;
+        let mut version = inspection.version;
+        if (entry.tag.is_some() && entry.tag != version.tag)
+            || (path == rules::FILE
+                && plan
+                    .remote
+                    .as_ref()
+                    .is_none_or(|rule| rule.hash != version.hash))
+        {
+            bail!("远端文件在下载前已变化：{path}");
+        }
+        staging.write(
+            &path,
+            inspection.staged.context("缺少已核对的下载文件")?,
+            None,
+        )?;
+        version.tag = version.tag.map(|tag| format!("{}:{tag}", endpoint.id));
+        versions.insert(path.clone(), version);
+        report.items.push(Item {
+            path,
+            action: "download",
+        });
+    }
+    report.downloaded = versions.len();
+    Ok((report, versions))
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -565,6 +630,38 @@ fn compare(local: Option<&Version>, remote: Option<&Version>, base: Option<&Vers
         (None, Some(_)) if base.is_none() => Action::Download,
         _ => Action::Missing,
     }
+}
+
+struct RulePlan {
+    rules: Rules,
+    local: Option<Version>,
+    remote: Option<Version>,
+}
+
+fn plan_rules(local: &Folder, remote: &Remote, base: Option<&Version>) -> Result<Option<RulePlan>> {
+    let local_text = rules::read(local).context("无法读取本地 .ggsignore")?;
+    let remote_text = remote
+        .read(rules::FILE)?
+        .map(|(reader, _)| rules::read_text(reader))
+        .transpose()
+        .context("无法读取远端 .ggsignore")?;
+    let version = |text: &str| Version {
+        hash: rules::hash(text),
+        tag: None,
+    };
+    let local = local_text.as_deref().map(version);
+    let remote = remote_text.as_deref().map(version);
+    let text = match compare(local.as_ref(), remote.as_ref(), base) {
+        Action::Conflict => return Ok(None),
+        Action::Download => remote_text.as_deref(),
+        _ => local_text.as_deref().or(remote_text.as_deref()),
+    };
+    let rules = Rules::parse(text.unwrap_or_default())?;
+    Ok(Some(RulePlan {
+        rules,
+        local,
+        remote,
+    }))
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -613,23 +710,6 @@ pub(super) fn run(
     };
     let publish = mode.transfers() || mode == RunMode::Repair;
     let lock = if publish { Some(remote.lock()?) } else { None };
-    let project_id = project.remote_id.context("项目尚未验证")?;
-    let shared = SharedIndex::load(&remote, project_id, state, mode == RunMode::Repair);
-    let revision = shared
-        .as_ref()
-        .ok()
-        .and_then(SharedIndex::revision)
-        .map(|id| id.to_string());
-    let revision_key = format!("cache-revision:{remote_scope}");
-    let new_revision = revision.is_some() && revision != state.get(&revision_key)?;
-    let mut local_files = local.scan()?;
-    let mut remote_files = remote.scan()?;
-    let paths = local_files
-        .keys()
-        .chain(remote_files.keys())
-        .collect::<BTreeSet<_>>();
-    check_case(&paths)?;
-    let mut folders = BTreeSet::new();
     let mut report = Report {
         protocol: remote.label(),
         endpoint: endpoint.address.clone(),
@@ -637,19 +717,79 @@ pub(super) fn run(
         fallback,
         ..Report::default()
     };
+    let Some(RulePlan {
+        rules,
+        local: local_rule,
+        remote: remote_rule,
+    }) = plan_rules(&local, &remote, baseline.get(rules::FILE))?
+    else {
+        report.conflicts = 1;
+        report.items.push(Item {
+            path: rules::FILE.to_owned(),
+            action: "conflict",
+        });
+        return Ok(report);
+    };
+    let project_id = project.remote_id.context("项目尚未验证")?;
+    let shared = SharedIndex::load(&remote, project_id, state, false).or_else(|error| {
+        if mode == RunMode::Repair {
+            SharedIndex::load(&remote, project_id, state, true)
+        } else {
+            Err(error)
+        }
+    });
+    let revision = shared
+        .as_ref()
+        .ok()
+        .and_then(SharedIndex::revision)
+        .map(|id| id.to_string());
+    let revision_key = format!("cache-revision:{remote_scope}");
+    let new_revision = revision.is_some() && revision != state.get(&revision_key)?;
+    let mut local_files = local.scan(&rules)?;
+    let mut remote_files = remote.scan(&rules)?;
+    if local_files.contains_key(rules::FILE) != local_rule.is_some()
+        || remote_files.contains_key(rules::FILE) != remote_rule.is_some()
+    {
+        bail!(".ggsignore 在扫描期间已变化，请重试");
+    }
+    let paths = local_files
+        .keys()
+        .chain(remote_files.keys())
+        .collect::<BTreeSet<_>>();
+    check_case(&paths)?;
+    let mut folders = BTreeSet::new();
     let local_cache = state.cache("local")?;
     let remote_cache = state.cache(&remote_scope)?;
     let mut observed_local = HashCache::new();
     let mut observed_remote = HashCache::new();
-    let mut manifest = BTreeMap::new();
-    for key in paths {
-        let base = baseline.get(key);
+    let mut manifest = if publish {
+        shared
+            .as_ref()
+            .map(|index| index.ignored_files(&rules))
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let rule_path = paths
+        .iter()
+        .copied()
+        .find(|key| key.as_str() == rules::FILE);
+    for key in rule_path
+        .into_iter()
+        .chain(paths.into_iter().filter(|key| key.as_str() != rules::FILE))
+    {
+        let is_rule = key == rules::FILE;
+        // If one copy of the rule file disappears, restore it from the other side.
+        let base = baseline
+            .get(key)
+            .filter(|_| !is_rule || (local_rule.is_some() && remote_rule.is_some()));
+        let inspection_mode = if is_rule { RunMode::Verify } else { mode };
         let local_version = inspected(
             key,
             local_files.get(key),
             &local_cache,
             &mut observed_local,
-            mode,
+            inspection_mode,
             || inspect_folder(&local, key, false),
         )?
         .map(|result| result.version);
@@ -676,10 +816,10 @@ pub(super) fn run(
             if recheck_remote {
                 RunMode::Verify
             } else {
-                mode
+                inspection_mode
             },
             || {
-                if !mode.full() {
+                if !inspection_mode.full() {
                     if let (Some(base), Some(entry)) = (
                         base.filter(|version| !shared_disagrees(version)),
                         remote_files.get(key),
@@ -704,6 +844,12 @@ pub(super) fn run(
             },
         )?;
         let remote_version = remote_inspection.as_ref().map(|result| &result.version);
+        if is_rule
+            && (local_version.as_ref().map(|v| &v.hash) != local_rule.as_ref().map(|v| &v.hash)
+                || remote_version.map(|v| &v.hash) != remote_rule.as_ref().map(|v| &v.hash))
+        {
+            bail!(".ggsignore 在扫描期间已变化，请重试");
+        }
         if publish {
             if let Some(version) = remote_version {
                 manifest.insert(
@@ -834,6 +980,7 @@ pub(super) fn run(
         local: local_files,
         remote: remote_files,
         shared_change: false,
+        rules_revision: rules.revision,
     };
     state.set_observation(&snapshot)?;
     if !mode.transfers() {
@@ -869,6 +1016,9 @@ pub(super) fn resolve_missing(
     let lock = remote.lock()?;
     let project_id = project.remote_id.context("项目尚未验证")?;
     let baseline = state.baseline()?;
+    let rules = plan_rules(&local, &remote, baseline.get(rules::FILE))?
+        .context("两端 .ggsignore 有冲突，请先统一规则文件")?
+        .rules;
     let trash = format!("{TRASH}/{}-{}", super::now(), Uuid::new_v4());
     let mut folders = BTreeSet::new();
     let mut removed = Vec::new();
@@ -881,6 +1031,9 @@ pub(super) fn resolve_missing(
     for requested in files {
         let path = requested.path.as_str();
         let change = (|| {
+            if rules.excludes_file(path) {
+                bail!("文件已被 .ggsignore 排除，请重新检查同步状态");
+            }
             let base = baseline
                 .get(path)
                 .context("此文件已不在同步基线中，请重新同步")?;
@@ -1171,12 +1324,141 @@ mod tests {
             remote_id: None,
             local_id: None,
             interval_minutes: 0,
+            tags: Vec::new(),
             auto_refresh_mode: super::super::RefreshMode::Light,
         }
     }
 
     fn sync(project: &Project, state: &ProjectState) -> Report {
         run(project, None, |_| Ok(None), state, RunMode::Sync).unwrap()
+    }
+
+    #[test]
+    fn applies_root_ignore_rules_without_transferring_or_forgetting_excluded_files() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        let mut project = project(local.path(), remote.path());
+        let folder = local_path(&project.local_path)?;
+        assert!(verify_endpoints(
+            &folder,
+            None,
+            project.endpoints.iter().map(|entry| (entry, Ok(None))),
+            true
+        )
+        .is_err());
+        assert!(!remote.path().join(MARKER).exists());
+        project.remote_id = Some(verify_endpoints(
+            &folder,
+            None,
+            project.endpoints.iter().map(|entry| (entry, Ok(None))),
+            false,
+        )?);
+        assert_eq!(
+            verify_endpoints(
+                &folder,
+                None,
+                project.endpoints.iter().map(|entry| (entry, Ok(None))),
+                true
+            )?,
+            project.remote_id.unwrap()
+        );
+
+        let state = ProjectState::memory()?;
+        fs::write(local.path().join("tracked.tmp"), "original")?;
+        sync(&project, &state);
+        fs::remove_file(local.path().join("tracked.tmp"))?;
+        let missing = run(&project, None, |_| Ok(None), &state, RunMode::Preview)?;
+        assert_eq!(missing.local_missing.len(), 1);
+        fs::write(
+            local.path().join(".ggsignore"),
+            "*.tmp\n!important.tmp\n/cache/\n!cache/keep.txt\nlogs/**/debug.log\n.ggsignore\n",
+        )?;
+        let skipped = resolve_missing(
+            &project,
+            &missing.endpoint_id,
+            |_| Ok(None),
+            &state,
+            &missing.local_missing,
+            MissingAction::Delete,
+        )?;
+        assert_eq!((skipped.deleted, skipped.skipped), (0, 1));
+        assert!(remote.path().join("tracked.tmp").exists());
+        for root in [local.path(), remote.path()] {
+            fs::create_dir(root.join("cache"))?;
+            fs::create_dir_all(root.join("logs/old"))?;
+            fs::write(root.join("cache/keep.txt"), "ignored")?;
+            fs::write(root.join("logs/old/debug.log"), "ignored")?;
+        }
+        fs::write(local.path().join("local.tmp"), "ignored")?;
+        fs::write(remote.path().join("remote.tmp"), "ignored")?;
+        fs::write(local.path().join("important.tmp"), "included")?;
+        let report = sync(&project, &state);
+        assert_eq!(
+            (report.uploaded, report.downloaded, report.skipped),
+            (2, 0, 0)
+        );
+        assert!(remote.path().join("important.tmp").exists());
+        assert!(!remote.path().join("local.tmp").exists());
+        assert!(!local.path().join("remote.tmp").exists());
+        assert_eq!(
+            fs::read(local.path().join(rules::FILE))?,
+            fs::read(remote.path().join(rules::FILE))?
+        );
+        assert!(state.baseline()?.contains_key("tracked.tmp"));
+        assert!(!scan_status(&project, &folder, |_| Ok(None), &state)?.shared_change);
+
+        fs::write(local.path().join(rules::FILE), "")?;
+        let report = run(&project, None, |_| Ok(None), &state, RunMode::Preview)?;
+        assert!(report
+            .local_missing
+            .iter()
+            .any(|file| file.path == "tracked.tmp"));
+        Ok(())
+    }
+
+    #[test]
+    fn applies_remote_ignore_rules_before_first_download_and_stops_on_rule_conflict() -> Result<()>
+    {
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        let mut project = project(local.path(), remote.path());
+        let folder = local_path(&project.local_path)?;
+        project.remote_id = Some(verify_endpoints(
+            &folder,
+            None,
+            project.endpoints.iter().map(|entry| (entry, Ok(None))),
+            false,
+        )?);
+        let remote_rules = remote.path().join(rules::FILE);
+        let local_rules = local.path().join(rules::FILE);
+        fs::write(&remote_rules, "*.tmp\n")?;
+        fs::write(remote.path().join("hidden.tmp"), "ignore me")?;
+        fs::write(remote.path().join("visible.txt"), "download me")?;
+        let state = ProjectState::memory()?;
+        let report = sync(&project, &state);
+        assert_eq!(report.downloaded, 2);
+        assert_eq!(report.items[0].path, rules::FILE);
+        assert_eq!(fs::read_to_string(&local_rules)?, "*.tmp\n");
+        assert!(!local.path().join("hidden.tmp").exists());
+
+        fs::remove_file(&local_rules)?;
+        let report = sync(&project, &state);
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(fs::read_to_string(&local_rules)?, "*.tmp\n");
+
+        fs::write(&local_rules, "*.bak\n")?;
+        fs::write(&remote_rules, "*.log\n")?;
+        fs::write(local.path().join("unrelated.txt"), "wait for rules")?;
+        let report = sync(&project, &state);
+        assert_eq!(
+            (report.conflicts, report.uploaded, report.downloaded),
+            (1, 0, 0)
+        );
+        assert_eq!(report.items[0].path, rules::FILE);
+        assert_eq!(fs::read_to_string(&remote_rules)?, "*.log\n");
+        assert_eq!(fs::read_to_string(&local_rules)?, "*.bak\n");
+        assert!(!remote.path().join("unrelated.txt").exists());
+        Ok(())
     }
 
     #[test]
@@ -1192,6 +1474,7 @@ mod tests {
             &folder,
             None,
             project.endpoints.iter().map(|entry| (entry, Ok(None))),
+            false,
         )?);
         let old = remote.join(TRASH).join(format!("100-{}", Uuid::new_v4()));
         let recent = remote.join(TRASH).join(format!("300-{}", Uuid::new_v4()));
@@ -1228,6 +1511,7 @@ mod tests {
             &folder,
             None,
             project.endpoints.iter().map(|entry| (entry, Ok(None))),
+            false,
         )?);
         let state = ProjectState::memory()?;
         for name in ["restore.txt", "delete.txt", "changed.txt"] {
@@ -1298,13 +1582,14 @@ mod tests {
         let mut first = project(&a, &nas);
         let mut second = project(&b, &nas);
         let local = local_path(&first.local_path).unwrap();
-        assert!(test_endpoint(&first.endpoints[0], Some(&local), None, None).is_ok());
+        assert!(test_endpoint(&first.endpoints[0], Some(&local), None, None, false).is_ok());
         assert!(!nas.join(CONTROL).exists());
         first.remote_id = Some(
             verify_endpoints(
                 &local,
                 None,
                 first.endpoints.iter().map(|entry| (entry, Ok(None))),
+                false,
             )
             .unwrap(),
         );
@@ -1313,6 +1598,7 @@ mod tests {
                 &local_path(&second.local_path).unwrap(),
                 None,
                 second.endpoints.iter().map(|entry| (entry, Ok(None))),
+                false,
             )
             .unwrap(),
         );
@@ -1392,6 +1678,7 @@ mod tests {
                 &folder,
                 None,
                 project.endpoints.iter().map(|entry| (entry, Ok(None))),
+                false,
             )
             .unwrap(),
         );

@@ -1,5 +1,6 @@
 import { UiContextMenu } from "my-tauri-ui-kit";
 import { navigate } from "../core/router.js";
+import { editProjectIgnore } from "./project-files.js";
 
 const names = ["name", "localPath", "intervalMinutes"];
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
@@ -17,11 +18,12 @@ export function headerActions() {
   return backButton("back-to-projects-header");
 }
 
-export function render() {
+export function render({ project, importExisting } = {}) {
   return `
     <form class="sync-project-form" autocomplete="off" novalidate>
       <div class="sync-project-form__scroll">
         <div class="sync-project-form__fields">
+          ${importExisting ? '<p class="sync-project-form__intro">选择本地目录并填写已有远端项目的入口。保存时会验证远端项目标识。</p>' : ""}
           <div class="sync-project-form__row sync-project-form__identity">
             <label>项目名称<ui-input name="name" placeholder="例如 工作资料"></ui-input></label>
             <label for="project-sync-interval" title="填 0 时仅手动同步。">自动同步间隔（分钟）<ui-stepper name="intervalMinutes" min="0" max="1440" step="10" value="0"></ui-stepper></label>
@@ -34,6 +36,24 @@ export function render() {
             </div>
             <p id="local-sync-folder-feedback" class="sync-project-form__status" role="status" hidden></p>
           </div>
+          <section class="project-tags" aria-labelledby="project-tags-title">
+            <h3 id="project-tags-title">项目标签</h3>
+            <div class="project-tags__choices">
+              <div id="project-tags" role="group" aria-label="可选标签"></div>
+              <ui-button id="new-project-tag" variant="ghost" size="sm"><i slot="icon" class="ri-add-line" aria-hidden="true"></i>新建标签</ui-button>
+            </div>
+            <div id="project-tag-editor" hidden>
+              <div class="project-tags__entry">
+                <label class="project-tags__label">标签名称<ui-input id="project-tag-name" placeholder="例如 工作"></ui-input></label>
+                <ui-button id="confirm-project-tag" variant="secondary">添加</ui-button>
+                <ui-button id="cancel-project-tag" variant="ghost">取消</ui-button>
+              </div>
+            </div>
+            <p id="project-tag-feedback" class="sync-project-form__status is-error" role="status" hidden></p>
+          </section>
+          <ui-panel class="sync-project-form__ignore" heading="忽略规则" desc="项目根目录的 .ggsignore 会随项目同步。匹配的文件和目录会被跳过。">
+            ${project ? `<ui-button id="edit-project-ignore" variant="secondary"><i slot="icon" class="ri-file-settings-line" aria-hidden="true"></i>编辑忽略规则</ui-button>` : "<small>保存项目后即可编辑忽略规则。</small>"}
+          </ui-panel>
           <section class="sync-project-form__refresh" aria-labelledby="project-refresh-title">
             <div class="sync-project-form__refresh-copy">
               <h3 id="project-refresh-title">自动刷新同步状态</h3>
@@ -82,7 +102,7 @@ export function render() {
         ${backButton("back-to-projects")}
         <p class="sync-project-form__status" role="status" hidden></p>
         <button type="submit" hidden></button>
-        <ui-button id="save-sync-project" variant="primary">保存项目</ui-button>
+        <ui-button id="save-sync-project" variant="primary">${importExisting ? "导入项目" : "保存项目"}</ui-button>
       </footer>
     </form>`;
 }
@@ -109,13 +129,95 @@ function readEndpoint(row) {
   };
 }
 
-export function bindEvents({ project } = {}) {
+function bindProjectTags(form, initial = []) {
+  const list = form.querySelector("#project-tags");
+  const create = form.querySelector("#new-project-tag");
+  const editor = form.querySelector("#project-tag-editor");
+  const field = form.querySelector("#project-tag-name");
+  const feedback = form.querySelector("#project-tag-feedback");
+  const selected = new Map(initial.map((label) => [label.toLowerCase(), label]));
+  const buttons = new Map();
+
+  function setSelected(key, label, checked) {
+    if (checked && !selected.has(key) && selected.size === 20) {
+      showStatus(feedback, "每个项目最多支持 20 个标签。", true);
+      return false;
+    }
+    if (checked) selected.set(key, label);
+    else selected.delete(key);
+    buttons.get(key).setAttribute("aria-pressed", String(checked));
+    showStatus(feedback, "");
+    return true;
+  }
+
+  function addChoice(label) {
+    const key = label.toLowerCase();
+    if (buttons.has(key)) return buttons.get(key);
+    const control = document.createElement("ui-button");
+    control.setAttribute("variant", "secondary");
+    control.setAttribute("size", "sm");
+    control.textContent = label;
+    list.append(control);
+    const button = control.querySelector("button");
+    button.setAttribute("aria-pressed", String(selected.has(key)));
+    buttons.set(key, button);
+    control.addEventListener("click", () => setSelected(key, label, !selected.has(key)));
+    return button;
+  }
+
+  function toggleEditor(open) {
+    editor.hidden = !open;
+    create.querySelector("button").setAttribute("aria-expanded", String(open));
+    if (open) field.focus();
+    else { field.value = ""; showStatus(feedback, ""); create.focus(); }
+  }
+
+  function addTag() {
+    const label = field.value.trim();
+    if (!label || [...label].length > 32) {
+      showStatus(feedback, "请输入 1 到 32 个字符的标签名称。", true);
+      field.focus();
+      return;
+    }
+    const key = label.toLowerCase();
+    if (selected.size === 20 && !selected.has(key)) {
+      showStatus(feedback, "每个项目最多支持 20 个标签。", true);
+      return;
+    }
+    const button = addChoice(label);
+    if (setSelected(key, selected.get(key) ?? button.textContent.trim(), true)) toggleEditor(false);
+  }
+
+  create.querySelector("button").setAttribute("aria-controls", editor.id);
+  create.querySelector("button").setAttribute("aria-expanded", "false");
+  create.addEventListener("click", () => toggleEditor(editor.hidden));
+  form.querySelector("#confirm-project-tag").addEventListener("click", addTag);
+  form.querySelector("#cancel-project-tag").addEventListener("click", () => toggleEditor(false));
+  field.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    addTag();
+  });
+  initial.forEach(addChoice);
+  if (window.__TAURI__?.core) {
+    invoke("list_sync_projects").then((projects) => {
+      if (form.isConnected) projects.flatMap(({ tags }) => tags ?? []).forEach(addChoice);
+    }).catch((error) => console.error("[project] 无法读取已有标签", error));
+  }
+  return () => [...selected.values()];
+}
+
+export function bindEvents({ project, importExisting = false } = {}) {
   const title = document.querySelector("#content-body .content__title");
   if (project) title.textContent = project.name;
+  else if (importExisting) title.textContent = "导入远端项目";
   title.tabIndex = -1;
   title.focus();
 
   const form = document.querySelector(".sync-project-form");
+  const selectedTags = bindProjectTags(form, project?.tags);
+  const ignoreButton = form.querySelector("#edit-project-ignore");
+  ignoreButton?.addEventListener("click", () => editProjectIgnore(project));
   const refreshMode = form.querySelector("#project-refresh-mode");
   const refreshDescription = form.querySelector("#project-refresh-description");
   refreshMode.options = refreshModes;
@@ -178,7 +280,7 @@ export function bindEvents({ project } = {}) {
       testButton.disabled = true;
       showStatus(rowStatus, "正在测试连接…");
       try {
-        const result = await invoke("test_sync_endpoint", { projectId: project?.id ?? null, localPath, input });
+        const result = await invoke("test_sync_endpoint", { projectId: project?.id ?? null, localPath, input, importExisting });
         if (isCurrent()) showStatus(rowStatus, result);
       } catch (error) {
         if (isCurrent()) showStatus(rowStatus, String(error), true);
@@ -253,6 +355,7 @@ export function bindEvents({ project } = {}) {
   let openingFolder = false;
   function updateFolderButton() {
     openFolderButton.disabled = !desktop || openingFolder || !localPathField.value.trim();
+    if (ignoreButton) ignoreButton.disabled = !desktop || localPathField.value.trim() !== project.localPath;
   }
   function folderPathChanged() {
     showStatus(folderFeedback, "");
@@ -292,6 +395,8 @@ export function bindEvents({ project } = {}) {
     if (saveButton.disabled) return;
     const input = Object.fromEntries(names.map((name) => [name, field(name).value]));
     input.id = project?.id ?? null;
+    input.importExisting = importExisting;
+    input.tags = selectedTags();
     input.intervalMinutes = Number(input.intervalMinutes);
     input.autoRefreshMode = refreshMode.value;
     input.endpoints = [...list.children].map(readEndpoint);

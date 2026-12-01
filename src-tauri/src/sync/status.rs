@@ -11,6 +11,8 @@ pub(super) struct Snapshot {
     pub remote: BTreeMap<String, FileEntry>,
     #[serde(default)]
     pub shared_change: bool,
+    #[serde(default)]
+    pub rules_revision: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -26,6 +28,7 @@ enum State {
     Unchanged,
     Failed,
     SyncFailed,
+    LocalDirectoryMissing,
 }
 
 #[derive(Clone, Serialize)]
@@ -74,11 +77,9 @@ impl FileCheck {
     }
 
     pub fn scanned_from(&mut self, current: Snapshot, saved: Option<Snapshot>, time: u64) {
-        if self
-            .reference
-            .as_ref()
-            .is_some_and(|old| old.endpoint_id != current.endpoint_id)
-        {
+        if self.reference.as_ref().is_some_and(|old| {
+            old.endpoint_id != current.endpoint_id || old.rules_revision != current.rules_revision
+        }) {
             self.reference = None;
             self.verified = None;
         }
@@ -117,8 +118,13 @@ impl FileCheck {
         self.set(state, time, true, None);
     }
 
-    pub fn failed(&mut self, time: u64, metadata_only: bool, error: String) {
-        self.set(State::Failed, time, metadata_only, Some(error));
+    pub fn failed(&mut self, time: u64, metadata_only: bool, error: &anyhow::Error) {
+        let state = if error.is::<super::LocalDirectoryMissing>() {
+            State::LocalDirectoryMissing
+        } else {
+            State::Failed
+        };
+        self.set(state, time, metadata_only, Some(format!("{error:#}")));
     }
 
     fn set(&mut self, state: State, checked_at: u64, metadata_only: bool, error: Option<String>) {
@@ -174,6 +180,7 @@ fn scans_keep_unverified_changes_visible_and_reset_when_the_endpoint_changes() {
     let snapshot = |endpoint: &str, local_size, remote_size| Snapshot {
         endpoint_id: endpoint.to_owned(),
         shared_change: false,
+        rules_revision: None,
         local: BTreeMap::from([(
             "a.txt".into(),
             FileEntry {

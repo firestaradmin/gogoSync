@@ -103,17 +103,38 @@ impl SharedIndex {
         bail!("共享索引版本文件缺失，重新读取 HEAD 后仍不可用")
     }
 
-    pub fn differs_from(&self, baseline: &BTreeMap<String, Version>) -> bool {
+    pub fn differs_from(
+        &self,
+        baseline: &BTreeMap<String, Version>,
+        rules: &super::rules::Rules,
+    ) -> bool {
         let Some(index) = &self.index else {
             return false;
         };
-        !baseline.is_empty()
-            && (index.files.len() != baseline.len()
-                || index.files.iter().any(|(path, record)| {
+        let baseline_count = baseline
+            .keys()
+            .filter(|path| !rules.excludes_file(path))
+            .count();
+        let files = index
+            .files
+            .iter()
+            .filter(|(path, _)| !rules.excludes_file(path));
+        baseline_count != 0
+            && (files.clone().count() != baseline_count
+                || files.into_iter().any(|(path, record)| {
                     baseline
                         .get(path)
                         .is_none_or(|base| base.hash != record.hash)
                 }))
+    }
+
+    pub fn ignored_files(&self, rules: &super::rules::Rules) -> BTreeMap<String, FileRecord> {
+        self.index
+            .iter()
+            .flat_map(|index| &index.files)
+            .filter(|(path, _)| rules.excludes_file(path))
+            .map(|(path, record)| (path.clone(), record.clone()))
+            .collect()
     }
 
     pub fn revision(&self) -> Option<Uuid> {
