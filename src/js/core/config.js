@@ -7,6 +7,8 @@
  * - 浏览器调试环境：降级使用 localStorage
  */
 
+import { defaultUpdateSettings, normalizeUpdateSettings } from "my-tauri-ui-kit/src/utils/update-settings.js";
+
 const FALLBACK_KEY = "gogosync:settings";
 export const CONFIG_VERSION = 1;
 const STATUS_REFRESH_TRIGGERS = ["interval", "home", "startup"];
@@ -54,6 +56,7 @@ export const WALLPAPER_TYPE = {
 /** 默认设置（首次启动 / 无配置文件时使用） */
 export const DEFAULT_SETTINGS = {
   version: CONFIG_VERSION,
+  ...defaultUpdateSettings,
   syncNotifications: true,
   syncSounds: true,
   syncStatusRefreshTriggers: [],
@@ -100,6 +103,7 @@ export function normalizeSettings(raw) {
   return {
     ...defaults,
     version: CONFIG_VERSION,
+    ...normalizeUpdateSettings(input),
     syncNotifications: typeof input.syncNotifications === "boolean" ? input.syncNotifications : defaults.syncNotifications,
     syncSounds: typeof input.syncSounds === "boolean" ? input.syncSounds : defaults.syncSounds,
     projectCardView: input.projectCardView === "mini" ? "mini" : defaults.projectCardView,
@@ -142,6 +146,7 @@ class Config {
   /** 是否已有排队中的持久化 */
   #persistQueued;
   #initToken;
+  #pendingSave = Promise.resolve();
 
   /** 是否为 Tauri 环境 */
   get isTauri() {
@@ -286,16 +291,19 @@ class Config {
     }
   }
 
+  /** Wait for queued settings before an operation that exits the process. */
+  flush() {
+    if (this.#persistQueued) this.#persist(true);
+    return this.#pendingSave;
+  }
+
   /** 保存到 settings.json（Tauri 环境） */
   #persistToFile() {
-    try {
-      const { invoke } = window.__TAURI__.core;
-      invoke("save_settings", { settings: JSON.stringify(this.settings) }).catch(
-        (err) => console.error("[config] 保存 settings.json 失败", err)
-      );
-    } catch (err) {
-      console.error("[config] 保存 settings.json 失败", err);
-    }
+    const settings = JSON.stringify(this.settings);
+    this.#pendingSave = this.#pendingSave.catch(() => {}).then(() =>
+      window.__TAURI__.core.invoke("save_settings", { settings }),
+    );
+    this.#pendingSave.catch((err) => console.error("[config] 保存 settings.json 失败", err));
   }
 
   /** 保存到 localStorage（浏览器降级） */

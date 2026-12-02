@@ -448,9 +448,10 @@ export function bindEvents({ project, importExisting = false } = {}) {
 
   let savedSnapshot = snapshot();
   let leaveDialog;
+  const hasPendingEdits = () => saveButton.disabled || snapshot() !== savedSnapshot;
   guardNavigation((proceed) => {
     if (saveButton.disabled) return false;
-    if (snapshot() === savedSnapshot) return true;
+    if (!hasPendingEdits()) return true;
     if (leaveDialog) return false;
     leaveDialog = openModal({
       title: "有未保存的修改",
@@ -470,7 +471,7 @@ export function bindEvents({ project, importExisting = false } = {}) {
       onClose() { leaveDialog = undefined; },
     });
     return false;
-  });
+  }, hasPendingEdits);
 
   async function save(onSaved = backToProjects) {
     if (saveButton.disabled) return;

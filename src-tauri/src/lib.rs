@@ -1,4 +1,9 @@
 mod sync;
+#[cfg(windows)]
+use sync::PROJECT_OPERATIONS;
+#[cfg(windows)]
+#[path = "../../my-tauri-ui-kit/templates/github-release/updater.rs"]
+mod updates;
 
 use std::fs;
 use tauri::Manager;
@@ -138,7 +143,12 @@ fn open_settings_dir(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::UpdateState::default());
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // 仅恢复/保存窗口位置，不保存尺寸与装饰状态：
@@ -166,6 +176,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updates_supported,
+            #[cfg(windows)]
+            updates::check_update,
+            #[cfg(windows)]
+            updates::download_update,
+            #[cfg(windows)]
+            updates::install_update,
             sync::list_sync_projects,
             sync::tags::list_sync_tags,
             sync::tags::edit_sync_tag,
@@ -207,6 +224,17 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[tauri::command]
+fn updates_supported(app: tauri::AppHandle) -> bool {
+    #[cfg(windows)]
+    return updates::configured(&app);
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        false
+    }
 }
 
 /// Windows：为无边框窗口补回 Aero Snap 所需的窗口样式。

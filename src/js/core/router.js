@@ -12,10 +12,16 @@ let activeRoute = null;
 /** 当前视图的清理函数（由 bindEvents 返回，切换路由时调用） */
 let activeCleanup = null;
 let navigationGuard = null;
+let pendingEdits = null;
 
 /** Intercept navigation away from the current view until it calls proceed. */
-export function guardNavigation(guard) {
+export function guardNavigation(guard, hasPendingEdits) {
   navigationGuard = guard;
+  pendingEdits = hasPendingEdits;
+}
+
+export function hasPendingEdits() {
+  return pendingEdits?.() ?? false;
 }
 
 /**
@@ -51,6 +57,7 @@ export function navigate(path, params) {
     navigate(path, params);
   })) return false;
   navigationGuard = null;
+  pendingEdits = null;
 
   // 清理上一个视图绑定的事件与订阅，避免监听器泄漏
   if (typeof activeCleanup === "function") {

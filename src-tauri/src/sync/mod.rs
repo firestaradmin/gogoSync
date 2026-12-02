@@ -23,11 +23,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{async_runtime::RwLock, AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 const EVENT: &str = "sync-projects-changed";
 const CREDENTIALS: &str = "com.firestaradmin.gogosync.webdav";
+
+// Installation exits the process. Keep the exclusive lock through installer launch.
+pub(crate) static PROJECT_OPERATIONS: RwLock<()> = RwLock::const_new(());
 
 pub struct SyncStore {
     path: PathBuf,
@@ -971,6 +974,9 @@ pub fn start_scheduler(app: AppHandle) -> Result<()> {
                     .last_attempt
                     .is_none_or(|attempt| now().saturating_sub(attempt) >= u64::from(minutes) * 60);
                 if minutes > 0 && due && !card.running {
+                    let Ok(_operation) = PROJECT_OPERATIONS.try_read() else {
+                        break;
+                    };
                     let _ = sync(&app, &card.project.id, RunMode::Sync, None, true);
                 }
             }
@@ -981,10 +987,33 @@ pub fn start_scheduler(app: AppHandle) -> Result<()> {
 async fn background<T: Send + 'static>(
     task: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(task)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))
+    let operation = PROJECT_OPERATIONS.try_read().map_err(|_| "正在安装更新")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation;
+        task()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[test]
+fn installation_excludes_background_project_operations() {
+    let (started, running) = std::sync::mpsc::channel();
+    let (finish, wait) = std::sync::mpsc::channel();
+    let operation = tauri::async_runtime::spawn(background(move || {
+        started.send(())?;
+        wait.recv()?;
+        Ok(())
+    }));
+    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(PROJECT_OPERATIONS.try_write().is_err());
+    finish.send(()).unwrap();
+    tauri::async_runtime::block_on(operation).unwrap().unwrap();
+
+    let _installation = PROJECT_OPERATIONS.try_write().unwrap();
+    let result = tauri::async_runtime::block_on(background(|| Ok(())));
+    assert_eq!(result.unwrap_err(), "正在安装更新");
 }
 
 #[tauri::command]

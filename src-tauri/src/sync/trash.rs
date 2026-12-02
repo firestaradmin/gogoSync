@@ -97,6 +97,9 @@ fn sweep(
     deadlines: &mut HashMap<String, Instant>,
     previous_months: &mut Option<u32>,
 ) -> Result<()> {
+    let Ok(_operation) = super::PROJECT_OPERATIONS.try_read() else {
+        return Ok(());
+    };
     let store = app.state::<SyncStore>();
     let db = store.connect()?;
     let months = retention(&db)?;

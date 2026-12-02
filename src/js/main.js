@@ -3,8 +3,6 @@
  * 初始化配置、主题、窗口、路由与各视图
  */
 
-import { version } from "../../package.json";
-import { settingsRow, settingsSection } from "my-tauri-ui-kit/src/components/settings-layout.js";
 import { config } from "./core/config.js";
 import { initTheme } from "./core/theme.js";
 import { initWindowControls } from "./core/window.js";
@@ -22,6 +20,7 @@ import * as controlsView from "./features/controls.js";
 import * as cardsView from "./features/cards.js";
 import * as syncSettingsView from "./features/sync-settings.js";
 import * as settingsView from "./features/settings.js";
+import * as updatesView from "./features/app-updates.js";
 import { initSyncNotifications } from "./features/sync-outcome.js";
 import { initSyncStatusRefresh } from "./features/sync-status.js";
 
@@ -87,7 +86,8 @@ function registerRoutes() {
     titlePrefix: "设置",
     icon: "ri-information-line",
     navPosition: "bottom",
-    render: () => settingsSection("gogoSync", settingsRow("当前版本", `<span>v${version}</span>`)),
+    render: updatesView.render,
+    bindEvents: updatesView.bindEvents,
   });
 
   registerRoute({
@@ -139,6 +139,7 @@ async function init() {
   // 默认导航到主页
   navigate("home");
   initSyncStatusRefresh();
+  void updatesView.initUpdates();
 }
 
 document.addEventListener("DOMContentLoaded", init);

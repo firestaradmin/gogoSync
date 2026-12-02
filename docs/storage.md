@@ -38,7 +38,7 @@ SQLite 写入期间可能生成伴随文件，例如 `state.sqlite3-journal`。�
 
 ## 应用数据目录
 
-Windows 上，应用数据目录默认是 `%APPDATA%\com.firestaradmin.gogosync`。可从「同步设置 → 打开数据库目录」直接打开当前应用实际使用的目录。
+Windows 上，应用数据目录默认是 `%APPDATA%\com.firestaradmin.gogosync`。可从「设置 → 项目同步 → 打开数据库目录」直接打开当前应用实际使用的目录。
 
 | 文件或目录 | 保存内容 |
 | --- | --- |
