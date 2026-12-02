@@ -1,6 +1,16 @@
-import { UiContextMenu } from "my-tauri-ui-kit";
+import { UiContextMenu, UiToast } from "my-tauri-ui-kit";
 import { navigate } from "../core/router.js";
 import { editProjectIgnore } from "./project-files.js";
+import { openProjectIconPicker, paintProjectIcon } from "./project-icons.js";
+import localIcon from "../../assets/icons/protocol-local.png";
+import smbIcon from "../../assets/icons/protocol-smb.png";
+import webdavIcon from "../../assets/icons/protocol-webdav.png";
+
+const protocolIcons = new Map([
+  ["local", localIcon],
+  ["smb", smbIcon],
+  ["webdav", webdavIcon],
+]);
 
 const names = ["name", "localPath", "intervalMinutes"];
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
@@ -25,7 +35,10 @@ export function render({ project, importExisting } = {}) {
         <div class="sync-project-form__fields">
           ${importExisting ? '<p class="sync-project-form__intro">选择本地目录并填写已有远端项目的入口。保存时会验证远端项目标识。</p>' : ""}
           <div class="sync-project-form__row sync-project-form__identity">
-            <label>项目名称<ui-input name="name" placeholder="例如 工作资料"></ui-input></label>
+            <div class="sync-project-form__project-name">
+              <ui-button class="sync-project-form__icon-button" variant="ghost" title="设置项目图标"><span class="project-icon sync-project-form__icon" aria-hidden="true"></span></ui-button>
+              <label>项目名称<ui-input name="name" placeholder="例如 工作资料"></ui-input></label>
+            </div>
             <label for="project-sync-interval" title="填 0 时仅手动同步。">自动同步间隔（分钟）<ui-stepper name="intervalMinutes" min="0" max="1440" step="10" value="0"></ui-stepper></label>
           </div>
           <div class="sync-project-form__local-folder">
@@ -74,6 +87,7 @@ export function render({ project, importExisting } = {}) {
               <li class="project-endpoint">
                 <ui-panel>
                   <div class="project-endpoint__body">
+                    <img class="project-endpoint__icon" width="48" height="48" alt="" hidden>
                     <div class="project-endpoint__header">
                       <label class="project-endpoint__name">名称<ui-input data-endpoint="name" placeholder="例如 家中 NAS"></ui-input></label>
                       <div class="project-endpoint__order">
@@ -209,12 +223,25 @@ function bindProjectTags(form, initial = []) {
 
 export function bindEvents({ project, importExisting = false } = {}) {
   const title = document.querySelector("#content-body .content__title");
-  if (project) title.textContent = project.name;
+  if (project) title.textContent = "编辑项目";
   else if (importExisting) title.textContent = "导入远端项目";
   title.tabIndex = -1;
+  const form = document.querySelector(".sync-project-form");
+  const iconButton = form.querySelector(".sync-project-form__icon-button");
+  const icon = iconButton.querySelector(".project-icon");
+  iconButton.querySelector("button").setAttribute("aria-label", "设置项目图标");
+  let iconChoice;
+  let closePicker;
+  paintProjectIcon(icon, project?.icon, project?.id);
+  iconButton.addEventListener("click", () => {
+    if (closePicker) return;
+    closePicker = openProjectIconPicker(iconChoice ?? project?.icon, (choice) => {
+      iconChoice = choice;
+      paintProjectIcon(icon, choice);
+    }, () => { closePicker = undefined; });
+  });
   title.focus();
 
-  const form = document.querySelector(".sync-project-form");
   const selectedTags = bindProjectTags(form, project?.tags);
   const ignoreButton = form.querySelector("#edit-project-ignore");
   ignoreButton?.addEventListener("click", () => editProjectIgnore(project));
@@ -252,6 +279,12 @@ export function bindEvents({ project, importExisting = false } = {}) {
     const row = form.querySelector("#project-endpoint-template").content.cloneNode(true).firstElementChild;
     row.dataset.endpointId = endpoint.id ?? "";
     row.dataset.kind = endpoint.kind;
+    const iconUrl = protocolIcons.get(endpoint.kind);
+    if (iconUrl) {
+      const icon = row.querySelector(".project-endpoint__icon");
+      icon.src = iconUrl;
+      icon.hidden = false;
+    }
     const used = new Set([...list.children].map((entry) => endpointField(entry, "name").value.trim()));
     let fallbackName = endpoint.kind;
     for (let index = 1; used.has(fallbackName); index++) fallbackName = `${endpoint.kind}${index}`;
@@ -397,6 +430,7 @@ export function bindEvents({ project, importExisting = false } = {}) {
     input.id = project?.id ?? null;
     input.importExisting = importExisting;
     input.tags = selectedTags();
+    if (iconChoice) input.icon = { kind: iconChoice.kind, value: iconChoice.value };
     input.intervalMinutes = Number(input.intervalMinutes);
     input.autoRefreshMode = refreshMode.value;
     input.endpoints = [...list.children].map(readEndpoint);
@@ -423,15 +457,22 @@ export function bindEvents({ project, importExisting = false } = {}) {
     }
 
     saveButton.disabled = true;
+    iconButton.disabled = true;
     for (const button of backButtons) button.disabled = true;
     showStatus(status, "正在保存并验证项目…");
     try {
-      await invoke("save_sync_project", { input });
+      const saved = await invoke("save_sync_project", { input });
       if (form.isConnected) navigate("home");
+      if (saved?.iconCleanupWarning) {
+        const content = document.createElement("span");
+        content.textContent = saved.iconCleanupWarning;
+        UiToast.show({ title: "项目已保存，旧图标清理未完成", content, type: "warning", position: "top-right", sound: false, closable: true });
+      }
     } catch (error) {
       showStatus(status, String(error), true);
     } finally {
       saveButton.disabled = false;
+      iconButton.disabled = false;
       for (const button of backButtons) button.disabled = false;
     }
   }
@@ -439,6 +480,7 @@ export function bindEvents({ project, importExisting = false } = {}) {
   form.addEventListener("submit", (event) => { event.preventDefault(); save(); });
   saveButton.addEventListener("click", save);
   return () => {
+    closePicker?.();
     window.removeEventListener("keydown", onKeyDown, true);
     if (endpointMenu && UiContextMenu.current === endpointMenu) UiContextMenu.close();
   };

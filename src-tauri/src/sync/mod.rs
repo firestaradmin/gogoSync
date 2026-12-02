@@ -3,6 +3,7 @@ mod folder;
 mod history;
 mod index;
 pub(crate) mod project_files;
+pub(crate) mod project_icon;
 mod rules;
 mod state;
 mod status;
@@ -44,6 +45,8 @@ pub struct Project {
     interval_minutes: u32,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "project_icon::ProjectIcon::is_default")]
+    icon: project_icon::ProjectIcon,
     #[serde(
         default,
         alias = "autoRefreshStatus",
@@ -61,6 +64,7 @@ pub struct ProjectInput {
     endpoints: Vec<EndpointInput>,
     interval_minutes: u32,
     tags: Option<Vec<String>>,
+    icon: Option<project_icon::IconInput>,
     #[serde(default)]
     import_existing: bool,
     auto_refresh_mode: Option<RefreshMode>,
@@ -560,6 +564,7 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
         local_id: old.and_then(|project| project.local_id),
         interval_minutes: input.interval_minutes,
         tags,
+        icon: old.map(|project| project.icon.clone()).unwrap_or_default(),
         auto_refresh_mode: input
             .auto_refresh_mode
             .or_else(|| input.auto_refresh_status.map(RefreshMode::from))
@@ -576,7 +581,14 @@ fn endpoint_password(endpoint: &Endpoint) -> Result<Option<String>> {
     }
 }
 
-fn save(app: &AppHandle, input: ProjectInput) -> Result<String> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProjectResult {
+    id: String,
+    icon_cleanup_warning: Option<String>,
+}
+
+fn save(app: &AppHandle, mut input: ProjectInput) -> Result<SaveProjectResult> {
     let store = app.state::<SyncStore>();
     let id = input
         .id
@@ -590,6 +602,13 @@ fn save(app: &AppHandle, input: ProjectInput) -> Result<String> {
         .map(|id| SyncStore::get(&db, id))
         .transpose()?;
     let mut project = input_project(&input, old.as_ref(), id.clone())?;
+    let image = if let Some(choice) = input.icon.take() {
+        let (icon, image) = choice.prepare()?;
+        project.icon = icon;
+        image
+    } else {
+        None
+    };
     let local = engine::local_path(&project.local_path)?;
     let marker = LocalMarker::read(&local)?;
     let local_changed = old
@@ -663,6 +682,25 @@ fn save(app: &AppHandle, input: ProjectInput) -> Result<String> {
         remote_id: verified,
     };
     project.local_id = Some(binding.local_id);
+    if let Some(bytes) = image {
+        project_icon::publish(&project, &local, &bytes, |endpoint| {
+            let submitted = project
+                .endpoints
+                .iter()
+                .zip(&input.endpoints)
+                .find(|(entry, _)| entry.id == endpoint.id)
+                .and_then(|(_, input)| input.password.clone());
+            if submitted.is_some() {
+                Ok(submitted)
+            } else {
+                endpoint_password(endpoint)
+            }
+        })
+        .context("无法保存并上传项目图标")?;
+    } else if local_changed {
+        project_icon::restore(&project, &local, &local, endpoint_password)
+            .context("无法恢复项目图标")?;
+    }
     let tx = db.transaction()?;
     tx.execute(
         "INSERT INTO projects(id, config, updated) VALUES(?1, ?2, ?3)
@@ -693,6 +731,9 @@ fn save(app: &AppHandle, input: ProjectInput) -> Result<String> {
         }
         return Err(error);
     }
+    let icon_cleanup_warning = old.as_ref().and_then(|previous| {
+        project_icon::cleanup_previous(&db, previous, &project, &local, endpoint_password)
+    });
     for entry in previous.iter().filter(|entry| {
         entry.username.is_some() && !project.endpoints.iter().any(|saved| saved.id == entry.id)
     }) {
@@ -700,7 +741,10 @@ fn save(app: &AppHandle, input: ProjectInput) -> Result<String> {
     }
     store.clear_file_check(&id);
     drop(guard);
-    Ok(id)
+    Ok(SaveProjectResult {
+        id,
+        icon_cleanup_warning,
+    })
 }
 
 fn set_password(id: &str, password: Option<&str>) -> Result<()> {
@@ -971,7 +1015,10 @@ pub async fn test_sync_endpoint(
 }
 
 #[tauri::command]
-pub async fn save_sync_project(app: AppHandle, input: ProjectInput) -> Result<String, String> {
+pub async fn save_sync_project(
+    app: AppHandle,
+    input: ProjectInput,
+) -> Result<SaveProjectResult, String> {
     background(move || {
         let id = save(&app, input)?;
         notify(&app);
@@ -1098,6 +1145,7 @@ fn deleting_a_project_only_clears_verified_local_files_when_selected() -> Result
         local_id: Some(marker.local_id),
         interval_minutes: 0,
         tags: Vec::new(),
+        icon: Default::default(),
         auto_refresh_mode: RefreshMode::Light,
     };
     let db = store.connect()?;

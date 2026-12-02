@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>gogoSync 传输图标预览</title>
+  <style>
+    :root { color-scheme: dark; --bg: #151518; --card: #1c1c21; --field: #222227; --line: #34343d; --text: #f3f2f8; --muted: #b6b4c3; }
+    :root[data-theme="light"] { color-scheme: light; --bg: #eeeef2; --card: #fff; --field: #f7f7f9; --line: #d9d9e2; --text: #23222b; --muted: #5b5968; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, "Microsoft YaHei", sans-serif; }
+    main { width: min(100% - 32px, 1060px); margin: 34px auto; }
+    header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    h1 { font-size: clamp(21px, 3vw, 30px); margin: 0; }
+    h2 { font-size: 16px; margin: 22px 0 10px; }
+    button, input { font: inherit; color: inherit; }
+    button { border: 1px solid var(--line); border-radius: 6px; background: var(--field); padding: 6px 12px; }
+    #theme { cursor: pointer; }
+    .gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; margin-top: 16px; }
+    figure { display: grid; justify-items: center; margin: 0; padding: 7px 6px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+    figure img { width: 96px; height: 96px; image-rendering: pixelated; }
+    figcaption { color: var(--muted); font-weight: 600; }
+    .settings { display: grid; gap: 10px; }
+    article { padding: 11px 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); }
+    .name-row { display: grid; grid-template-columns: auto minmax(0, 350px) 1fr; gap: 10px; align-items: end; }
+    .protocol-icon { width: 48px; height: 48px; image-rendering: pixelated; }
+    label { display: grid; gap: 3px; min-width: 0; }
+    input { min-width: 0; width: 100%; height: 32px; border: 1px solid var(--line); border-radius: 4px; padding: 0 9px; background: var(--field); }
+    .order { justify-self: end; align-self: end; padding-bottom: 5px; color: var(--muted); white-space: nowrap; }
+    .path-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; margin: 5px 0 0 58px; }
+    @media (max-width: 535px) { .order { display: none; } .name-row { grid-template-columns: auto minmax(0, 1fr); } .path-row { margin-left: 0; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>gogoSync 传输图标</h1><button id="theme" type="button">切换浅色</button></header>
+    <section class="gallery" aria-label="图标大图"></section>
+    <h2>远端路径表单预览</h2>
+    <section class="settings" aria-label="远端路径示例"></section>
+  </main>
+  <script>
+    const protocols = [
+      { id: 'smb', title: 'SMB', name: '家中 NAS', field: 'SMB 路径', path: '\\\\nas\\share\\projects' },
+      { id: 'webdav', title: 'WebDAV', name: '异地访问', field: 'WebDAV 地址', path: 'https://nas.example/dav/projects' },
+      { id: 'local', title: '本地路径', name: '本地备份', field: '目标目录路径', path: 'D:\\Backup\\Projects' },
+      { id: 'sftp', title: 'S/FTP', name: '远程主机', field: '远端地址', path: 'sftp://server.example/projects' },
+      { id: 'git', title: 'Git', name: '项目仓库', field: '仓库地址', path: 'https://git.example/team/project.git' },
+    ];
+    const icon = id => `../src/assets/icons/protocol-${id}.png`;
+    document.querySelector('.gallery').innerHTML = protocols.map(({ id, title }) =>
+      `<figure><img src="${icon(id)}" alt=""><figcaption>${title}</figcaption></figure>`).join('');
+    document.querySelector('.settings').innerHTML = protocols.map(({ id, title, name, field, path }) => `
+      <article aria-label="${title}">
+        <div class="name-row">
+          <img class="protocol-icon" src="${icon(id)}" alt="${title}">
+          <label>名称<input value="${name}" readonly></label>
+          <span class="order">↑ 上移　↓ 下移　移除</span>
+        </div>
+        <div class="path-row"><label>${field}<input value="${path}" readonly></label><button type="button" disabled>测试连接</button></div>
+      </article>`).join('');
+    const theme = document.getElementById('theme');
+    theme.addEventListener('click', () => {
+      const light = document.documentElement.dataset.theme !== 'light';
+      document.documentElement.dataset.theme = light ? 'light' : 'dark';
+      theme.textContent = light ? '切换深色' : '切换浅色';
+    });
+  </script>
+</body>
+</html>

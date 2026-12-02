@@ -491,7 +491,7 @@ pub fn local_path(address: &str) -> Result<Folder> {
     Ok(Folder(root))
 }
 
-fn select<'a>(
+pub(super) fn select<'a>(
     project: &'a Project,
     local: &Folder,
     chosen: Option<&str>,
@@ -1325,6 +1325,7 @@ mod tests {
             local_id: None,
             interval_minutes: 0,
             tags: Vec::new(),
+            icon: Default::default(),
             auto_refresh_mode: super::super::RefreshMode::Light,
         }
     }

@@ -130,6 +130,13 @@ fn rebuild_local(
         &staging,
         password,
     )?;
+    // Keep a missing or damaged optional icon from blocking recovery of project files.
+    let _ = project_icon::restore(
+        &project,
+        &folder::Folder(target.clone()),
+        &staging,
+        endpoint_password,
+    );
     state::ProjectState::restore_baseline(&staging, &marker, &db, &versions)?;
 
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -307,6 +314,7 @@ fn moves_then_restores_project_without_losing_registry_or_local_state() -> Resul
         interval_minutes: 0,
         auto_refresh_mode: RefreshMode::Light,
         tags: vec!["工作".into()],
+        icon: Default::default(),
     };
     let folder = engine::local_path(&project.local_path)?;
     marker.ensure(&folder)?;
@@ -379,6 +387,7 @@ fn recreates_missing_directory_from_remote_without_overwriting_local_or_remote_f
         interval_minutes: 0,
         auto_refresh_mode: RefreshMode::Light,
         tags: vec![],
+        icon: Default::default(),
     };
     project.remote_id = Some(engine::verify_endpoints(
         &folder::Folder(source.clone()),

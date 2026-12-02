@@ -169,6 +169,7 @@ pub fn run() {
             sync::list_sync_projects,
             sync::test_sync_endpoint,
             sync::save_sync_project,
+            sync::project_icon::read_sync_project_icon,
             sync::project_files::restore_sync_local_project,
             sync::project_files::redownload_sync_local_project,
             sync::project_files::migrate_sync_local_project,

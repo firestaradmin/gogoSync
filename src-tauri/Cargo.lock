@@ -1553,10 +1553,12 @@ name = "gogosync"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "ignore",
  "keyring",
  "percent-encoding",
+ "png 0.18.1",
  "quick-xml",
  "reqwest 0.12.28",
  "rusqlite",

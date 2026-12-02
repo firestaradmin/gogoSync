@@ -34,6 +34,8 @@ sha2 = "0.10"
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 ignore = "0.4"
+base64 = "0.22"
+png = "0.18"
 
 # Windows：enable_window_snap 补回 Aero Snap 所需窗口样式（见 src/lib.rs）
 [target."cfg(windows)".dependencies]

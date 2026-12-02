@@ -2,6 +2,7 @@ import { UiContextMenu } from "my-tauri-ui-kit";
 import { openModal } from "../components/modal.js";
 import { openMissingFiles } from "./missing-files.js";
 import { chooseLocalRecovery, selectProjectDirectory } from "./project-files.js";
+import { paintProjectIcon } from "./project-icons.js";
 import { navigate } from "../core/router.js";
 import { formatSyncDate, openSyncHistory, openSyncReport } from "./sync-report.js";
 import { notifySyncOutcome } from "./sync-outcome.js";
@@ -35,7 +36,7 @@ export function render() {
         <div class="project-card__body">
           <header class="project-card__header">
             <h3 class="project-card__title"><ui-button class="project-card__name" variant="ghost" size="lg" data-action="open">
-              <i slot="icon" class="ri-folder-transfer-line project-card__icon" aria-hidden="true"></i>
+              <span slot="icon" class="project-icon project-card__icon" aria-hidden="true"></span>
               <span class="project-card__name-label">
                 <span class="project-card__name-row">
                   <span data-field="name"></span>
@@ -88,6 +89,7 @@ export function bindEvents() {
   const tagFilter = document.getElementById("filter-project-tags");
   const template = document.getElementById("project-card-template");
   const busy = new Map();
+  const imageCache = new Map();
   let projects = [];
   let revision = 0;
   let unlisten;
@@ -130,6 +132,7 @@ export function bindEvents() {
       const field = (name) => card.querySelector(`[data-field="${name}"]`);
       const button = (action) => card.querySelector(`[data-action="${action}"]`);
       card.dataset.project = project.id;
+      paintProjectIcon(card.querySelector(".project-card__icon"), project.icon, project.id, imageCache);
       card.classList.toggle("is-pinned", project.pinned);
       field("name").textContent = project.name;
       field("protocol").textContent = protocols(project);
