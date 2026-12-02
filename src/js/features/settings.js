@@ -15,33 +15,10 @@ import {
   DEFAULT_SETTINGS,
 } from "../core/config.js";
 import { setTheme } from "../core/theme.js";
-import { renderPanel } from "../components/panel.js";
+import { bindSettingsSearch, settingsRow, settingsSearch, settingsSection } from "my-tauri-ui-kit/src/components/settings-layout.js";
+export { settingsSearch as titlebarActions };
 import { openModal } from "../components/modal.js";
 import { getPresetWallpapers, setWallpaper, saveCustomWallpaper } from "../core/wallpaper.js";
-
-/**
- * 渲染主题选项卡片
- */
-function renderThemeOptions() {
-  const current = config.get().theme;
-  const options = [
-    { key: "light", label: "亮色", previewClass: "theme-option__preview--light", icon: "ri-sun-line" },
-    { key: "dark", label: "暗色", previewClass: "theme-option__preview--dark", icon: "ri-moon-line" },
-  ];
-
-  return options
-    .map(
-      (opt) => `
-        <div class="theme-option ${current === opt.key ? "is-active" : ""}"
-             data-theme-key="${opt.key}">
-          <div class="theme-option__preview ${opt.previewClass}"></div>
-          <span class="${opt.icon}"></span>
-          <span>${opt.label}</span>
-        </div>
-      `
-    )
-    .join("");
-}
 
 /**
  * 渲染强调色色板（含自定义颜色选择）
@@ -124,14 +101,10 @@ function renderBackgroundSwatches() {
  * 渲染单条滑块设置项（紧凑式）
  */
 function renderSlider(id, label, min, max, step, value, suffix = "") {
-  return `
-    <div class="setting-item">
-      <label class="setting-item__label" for="${id}">
-        <span>${label}</span>
-      </label>
-      <ui-slider id="${id}" label="" min="${min}" max="${max}" step="${step}" value="${value}" suffix="${suffix}" show-value></ui-slider>
-    </div>
-  `;
+  return settingsRow(label,
+    `<ui-slider class="appearance-settings__slider" id="${id}" min="${min}" max="${max}" step="${step}" value="${value}" suffix="${suffix}" show-value></ui-slider>`,
+    { forId: `${id}-input` },
+  );
 }
 
 /**
@@ -167,80 +140,28 @@ function renderWallpaperGrid() {
 /** 外观面板主体 */
 function renderAppearancePanel() {
   const s = config.get();
-  return renderPanel({
-    title: "外观",
-    desc: "切换明暗模式与主色调，塑造整体视觉风格",
-    content: `
-      <div class="setting-block">
-        <h4 class="setting-block__title">主题模式</h4>
-        <div class="theme-switcher">
-          ${renderThemeOptions()}
-        </div>
-      </div>
-
-      <div class="setting-block">
-        <h4 class="setting-block__title">强调色</h4>
-        <div class="accent-swatches">
-          ${renderAccentSwatches()}
-        </div>
-      </div>
-
-      <div class="setting-block">
-        <h4 class="setting-block__title">次要颜色</h4>
-        <div class="setting-grid">
-          ${renderSlider("text-secondary-brightness", "亮度", 30, 90, 1, Math.round(s.textSecondaryBrightness * 100), "%")}
-        </div>
-      </div>
-    `,
-  });
+  return settingsSection("主题与颜色", [
+    settingsRow("主题模式", '<ui-segmented-control id="settings-theme" aria-label="主题模式"></ui-segmented-control>'),
+    settingsRow("强调色", `<div class="accent-swatches" role="group" aria-label="强调色">${renderAccentSwatches()}</div>`),
+    renderSlider("text-secondary-brightness", "次要颜色亮度", 30, 90, 1, Math.round(s.textSecondaryBrightness * 100), "%"),
+  ].join(""));
 }
 
 /** 窗口背景面板主体 */
 function renderWallpaperPanel() {
-  return renderPanel({
-    title: "窗口背景",
-    desc: "为窗口选择背景图片或纯色，与玻璃底色相互独立",
-    content: renderWallpaperGrid(),
-  });
+  return settingsSection("窗口背景", settingsRow("壁纸与纯色背景", renderWallpaperGrid(), { wide: true }));
 }
 
 /** 玻璃效果面板主体 */
 function renderGlassPanel() {
   const s = config.get();
-  return renderPanel({
-    title: "玻璃效果",
-    desc: "调整玻璃底色与各层表面的透明度、磨砂强度",
-    content: `
-      <div class="setting-block">
-        <h4 class="setting-block__title">玻璃底色</h4>
-        <div class="background-swatches">
-          ${renderBackgroundSwatches()}
-        </div>
-      </div>
-
-      <div class="setting-block">
-        <h4 class="setting-block__title">背景遮罩</h4>
-        <div class="setting-grid">
-          ${renderSlider("bg-opacity", "背景不透明度", 10, 95, 1, Math.round(s.bgOpacity * 100), "%")}
-        </div>
-      </div>
-
-      <div class="setting-block">
-        <h4 class="setting-block__title">导航与卡片</h4>
-        <div class="setting-grid">
-          ${renderSlider("panel-opacity", "面板不透明度", 10, 95, 1, Math.round(s.panelOpacity * 100), "%")}
-          ${renderSlider("panel-blur", "磨砂强度", 0, 60, 1, s.panelBlur, "px")}
-        </div>
-      </div>
-
-      <div class="setting-block">
-        <h4 class="setting-block__title">浮层</h4>
-        <div class="setting-grid">
-          ${renderSlider("card-opacity", "浮层不透明度", 10, 95, 1, Math.round(s.cardOpacity * 100), "%")}
-        </div>
-      </div>
-    `,
-  });
+  return settingsSection("玻璃效果", [
+    settingsRow("玻璃底色", `<div class="background-swatches" role="group" aria-label="玻璃底色">${renderBackgroundSwatches()}</div>`),
+    renderSlider("bg-opacity", "背景遮罩不透明度", 10, 95, 1, Math.round(s.bgOpacity * 100), "%"),
+    renderSlider("panel-opacity", "导航与卡片不透明度", 10, 95, 1, Math.round(s.panelOpacity * 100), "%"),
+    renderSlider("panel-blur", "导航与卡片磨砂强度", 0, 60, 1, s.panelBlur, "px"),
+    renderSlider("card-opacity", "浮层不透明度", 10, 95, 1, Math.round(s.cardOpacity * 100), "%"),
+  ].join(""));
 }
 
 /**
@@ -342,12 +263,6 @@ function bindWallpaperCards(root) {
 }
 
 /** 更新主题选项高亮状态 */
-function updateThemeActive(root, key) {
-  root.querySelectorAll(".theme-option").forEach((opt) => {
-    opt.classList.toggle("is-active", opt.dataset.themeKey === key);
-  });
-}
-
 /** 更新强调色高亮状态 */
 function updateAccentActive(root, key) {
   root.querySelectorAll(".accent-swatches ui-color-swatch").forEach((swatch) => {
@@ -379,7 +294,12 @@ function updateCustomBackgroundSwatch(root) {
  * 绑定设置页交互，并在离开页面时解除配置订阅。
  */
 export function bindEvents() {
-  const root = document.getElementById("content-body");
+  const root = document.querySelector(".appearance-settings");
+  bindSettingsSearch(root, document.querySelector("#titlebar-actions [data-settings-search]"));
+  const theme = root.querySelector("#settings-theme");
+  theme.options = [{ value: "light", label: "亮色" }, { value: "dark", label: "暗色" }];
+  theme.value = config.get().theme;
+  theme.addEventListener("change", () => setTheme(theme.value));
   bindWallpaperCards(root);
 
   const btnOpenDir = root.querySelector("#btn-open-settings-dir");
@@ -396,7 +316,6 @@ export function bindEvents() {
 
   root.querySelector("#btn-reset-settings")?.addEventListener("click", () => {
     resetAppearance();
-    updateThemeActive(root, DEFAULT_SETTINGS.theme);
     updateAccentActive(root, DEFAULT_SETTINGS.accent);
     updateBackgroundActive(root, DEFAULT_SETTINGS.backgroundColor);
     const defaults = {
@@ -411,14 +330,6 @@ export function bindEvents() {
       if (slider) slider.value = String(value);
     });
     syncWallpaperSelection(root);
-  });
-
-  root.querySelectorAll(".theme-option").forEach((opt) => {
-    opt.addEventListener("click", () => {
-      const key = opt.dataset.themeKey;
-      setTheme(key);
-      updateThemeActive(root, key);
-    });
   });
 
   root.querySelectorAll(".accent-swatches ui-color-swatch").forEach((swatch) => {
@@ -478,7 +389,7 @@ export function bindEvents() {
 
   // 配置变化时同步高亮状态（主题 / 强调色 / 背景 / 壁纸）
   const unsubConfig = config.subscribe((key) => {
-    if (key === "theme") updateThemeActive(root, config.get().theme);
+    if (key === "theme") theme.value = config.get().theme;
     if (key === "accent") updateAccentActive(root, config.get().accent);
     if (key === "backgroundColor") updateBackgroundActive(root, config.get().backgroundColor);
     if (key === "customBackgroundColor") updateCustomBackgroundSwatch(root);
@@ -489,6 +400,7 @@ export function bindEvents() {
   const bindSlider = (id, percent, key) => {
     const slider = root.querySelector(`#${id}`);
     if (!slider) return;
+    slider.querySelector("input").id = `${id}-input`;
     slider.addEventListener("input", () => {
       const v = Number(slider.value);
       config.set(key, percent ? v / 100 : v);
@@ -505,14 +417,16 @@ export function bindEvents() {
 
 export function render() {
   return `
-    <section class="appearance-settings" aria-label="外观设置">
-      <div class="appearance-settings__actions">
-        <ui-button id="btn-open-settings-dir" variant="secondary" size="sm">
-          <i class="ri-folder-open-line" slot="icon" aria-hidden="true"></i>打开配置文件目录
-        </ui-button>
-        <ui-button id="btn-reset-settings" variant="secondary" size="sm">
-          <i class="ri-refresh-line" slot="icon" aria-hidden="true"></i>恢复默认设置
-        </ui-button>
+    <section class="appearance-settings ui-settings-layout" aria-label="外观设置">
+      <div class="ui-settings-toolbar">
+        <div class="ui-settings-toolbar__actions">
+          <ui-button id="btn-open-settings-dir" variant="secondary" size="sm">
+            <i class="ri-folder-open-line" slot="icon" aria-hidden="true"></i>打开配置文件目录
+          </ui-button>
+          <ui-button id="btn-reset-settings" variant="secondary" size="sm">
+            <i class="ri-refresh-line" slot="icon" aria-hidden="true"></i>恢复默认设置
+          </ui-button>
+        </div>
       </div>
       ${renderAppearancePanel()}
       ${renderWallpaperPanel()}

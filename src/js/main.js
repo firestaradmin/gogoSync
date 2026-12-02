@@ -3,6 +3,8 @@
  * 初始化配置、主题、窗口、路由与各视图
  */
 
+import { version } from "../../package.json";
+import { settingsRow, settingsSection } from "my-tauri-ui-kit/src/components/settings-layout.js";
 import { config } from "./core/config.js";
 import { initTheme } from "./core/theme.js";
 import { initWindowControls } from "./core/window.js";
@@ -33,7 +35,7 @@ function registerRoutes() {
     navGroup: "同步管理",
     icon: "ri-home-4-line",
     render: homeView.render,
-    headerActions: homeView.headerActions,
+    titlebarActions: homeView.titlebarActions,
     bindEvents: homeView.bindEvents,
   });
 
@@ -41,10 +43,10 @@ function registerRoutes() {
     path: "controls",
     title: "控件展示",
     navGroup: "组件示例",
-    subtitle: "常用控件的示例与样式",
     icon: "ri-tools-line",
     render: controlsView.render,
     bindEvents: controlsView.bindEvents,
+    titlebarActions: controlsView.titlebarActions,
   });
 
   registerRoute({
@@ -64,6 +66,7 @@ function registerRoutes() {
     navPosition: "bottom",
     icon: "ri-settings-4-line",
     render: syncSettingsView.render,
+    titlebarActions: syncSettingsView.titlebarActions,
     bindEvents: syncSettingsView.bindEvents,
   });
 
@@ -74,7 +77,17 @@ function registerRoutes() {
     icon: "ri-palette-line",
     navPosition: "bottom",
     render: settingsView.render,
+    titlebarActions: settingsView.titlebarActions,
     bindEvents: settingsView.bindEvents,
+  });
+
+  registerRoute({
+    path: "about",
+    title: "关于",
+    titlePrefix: "设置",
+    icon: "ri-information-line",
+    navPosition: "bottom",
+    render: () => settingsSection("gogoSync", settingsRow("当前版本", `<span>v${version}</span>`)),
   });
 
   registerRoute({

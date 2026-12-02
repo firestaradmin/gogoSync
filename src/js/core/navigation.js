@@ -6,7 +6,7 @@ let lastSettingsPage = "settings";
 
 function syncActive(navEl, path) {
   const previousSettings = navEl.querySelector(".ui-sidebar-keen__disclosure");
-  const summaryFocused = document.activeElement === previousSettings?.querySelector("summary");
+  const triggerFocused = document.activeElement === previousSettings?.querySelector(".ui-sidebar-keen__disclosure-trigger button");
   const focusItem = previousSettings?.contains(document.activeElement)
     ? document.activeElement.closest("ui-nav-item")
     : null;
@@ -41,12 +41,12 @@ function syncActive(navEl, path) {
         icon: "ri-settings-3-line",
         position: "bottom",
         items: bottom,
-        open: Boolean(currentSettings) && (previousSettings?.open || !previousSettings?.hasAttribute("data-active")),
+        open: Boolean(currentSettings) && (previousSettings?.hasAttribute("open") || !previousSettings?.hasAttribute("data-active")),
       },
     ] : []),
   ];
-  if (summaryFocused) {
-    navEl.querySelector(".ui-sidebar-keen__disclosure > summary")?.focus();
+  if (triggerFocused) {
+    navEl.querySelector(".ui-sidebar-keen__disclosure-trigger button")?.focus();
   } else if (focusItem) {
     [...navEl.querySelectorAll(".ui-sidebar-keen__disclosure ui-nav-item")]
       .find((item) => item.value === focusItem.value)?.querySelector("button")?.focus();
@@ -58,9 +58,8 @@ export function initNavigation() {
   const nav = document.getElementById("sidebar-keen");
   if (nav) {
     syncActive(nav, getActiveRoute?.());
-    nav.addEventListener("click", (event) => {
-      const summary = event.target.closest(".ui-sidebar-keen__disclosure > summary");
-      if (!summary || summary.parentElement.hasAttribute("data-active")) return;
+    nav.addEventListener("disclosure-activate", (event) => {
+      if (event.target.active) return;
       event.preventDefault();
       navigate(lastSettingsPage);
     });

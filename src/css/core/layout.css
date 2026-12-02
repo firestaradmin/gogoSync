@@ -105,6 +105,8 @@ body:has(#app.is-maximized) {
   height: 100%;
   padding-right: 8px;
 }
+.titlebar-right-actions:empty { display: none; }
+.titlebar-right-actions > ui-input { inline-size: clamp(9rem, 22vw, 20rem); }
 
 #sidebar-header,
 #titlebar-brand-slot {
@@ -135,6 +137,20 @@ body:has(#app.is-maximized) {
 }
 [data-theme="dark"] .app-brand { color: #fff; }
 .app-brand__icon { flex: none; object-fit: contain; }
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .app-brand:hover .app-brand__icon {
+    animation: app-brand-wiggle 1.6s ease-in-out;
+  }
+}
+
+@keyframes app-brand-wiggle {
+  0%, 100% { transform: none; }
+  20% { transform: scale(1.2) rotate(-12deg); }
+  40% { transform: scale(1.2) rotate(10deg); }
+  60% { transform: scale(1.15) rotate(-7deg); }
+  78% { transform: scale(1.08) rotate(4deg); }
+}
 
 .titlebar-page-title {
   margin: 0;

@@ -19,19 +19,21 @@ const reportActions = {
   repair: { label: "修复共享索引", icon: "ri-database-2-line" },
 };
 
-export function headerActions() {
+export function titlebarActions() {
   return `
-    <ui-input id="search-projects" type="search" placeholder="搜索项目名称、本地路径或标签"></ui-input>
-    <div class="projects-header__buttons">
+    <div class="projects-titlebar">
       <ui-segmented-control id="project-card-view" aria-label="项目卡片显示方式"></ui-segmented-control>
-      <ui-button id="import-sync-project" variant="secondary"><i slot="icon" class="ri-import-line" aria-hidden="true"></i>导入/恢复项目</ui-button>
-      <ui-button id="add-sync-project" variant="primary"><i slot="icon" class="ri-add-line" aria-hidden="true"></i>添加项目</ui-button>
+      <ui-button id="import-sync-project" variant="ghost" size="sm" title="导入/恢复项目"><i slot="icon" class="ri-import-line" aria-hidden="true"></i><span class="projects-titlebar__label">导入/恢复项目</span></ui-button>
+      <ui-button id="add-sync-project" variant="ghost" size="sm" title="添加项目"><i slot="icon" class="ri-add-line" aria-hidden="true"></i><span class="projects-titlebar__label">添加项目</span></ui-button>
     </div>`;
 }
 
 export function render() {
   return `
-    <div id="filter-project-tags" class="projects-tag-filters" role="group" aria-label="按项目标签筛选" hidden></div>
+    <div class="projects-filters">
+      <div id="filter-project-tags" class="projects-tag-filters" role="group" aria-label="按项目标签筛选" hidden></div>
+      <ui-input id="search-projects" type="search" placeholder="搜索项目名称、本地路径或标签"></ui-input>
+    </div>
     <p id="projects-feedback" class="projects-feedback" role="status" hidden></p>
     <div id="project-sections" class="projects-sections">
       <section aria-labelledby="attention-projects-heading" hidden>
@@ -80,7 +82,7 @@ export function render() {
           </div>
           <footer class="project-card__actions">
             <div class="project-card__primary-actions">
-              <ui-split-button variant="primary" size="sm" data-action="sync" menu-label="选择同步入口"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span data-field="primary-label">立即同步</span></ui-split-button>
+              <ui-split-button size="sm" data-action="sync" menu-label="选择同步入口"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span data-field="primary-label">立即同步</span></ui-split-button>
             </div>
             <div class="project-card__secondary-actions">
               <ui-button variant="ghost" size="sm" data-action="more" title="更多操作"><i slot="icon" class="ri-more-2-line" aria-hidden="true"></i><span>更多操作</span></ui-button>
@@ -146,11 +148,10 @@ export function bindEvents() {
     }
     tagFilter.hidden = options.length === 0;
     tagFilter.replaceChildren(...[["", "全部标签"], ...options].map(([value, label]) => {
-      const chip = document.createElement("ui-button");
-      chip.setAttribute("variant", "secondary");
-      chip.setAttribute("size", "sm");
+      const chip = document.createElement("ui-tag");
+      chip.setAttribute("variant", "filter");
       chip.dataset.tag = value;
-      chip.textContent = label;
+      chip.setAttribute("label", label);
       return chip;
     }));
     updateTagSelection();
@@ -159,7 +160,7 @@ export function bindEvents() {
   function updateTagSelection() {
     for (const chip of tagFilter.children) {
       const tag = chip.dataset.tag;
-      chip.querySelector("button").setAttribute("aria-pressed", String(tag ? selectedTags.has(tag) : selectedTags.size === 0));
+      chip.toggleAttribute("selected", tag ? selectedTags.has(tag) : selectedTags.size === 0);
     }
   }
 
@@ -197,14 +198,14 @@ export function bindEvents() {
       const list = field("tags");
       list.hidden = tags.length === 0;
       for (const tag of tags.slice(0, 3)) {
-        const item = document.createElement("span");
-        item.textContent = tag;
+        const item = document.createElement("ui-tag");
+        item.setAttribute("label", tag);
         item.title = tag;
         list.append(item);
       }
       if (tags.length > 3) {
-        const item = document.createElement("span");
-        item.textContent = `+${tags.length - 3}`;
+        const item = document.createElement("ui-tag");
+        item.setAttribute("label", `+${tags.length - 3}`);
         item.title = tags.slice(3).join("、");
         list.append(item);
       }

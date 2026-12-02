@@ -67,6 +67,8 @@ export function navigate(path, params) {
   const windowTitle = route.windowTitle?.(params) ?? route.title;
   const fullTitle = route.titlePrefix ? `${route.titlePrefix} / ${windowTitle}` : windowTitle;
   document.title = fullTitle;
+  const titlebarActions = document.getElementById("titlebar-actions");
+  if (titlebarActions) titlebarActions.innerHTML = route.titlebarActions?.(params) ?? "";
   const titlebarLabel = document.querySelector(".titlebar-page-title");
   if (titlebarLabel) {
     titlebarLabel.textContent = windowTitle;

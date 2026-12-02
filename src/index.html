@@ -35,7 +35,7 @@
           <ui-icon-button id="btn-sidebar-toggle" title="收起侧边栏" aria-expanded="true">
             <i class="ri-side-bar-line" aria-hidden="true"></i>
           </ui-icon-button>
-          <div class="app-brand"><img class="app-brand__icon" src="./assets/icons/appIcon.png" width="20" height="20" alt="" draggable="false" /><span>gogoSync</span></div>
+          <div class="app-brand"><img class="app-brand__icon" src="./assets/icons/appIcon.png" width="24" height="24" alt="" draggable="false" /><span>gogoSync</span></div>
         </div>
       </ui-sidebar-keen>
 
@@ -47,11 +47,7 @@
           <div slot="left" id="titlebar-brand-slot"></div>
           <h2 slot="left" class="titlebar-page-title" tabindex="-1"></h2>
           <!-- 右区：空白处可拖拽，内部按钮正常交互（自研拖拽经 _inNoDragArea 过滤交互控件） -->
-          <div slot="right" class="titlebar-right-actions">
-            <ui-icon-button id="btn-search" title="搜索">
-              <i class="ri-search-line"></i>
-            </ui-icon-button>
-          </div>
+          <div slot="right" id="titlebar-actions" class="titlebar-right-actions"></div>
         </ui-titlebar-keen>
 
         <!-- 主体（导航已集中在最左侧全高 ui-sidebar-keen，此处仅剩余内容栏） -->

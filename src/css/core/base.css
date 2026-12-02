@@ -23,7 +23,7 @@
   --ui-sidebar-width: 240px;
 
   /* --- 覆盖默认圆角 --- */
-  --default-radius-base : 4px;
+  --default-radius-base : 8px;
 }
 
 *,

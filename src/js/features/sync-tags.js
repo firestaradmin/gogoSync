@@ -1,14 +1,12 @@
 import { openModal } from "../components/modal.js";
 
 export function renderTags() {
-  return `<ui-panel heading="项目标签" desc="新建标签，或为所有使用该标签的项目统一改名和移除。">
-    <section id="sync-tag-settings" class="sync-tag-settings">
+  return `<div id="sync-tag-settings" class="sync-tag-settings">
       <div data-tags></div>
       <div data-tag-editor hidden><label>标签名称<ui-input></ui-input></label><ui-button data-save-tag variant="primary">保存</ui-button><ui-button data-cancel-tag variant="ghost">取消</ui-button></div>
       <ui-button data-new-tag variant="secondary" size="sm" disabled><i slot="icon" class="ri-add-line" aria-hidden="true"></i>新建标签</ui-button>
       <p data-tag-message role="status" hidden></p>
-    </section>
-  </ui-panel>`;
+  </div>`;
 }
 
 export function bindTags(core) {

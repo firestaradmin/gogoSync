@@ -10,105 +10,6 @@
   gap: 24px;
 }
 
-.setting-block {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.setting-block + .setting-block {
-  margin-top: 6px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border-color);
-}
-
-.setting-block__title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.setting-block--actions {
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.setting-block__hint {
-  margin-top: 3px;
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-
-/* 紧凑两列滑块网格 */
-.setting-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px 16px;
-}
-
-.setting-item {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.setting-item__label {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-weight: 500;
-  font-size: 13px;
-}
-
-/* 主题切换卡片 */
-.theme-switcher {
-  display: flex;
-  gap: 8px;
-}
-
-.theme-option {
-  flex: 1;
-  padding: 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-color);
-  background: var(--surface-elevated);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  transition: all var(--transition-fast);
-}
-
-.theme-option:hover {
-  border-color: var(--accent-hover);
-}
-
-.theme-option.is-active {
-  border-color: var(--accent-base);
-  background: var(--accent-selected);
-  color: var(--accent-base);
-}
-
-.theme-option__preview {
-  width: 100%;
-  height: 56px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-color);
-  position: relative;
-  overflow: hidden;
-}
-
-.theme-option__preview--light {
-  background: linear-gradient(135deg, #ffffff, #e0e7ff);
-}
-
-.theme-option__preview--dark {
-  background: linear-gradient(135deg, #1e293b, #0f172a);
-}
-
 /* 色板容器（色卡样式与交互见组件库 <ui-color-swatch>） */
 .accent-swatches,
 .background-swatches {
@@ -196,11 +97,15 @@
   overflow-y: auto;
 }
 
-.sync-log-settings { display: grid; grid-template-columns: minmax(0, 12rem) auto; justify-content: start; align-items: end; gap: 8px 12px; }
-.sync-log-settings label { display: grid; gap: 5px; }
-.sync-notification-settings { display: flex; flex-wrap: wrap; gap: 12px 24px; }
-.sync-status-settings { display: grid; justify-items: start; gap: 14px; }
-.sync-status-options { display: flex; flex-wrap: wrap; gap: 10px 20px; }
+.sync-retention-control {
+  display: grid;
+  inline-size: 9rem;
+  max-inline-size: 100%;
+  gap: 6px;
+}
+#sync-status-interval-field { inline-size: 9rem; }
+.sync-settings-feedback { grid-column: 1 / -1; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
+
 .sync-tag-settings { display: grid; justify-items: start; gap: 10px; }
 .sync-tag-settings [data-tags] { width: min(100%, 36rem); }
 .sync-tag-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border-color); }
@@ -211,9 +116,6 @@
 .sync-tag-settings label { display: grid; gap: 5px; }
 .sync-tag-settings p { margin: 0; overflow-wrap: anywhere; }
 .sync-tag-settings .is-error { color: var(--danger, #f87171); }
-.sync-status-interval { display: grid; width: min(100%, 12rem); gap: 5px; }
-.sync-log-settings p { grid-column: 1 / -1; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
-#content-body:has(.sync-log-settings) > ui-panel + ui-panel { margin-top: 12px; }
 
 .modal-footer {
   display: flex;
@@ -224,16 +126,4 @@
 }
 
 /* ---------- 外观设置 ---------- */
-.appearance-settings__actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.appearance-settings {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
+.appearance-settings__slider { inline-size: min(24rem, 54vw); max-inline-size: 100%; }
