@@ -302,18 +302,6 @@ export function bindEvents() {
   theme.addEventListener("change", () => setTheme(theme.value));
   bindWallpaperCards(root);
 
-  const btnOpenDir = root.querySelector("#btn-open-settings-dir");
-  if (btnOpenDir) {
-    btnOpenDir.addEventListener("click", () => {
-      const { invoke } = window.__TAURI__?.core ?? {};
-      if (typeof invoke === "function") {
-        invoke("open_settings_dir").catch((err) =>
-          console.error("[settings] 打开配置目录失败", err)
-        );
-      }
-    });
-  }
-
   root.querySelector("#btn-reset-settings")?.addEventListener("click", () => {
     resetAppearance();
     updateAccentActive(root, DEFAULT_SETTINGS.accent);
@@ -420,9 +408,6 @@ export function render() {
     <section class="appearance-settings ui-settings-layout" aria-label="外观设置">
       <div class="ui-settings-toolbar">
         <div class="ui-settings-toolbar__actions">
-          <ui-button id="btn-open-settings-dir" variant="secondary" size="sm">
-            <i class="ri-folder-open-line" slot="icon" aria-hidden="true"></i>打开配置文件目录
-          </ui-button>
           <ui-button id="btn-reset-settings" variant="secondary" size="sm">
             <i class="ri-refresh-line" slot="icon" aria-hidden="true"></i>恢复默认设置
           </ui-button>

@@ -36,12 +36,6 @@ export function render() {
       retentionRow("trash", "远端回收区保留月数", { placeholder: 3, min: 0, max: 1200, description: "到期文件会被永久清理。填 0 停止自动清理。" }),
     ].join(""), "离开输入框或按 Enter 时自动保存。")}
     ${settingsSection("标签管理", settingsRow("项目标签", renderTags(), { wide: true, description: "新建标签，或为所有使用该标签的项目统一改名和移除。" }))}
-    ${settingsSection("存储", settingsRow("同步数据库", `
-      <ui-button id="open-sync-database-dir" variant="secondary" size="sm">
-        <i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i>打开数据库目录
-      </ui-button>
-      <p id="sync-database-feedback" class="sync-settings-feedback" role="status" hidden></p>
-    `, { description: "项目配置和日志保存在应用的 sync.sqlite3 中。文件基线和哈希缓存位于各项目的 .gogosync/state.sqlite3。" }))}
   </div>`;
 }
 
@@ -144,28 +138,8 @@ export function bindEvents() {
     }
   });
   intervalInput.addEventListener("blur", () => { interval.value = config.get().syncStatusIntervalMinutes; });
-  const button = document.getElementById("open-sync-database-dir");
-  const feedback = document.getElementById("sync-database-feedback");
   const core = window.__TAURI__?.core;
   bindTags(core);
   bindRetention(core, { name: "log", resource: "日志保留条数", argument: "limit" });
   bindRetention(core, { name: "trash", resource: "回收区保留月数", argument: "months" });
-  if (!core) {
-    button.setAttribute("disabled", "");
-    feedback.textContent = "请在桌面应用中打开数据库目录。";
-    feedback.hidden = false;
-    return;
-  }
-  button.addEventListener("click", async () => {
-    button.setAttribute("disabled", "");
-    feedback.hidden = true;
-    try {
-      await core.invoke("open_sync_database_dir");
-    } catch (error) {
-      feedback.textContent = String(error);
-      feedback.hidden = false;
-    } finally {
-      button.removeAttribute("disabled");
-    }
-  });
 }

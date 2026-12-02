@@ -1333,18 +1333,6 @@ pub async fn set_sync_trash_retention(app: AppHandle, months: u32) -> Result<(),
 }
 
 #[tauri::command]
-pub fn open_sync_database_dir(store: tauri::State<'_, SyncStore>) -> Result<(), String> {
-    let dir = store
-        .path
-        .parent()
-        .ok_or_else(|| "无法定位同步数据库目录".to_owned())?;
-    if !dir.is_dir() {
-        return Err("同步数据库目录不可访问".to_owned());
-    }
-    open_directory(dir).map_err(|error| format!("无法打开同步数据库目录：{error}"))
-}
-
-#[tauri::command]
 pub async fn open_sync_local_folder(local_path: String) -> Result<(), String> {
     background(move || {
         engine::local_path(&local_path)?;

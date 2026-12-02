@@ -7,7 +7,6 @@ mod updates;
 
 use std::fs;
 use tauri::Manager;
-use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_window_state::StateFlags;
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -136,9 +135,7 @@ fn open_settings_dir(app: tauri::AppHandle) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| "failed to get settings dir".to_string())?;
-    app.opener()
-        .reveal_item_in_dir(dir)
-        .map_err(|e| format!("failed to open settings dir: {e}"))
+    tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|error| error.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -212,7 +209,6 @@ pub fn run() {
             sync::set_sync_log_retention,
             sync::get_sync_trash_retention,
             sync::set_sync_trash_retention,
-            sync::open_sync_database_dir,
             sync::open_sync_local_folder,
             greet,
             load_settings,

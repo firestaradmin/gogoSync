@@ -9,6 +9,7 @@ import { initWindowControls } from "./core/window.js";
 import { initWallpaper } from "./core/wallpaper.js";
 import { initGlassSettings } from "./core/glassSettings.js";
 import "my-tauri-ui-kit";
+import { createGeneralSettings } from "my-tauri-ui-kit/src/utils/general-settings.js";
 import { registerRoute, navigate } from "./core/router.js";
 import { initSidebar } from "./core/sidebar.js";
 import { initNavigation } from "./core/navigation.js";
@@ -23,6 +24,10 @@ import * as settingsView from "./features/settings.js";
 import * as updatesView from "./features/app-updates.js";
 import { initSyncNotifications } from "./features/sync-outcome.js";
 import { initSyncStatusRefresh } from "./features/sync-status.js";
+
+const generalSettings = createGeneralSettings({
+  description: "保存应用设置、同步项目配置和日志。",
+});
 
 /**
  * 注册路由表
@@ -59,11 +64,20 @@ function registerRoutes() {
   });
 
   registerRoute({
-    path: "sync-settings",
-    title: "项目同步",
+    path: "general-settings",
+    title: "常规",
     titlePrefix: "设置",
     navPosition: "bottom",
-    icon: "ri-settings-4-line",
+    icon: "ri-settings-6-line",
+    ...generalSettings,
+  });
+
+  registerRoute({
+    path: "sync-settings",
+    title: "项目同步设置",
+    titlePrefix: "设置",
+    navPosition: "bottom",
+    icon: "ri-loop-right-line",
     render: syncSettingsView.render,
     titlebarActions: syncSettingsView.titlebarActions,
     bindEvents: syncSettingsView.bindEvents,
