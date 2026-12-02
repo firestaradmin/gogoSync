@@ -7,10 +7,11 @@ export function syncOutcome(report, failed = false) {
   if (report.conflicts || report.skipped) {
     return { label: "有冲突或缺失文件", icon: "ri-alert-line", tone: "warning" };
   }
-  if (report.uploaded && report.downloaded) {
+  if ((report.uploaded || report.moved) && report.downloaded) {
     return { label: "两端均已更新", icon: "ri-arrow-left-right-line", tone: "success" };
   }
   if (report.uploaded) return { label: "远端已更新", icon: "ri-upload-cloud-2-line", tone: "success" };
+  if (report.moved) return { label: "远端文件已移动", icon: "ri-folder-transfer-line", tone: "success" };
   if (report.downloaded) return { label: "本地已更新", icon: "ri-download-cloud-2-line", tone: "success" };
   return { label: "两端文件一致", icon: "ri-checkbox-circle-line", tone: "success" };
 }

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -56,6 +56,8 @@ pub struct Report {
     pub endpoint_id: String,
     pub uploaded: usize,
     pub downloaded: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub moved: usize,
     pub conflicts: usize,
     pub skipped: usize,
     #[serde(skip_serializing_if = "is_zero")]
@@ -104,6 +106,8 @@ pub enum MissingAction {
 pub struct Item {
     pub path: String,
     pub action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -256,7 +260,7 @@ impl Remote {
         }
     }
 
-    fn move_to_trash(
+    fn move_file(
         &self,
         key: &str,
         target: &str,
@@ -264,8 +268,8 @@ impl Remote {
         folders: &mut BTreeSet<String>,
     ) -> Result<()> {
         match self {
-            Self::Filesystem(root, _) => root.move_to_trash(key, target, version),
-            Self::Dav(dav) => dav.move_to_trash(key, target, version, folders),
+            Self::Filesystem(root, _) => root.move_file(key, target, version),
+            Self::Dav(dav) => dav.move_file(key, target, version, folders),
         }
     }
 
@@ -605,10 +609,82 @@ pub(super) fn download_project(
         report.items.push(Item {
             path,
             action: "download",
+            from: None,
         });
     }
     report.downloaded = versions.len();
     Ok((report, versions))
+}
+
+fn find_local_moves<'a>(
+    baseline: &'a BTreeMap<String, Version>,
+    local_files: &'a BTreeMap<String, FileEntry>,
+    remote_files: &BTreeMap<String, FileEntry>,
+    inspect: impl Fn(&str, &FileEntry) -> Result<Version>,
+    remote: &Remote,
+) -> Result<BTreeMap<&'a str, (&'a str, Version)>> {
+    let mut old_paths: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (path, version) in baseline {
+        if path == rules::FILE || local_files.contains_key(path) || !remote_files.contains_key(path)
+        {
+            continue;
+        }
+        old_paths
+            .entry(version.hash.as_str())
+            .or_default()
+            .push(path);
+    }
+    if old_paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut new_paths: HashMap<String, Vec<&str>> = HashMap::new();
+    for (path, entry) in local_files {
+        if path == rules::FILE || remote_files.contains_key(path) || baseline.contains_key(path) {
+            continue;
+        }
+        let version = inspect(path, entry)?;
+        if old_paths.contains_key(version.hash.as_str()) {
+            new_paths.entry(version.hash).or_default().push(path);
+        }
+    }
+    let unique_names = |paths: Vec<&'a str>| {
+        let mut names = HashMap::new();
+        for path in paths {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            names
+                .entry(name)
+                .and_modify(|candidate| *candidate = None)
+                .or_insert(Some(path));
+        }
+        names
+    };
+    let mut pairs = Vec::new();
+    for (hash, new) in new_paths {
+        let old = old_paths.remove(hash.as_str()).unwrap_or_default();
+        match (old.as_slice(), new.as_slice()) {
+            ([old], [new]) => pairs.push((*old, *new)),
+            // A batch of identical files can still be paired by unique original names.
+            _ if old.len() == new.len() => {
+                let old_names = unique_names(old);
+                for (name, new) in unique_names(new) {
+                    if let (Some(Some(old)), Some(new)) = (old_names.get(name), new) {
+                        pairs.push((*old, new));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut moves = BTreeMap::new();
+    for (old, new) in pairs {
+        let version = remote.inspect(old, false)?.version;
+        if version.hash == baseline[old].hash
+            && (!matches!(remote, Remote::Dav(_)) || version.tag.is_some())
+        {
+            moves.insert(new, (old, version));
+        }
+    }
+    Ok(moves)
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -727,6 +803,7 @@ pub(super) fn run(
         report.items.push(Item {
             path: rules::FILE.to_owned(),
             action: "conflict",
+            from: None,
         });
         return Ok(report);
     };
@@ -760,6 +837,28 @@ pub(super) fn run(
     let mut folders = BTreeSet::new();
     let local_cache = state.cache("local")?;
     let remote_cache = state.cache(&remote_scope)?;
+    let moves = if mode == RunMode::Repair {
+        BTreeMap::new()
+    } else {
+        find_local_moves(
+            &baseline,
+            &local_files,
+            &remote_files,
+            |path, entry| {
+                if !mode.full() {
+                    if let Some((_, version)) = local_cache
+                        .get(path)
+                        .filter(|(cached, _)| entry.matches(cached))
+                    {
+                        return Ok(version.clone());
+                    }
+                }
+                Ok(inspect_folder(&local, path, false)?.version)
+            },
+            &remote,
+        )?
+    };
+    let moved_from: HashSet<_> = moves.values().map(|(path, _)| *path).collect();
     let mut observed_local = HashCache::new();
     let mut observed_remote = HashCache::new();
     let mut manifest = if publish {
@@ -778,6 +877,43 @@ pub(super) fn run(
         .into_iter()
         .chain(paths.into_iter().filter(|key| key.as_str() != rules::FILE))
     {
+        if moved_from.contains(key.as_str()) {
+            continue;
+        }
+        if let Some((old, expected)) = moves.get(key.as_str()) {
+            if mode.transfers() {
+                let local_new = inspect_folder(&local, key, false)?;
+                if local_new.version.hash != expected.hash || local.read(old)?.is_some() {
+                    bail!("本地移动内容已变化，请重新同步：{old} → {key}");
+                }
+                remote.move_file(old, key, expected, &mut folders)?;
+                let saved = remote.inspect(key, false)?;
+                if saved.version.hash != expected.hash {
+                    bail!("远端移动后的文件校验失败：{key}");
+                }
+                manifest.insert(
+                    key.clone(),
+                    FileRecord {
+                        hash: saved.version.hash.clone(),
+                        size: saved.attributes.as_ref().and_then(|entry| entry.size),
+                    },
+                );
+                remember(key, &mut observed_local, &local_new);
+                remember(key, &mut observed_remote, &saved);
+                let version = Version {
+                    hash: saved.version.hash,
+                    tag: saved.version.tag.map(|tag| format!("{cache_prefix}{tag}")),
+                };
+                state.record_move(old, key, &version)?;
+            }
+            report.moved += 1;
+            report.items.push(Item {
+                path: key.clone(),
+                action: "move_remote",
+                from: Some((*old).to_owned()),
+            });
+            continue;
+        }
         let is_rule = key == rules::FILE;
         // If one copy of the rule file disappears, restore it from the other side.
         let base = baseline
@@ -938,6 +1074,7 @@ pub(super) fn run(
         report.items.push(Item {
             path: key.clone(),
             action: name,
+            from: None,
         });
     }
     // Persist only attributes that were paired with an observed hash.
@@ -966,10 +1103,13 @@ pub(super) fn run(
         state.reset_observations()?;
         for item in &report.items {
             let (listing, observed) = match item.action {
-                "upload" => (&mut remote_files, &observed_remote),
+                "upload" | "move_remote" => (&mut remote_files, &observed_remote),
                 "download" => (&mut local_files, &observed_local),
                 _ => continue,
             };
+            if let Some(from) = &item.from {
+                listing.remove(from);
+            }
             if let Some((attributes, _)) = observed.get(&item.path) {
                 listing.insert(item.path.clone(), attributes.clone());
             }
@@ -996,7 +1136,7 @@ pub(super) fn resolve_missing(
     state: &ProjectState,
     files: &[MissingFile],
     action: MissingAction,
-) -> Result<Report> {
+) -> Result<(Report, Result<Report>)> {
     let paths = files.iter().map(|file| &file.path).collect::<BTreeSet<_>>();
     if paths.is_empty() || paths.len() != files.len() {
         bail!("请选择要处理的文件，路径不能重复");
@@ -1012,7 +1152,7 @@ pub(super) fn resolve_missing(
     check_case(&paths)?;
 
     let local = local_path(&project.local_path)?;
-    let (remote, endpoint, _) = select(project, &local, Some(endpoint_id), password)?;
+    let (remote, endpoint, _) = select(project, &local, Some(endpoint_id), &password)?;
     let lock = remote.lock()?;
     let project_id = project.remote_id.context("项目尚未验证")?;
     let baseline = state.baseline()?;
@@ -1055,6 +1195,7 @@ pub(super) fn resolve_missing(
                     report.items.push(Item {
                         path: path.into(),
                         action: "download",
+                        from: None,
                     });
                     let tag = current
                         .version
@@ -1072,7 +1213,7 @@ pub(super) fn resolve_missing(
                     if local.read(path)?.is_some() {
                         bail!("本地文件已重新出现，请重新同步后处理");
                     }
-                    remote.move_to_trash(
+                    remote.move_file(
                         path,
                         &format!("{trash}/{path}"),
                         &current.version,
@@ -1083,6 +1224,7 @@ pub(super) fn resolve_missing(
                     report.items.push(Item {
                         path: path.into(),
                         action: "delete_remote",
+                        from: None,
                     });
                     state.forget(path)?;
                 }
@@ -1110,7 +1252,14 @@ pub(super) fn resolve_missing(
         state.reset_observations()?;
     }
     lock.release()?;
-    Ok(report)
+    let check = run(
+        project,
+        Some(endpoint_id),
+        password,
+        state,
+        RunMode::Preview,
+    );
+    Ok((report, check))
 }
 
 pub(super) fn cleanup_trash(
@@ -1326,12 +1475,122 @@ mod tests {
             interval_minutes: 0,
             tags: Vec::new(),
             icon: Default::default(),
+            icon_color: None,
             auto_refresh_mode: super::super::RefreshMode::Light,
         }
     }
 
     fn sync(project: &Project, state: &ProjectState) -> Report {
         run(project, None, |_| Ok(None), state, RunMode::Sync).unwrap()
+    }
+
+    #[test]
+    fn recognizes_local_moves_without_moving_changed_or_ambiguous_remote_files() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        let mut project = project(local.path(), remote.path());
+        let root = local_path(&project.local_path)?;
+        project.remote_id = Some(verify_endpoints(
+            &root,
+            None,
+            project.endpoints.iter().map(|entry| (entry, Ok(None))),
+            false,
+        )?);
+        let state = ProjectState::memory()?;
+        for (name, content) in [
+            ("original.txt", "unique"),
+            ("unchanged-copy.txt", "unique"),
+            ("changed.txt", "old"),
+            ("ambiguous.txt", "shared"),
+        ] {
+            fs::write(local.path().join(name), content)?;
+        }
+        assert_eq!(sync(&project, &state).uploaded, 4);
+        fs::create_dir(local.path().join("folder"))?;
+        for (old, new) in [
+            ("original.txt", "renamed.txt"),
+            ("changed.txt", "changed.txt"),
+            ("ambiguous.txt", "ambiguous.txt"),
+        ] {
+            fs::rename(
+                local.path().join(old),
+                local.path().join("folder").join(new),
+            )?;
+        }
+        fs::write(remote.path().join("changed.txt"), "modified remotely")?;
+        fs::write(local.path().join("another.txt"), "shared")?;
+        let preview = run(&project, None, |_| Ok(None), &state, RunMode::Preview)?;
+        assert_eq!(preview.moved, 1);
+        assert_eq!(preview.skipped, 2);
+        assert!(preview.items.iter().any(|item| item.action == "move_remote"
+            && item.path == "folder/renamed.txt"
+            && item.from.as_deref() == Some("original.txt")));
+        assert!(remote.path().join("original.txt").exists());
+        let report = sync(&project, &state);
+        assert_eq!(report.moved, 1);
+        assert_eq!(report.skipped, 2);
+        assert!(!remote.path().join("original.txt").exists());
+        assert_eq!(
+            fs::read_to_string(remote.path().join("folder/renamed.txt"))?,
+            "unique"
+        );
+        assert_eq!(
+            fs::read_to_string(remote.path().join("changed.txt"))?,
+            "modified remotely"
+        );
+        assert!(remote.path().join("ambiguous.txt").exists());
+        assert_eq!(
+            fs::read_to_string(remote.path().join("unchanged-copy.txt"))?,
+            "unique"
+        );
+        let baseline = state.baseline()?;
+        assert!(!baseline.contains_key("original.txt"));
+        assert!(baseline.contains_key("folder/renamed.txt"));
+        assert_eq!(sync(&project, &state).moved, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn syncs_moves_between_subfolders_for_identical_files_with_distinct_names() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        let mut project = project(local.path(), remote.path());
+        project.remote_id = Some(verify_endpoints(
+            &local_path(&project.local_path)?,
+            None,
+            project.endpoints.iter().map(|entry| (entry, Ok(None))),
+            false,
+        )?);
+        let state = ProjectState::memory()?;
+        let old = local.path().join("1");
+        let new = local.path().join("2");
+        fs::create_dir(&old)?;
+        fs::create_dir(&new)?;
+        let filenames = ["copy (2).txt", "copy.txt"];
+        for name in filenames {
+            fs::write(old.join(name), "identical content")?;
+        }
+        assert_eq!(sync(&project, &state).uploaded, 2);
+        for name in filenames {
+            fs::rename(old.join(name), new.join(name))?;
+        }
+
+        let preview = run(&project, None, |_| Ok(None), &state, RunMode::Preview)?;
+        assert_eq!(preview.skipped, 0, "a move must not be reported as missing");
+        assert_eq!(preview.moved, 2);
+        assert!(remote.path().join("1/copy.txt").exists());
+        let report = sync(&project, &state);
+        assert_eq!((report.moved, report.uploaded, report.skipped), (2, 0, 0));
+        assert!(report.local_missing.is_empty());
+        for name in filenames {
+            assert!(!remote.path().join("1").join(name).exists());
+            assert_eq!(
+                fs::read_to_string(remote.path().join("2").join(name))?,
+                "identical content"
+            );
+        }
+        assert_eq!(sync(&project, &state).skipped, 0);
+        Ok(())
     }
 
     #[test]
@@ -1374,7 +1633,7 @@ mod tests {
             local.path().join(".ggsignore"),
             "*.tmp\n!important.tmp\n/cache/\n!cache/keep.txt\nlogs/**/debug.log\n.ggsignore\n",
         )?;
-        let skipped = resolve_missing(
+        let (skipped, _) = resolve_missing(
             &project,
             &missing.endpoint_id,
             |_| Ok(None),
@@ -1525,6 +1784,9 @@ mod tests {
         fs::write(remote.join("changed.txt"), "new remote content")?;
         let missing = sync(&project, &state);
         assert_eq!(missing.local_missing.len(), 3);
+        let snapshot = run(&project, None, |_| Ok(None), &state, RunMode::Preview)?
+            .snapshot
+            .unwrap();
         assert!(!local.join("restore.txt").exists());
         let file = |name: &str| {
             missing
@@ -1544,14 +1806,24 @@ mod tests {
             )
         };
         assert_eq!(
-            resolve("restore.txt", MissingAction::Restore)?.downloaded,
+            resolve("restore.txt", MissingAction::Restore)?.0.downloaded,
             1
         );
         assert_eq!(fs::read(local.join("restore.txt"))?, b"restore.txt");
-        assert_eq!(resolve("changed.txt", MissingAction::Delete)?.skipped, 1);
+        assert_eq!(resolve("changed.txt", MissingAction::Delete)?.0.skipped, 1);
         assert_eq!(fs::read(remote.join("changed.txt"))?, b"new remote content");
-        let deleted = resolve("delete.txt", MissingAction::Delete)?;
+        let (deleted, check) = resolve("delete.txt", MissingAction::Delete)?;
         assert_eq!(deleted.deleted, 1);
+        let mut status = super::super::status::FileCheck::default();
+        status.verified(&mut check?, 1);
+        assert_eq!(
+            serde_json::to_value(&status.summary)?["state"],
+            "needsAttention"
+        );
+        let checked = state
+            .observation(&snapshot)?
+            .context("处理后应保存核对结果")?;
+        assert!(!checked.remote.contains_key("delete.txt"));
         assert!(!remote.join("delete.txt").exists());
         assert_eq!(
             fs::read(remote.join(deleted.trash_path.unwrap()).join("delete.txt"))?,
@@ -1561,11 +1833,25 @@ mod tests {
         let target = Remote::Filesystem(Folder(remote), RemoteKind::Smb);
         let index = SharedIndex::load(&target, project.remote_id.unwrap(), &state, false)?;
         assert!(index.disagrees_with("delete.txt", &file("delete.txt").hash));
-        assert_eq!(
-            resolve("changed.txt", MissingAction::Restore)?.downloaded,
-            1
-        );
+        let (restored, check) = resolve("changed.txt", MissingAction::Restore)?;
+        assert_eq!(restored.downloaded, 1);
+        status.verified(&mut check?, 2);
+        assert_eq!(serde_json::to_value(&status.summary)?["state"], "equal");
         assert_eq!(fs::read(local.join("changed.txt"))?, b"new remote content");
+
+        fs::remove_file(local.join("restore.txt"))?;
+        let missing = sync(&project, &state);
+        let (deleted, check) = resolve_missing(
+            &project,
+            &missing.endpoint_id,
+            |_| Ok(None),
+            &state,
+            &missing.local_missing,
+            MissingAction::Delete,
+        )?;
+        assert_eq!(deleted.deleted, 1);
+        status.verified(&mut check?, 3);
+        assert_eq!(serde_json::to_value(&status.summary)?["state"], "equal");
         Ok(())
     }
 

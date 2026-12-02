@@ -315,6 +315,7 @@ fn moves_then_restores_project_without_losing_registry_or_local_state() -> Resul
         auto_refresh_mode: RefreshMode::Light,
         tags: vec!["工作".into()],
         icon: Default::default(),
+        icon_color: None,
     };
     let folder = engine::local_path(&project.local_path)?;
     marker.ensure(&folder)?;
@@ -388,6 +389,7 @@ fn recreates_missing_directory_from_remote_without_overwriting_local_or_remote_f
         auto_refresh_mode: RefreshMode::Light,
         tags: vec![],
         icon: Default::default(),
+        icon_color: None,
     };
     project.remote_id = Some(engine::verify_endpoints(
         &folder::Folder(source.clone()),

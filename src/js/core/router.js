@@ -5,12 +5,19 @@
 
 /** 注册的路由表 */
 const routes = [];
+const appTitle = document.title;
 
 /** 当前激活路由 */
 let activeRoute = null;
 
 /** 当前视图的清理函数（由 bindEvents 返回，切换路由时调用） */
 let activeCleanup = null;
+let navigationGuard = null;
+
+/** Intercept navigation away from the current view until it calls proceed. */
+export function guardNavigation(guard) {
+  navigationGuard = guard;
+}
 
 /**
  * 注册一个路由
@@ -38,6 +45,13 @@ export function navigate(path, params) {
     console.warn(`[router] 路由不存在: ${path}`);
     return;
   }
+  const guard = navigationGuard;
+  if (guard && !guard(() => {
+    if (navigationGuard !== guard) return;
+    navigationGuard = null;
+    navigate(path, params);
+  })) return false;
+  navigationGuard = null;
 
   // 清理上一个视图绑定的事件与订阅，避免监听器泄漏
   if (typeof activeCleanup === "function") {
@@ -51,6 +65,14 @@ export function navigate(path, params) {
 
   activeRoute = path;
 
+  const windowTitle = route.windowTitle?.(params) ?? appTitle;
+  document.title = windowTitle;
+  const titlebarLabel = document.querySelector(".titlebar-center-label");
+  if (titlebarLabel) {
+    titlebarLabel.textContent = windowTitle;
+    titlebarLabel.title = windowTitle;
+  }
+
   // 通知外部（如左侧导航 ui-sidebar-keen）同步激活态
   document.dispatchEvent(new CustomEvent("routechange", {
     detail: { path },
@@ -63,16 +85,15 @@ export function navigate(path, params) {
       typeof route.render === "function" ? route.render(params) : "";
     const actions =
       typeof route.headerActions === "function" ? route.headerActions(params) : "";
-    body.innerHTML = `
+    const header = route.hideHeader ? "" : `
       <header class="content__header">
         <div class="content__header-main">
           <h2 class="content__title">${route.title}</h2>
           ${route.subtitle ? `<p class="content__subtitle">${route.subtitle}</p>` : ""}
         </div>
         ${actions ? `<div class="content__header-actions">${actions}</div>` : ""}
-      </header>
-      ${viewContent}
-    `;
+      </header>`;
+    body.innerHTML = header + viewContent;
   }
 
   // 触发视图挂载后的绑定事件

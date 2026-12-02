@@ -2,7 +2,8 @@ import { UiContextMenu } from "my-tauri-ui-kit";
 import { openModal } from "../components/modal.js";
 import { openMissingFiles } from "./missing-files.js";
 import { chooseLocalRecovery, selectProjectDirectory } from "./project-files.js";
-import { paintProjectIcon } from "./project-icons.js";
+import { paintProjectIcon, savedProjectIcon } from "./project-icons.js";
+import { config } from "../core/config.js";
 import { navigate } from "../core/router.js";
 import { formatSyncDate, openSyncHistory, openSyncReport } from "./sync-report.js";
 import { notifySyncOutcome } from "./sync-outcome.js";
@@ -19,18 +20,33 @@ const reportActions = {
 };
 
 export function headerActions() {
-  return `<ui-button id="import-sync-project" variant="secondary"><i slot="icon" class="ri-import-line" aria-hidden="true"></i>导入/恢复项目</ui-button>
-    <ui-button id="add-sync-project" variant="primary"><i slot="icon" class="ri-add-line" aria-hidden="true"></i>添加项目</ui-button>`;
+  return `
+    <ui-input id="search-projects" type="search" placeholder="搜索项目名称、本地路径或标签"></ui-input>
+    <div class="projects-header__buttons">
+      <ui-segmented-control id="project-card-view" aria-label="项目卡片显示方式"></ui-segmented-control>
+      <ui-button id="import-sync-project" variant="secondary"><i slot="icon" class="ri-import-line" aria-hidden="true"></i>导入/恢复项目</ui-button>
+      <ui-button id="add-sync-project" variant="primary"><i slot="icon" class="ri-add-line" aria-hidden="true"></i>添加项目</ui-button>
+    </div>`;
 }
 
 export function render() {
   return `
-    <div class="projects-filters">
-      <label>搜索项目<ui-input id="search-projects" type="search" placeholder="项目名称、本地路径或标签"></ui-input></label>
-      <label>项目标签<ui-select id="filter-project-tags"><option value="">全部标签</option></ui-select></label>
-    </div>
+    <div id="filter-project-tags" class="projects-tag-filters" role="group" aria-label="按项目标签筛选" hidden></div>
     <p id="projects-feedback" class="projects-feedback" role="status" hidden></p>
-    <div id="recent-projects" class="projects-grid" aria-label="最近的同步项目"></div>
+    <div id="project-sections" class="projects-sections">
+      <section aria-labelledby="attention-projects-heading" hidden>
+        <h3 id="attention-projects-heading" class="projects-section-heading"><i class="ri-alert-line" aria-hidden="true"></i>待处理项目</h3>
+        <div id="attention-projects" class="projects-grid"></div>
+      </section>
+      <section aria-labelledby="pinned-projects-heading" hidden>
+        <h3 id="pinned-projects-heading" class="projects-section-heading"><i class="ri-pushpin-line" aria-hidden="true"></i>置顶项目</h3>
+        <div id="pinned-projects" class="projects-grid"></div>
+      </section>
+      <section aria-labelledby="recent-projects-heading">
+        <h3 id="recent-projects-heading" class="projects-section-heading">最近同步的项目</h3>
+        <div id="recent-projects" class="projects-grid"></div>
+      </section>
+    </div>
     <template id="project-card-template">
       <ui-panel class="project-card">
         <div class="project-card__body">
@@ -47,9 +63,11 @@ export function render() {
               <i class="ri-arrow-right-s-line project-card__chevron" aria-hidden="true"></i>
             </ui-button></h3>
           </header>
-          <ui-button class="project-card__path" variant="ghost" size="sm" data-action="open-folder">
-            <i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i><span data-field="path"></span>
-          </ui-button>
+          <div class="project-card__location">
+            <ui-button class="project-card__path" variant="ghost" size="sm" data-action="open-folder">
+              <i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i><span data-field="path"></span>
+            </ui-button>
+          </div>
           <div class="project-card__status">
             <ui-button class="project-card__sync-info" variant="ghost" size="sm" data-action="refresh-status">
               <i slot="icon" data-field="status-icon" aria-hidden="true"></i>
@@ -65,7 +83,7 @@ export function render() {
               <ui-split-button variant="primary" size="sm" data-action="sync" menu-label="选择同步入口"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span data-field="primary-label">立即同步</span></ui-split-button>
             </div>
             <div class="project-card__secondary-actions">
-              <ui-button variant="ghost" size="sm" data-action="more"><i slot="icon" class="ri-more-2-line" aria-hidden="true"></i>更多操作</ui-button>
+              <ui-button variant="ghost" size="sm" data-action="more" title="更多操作"><i slot="icon" class="ri-more-2-line" aria-hidden="true"></i><span>更多操作</span></ui-button>
             </div>
           </footer>
         </div>
@@ -81,16 +99,30 @@ function protocols(project) {
 }
 
 export function bindEvents() {
-  const grid = document.getElementById("recent-projects");
+  const grid = document.getElementById("project-sections");
+  const attentionGrid = document.getElementById("attention-projects");
+  const pinnedGrid = document.getElementById("pinned-projects");
+  const recentGrid = document.getElementById("recent-projects");
   const feedback = document.getElementById("projects-feedback");
   const add = document.getElementById("add-sync-project");
   const importButton = document.getElementById("import-sync-project");
   const search = document.getElementById("search-projects");
   const tagFilter = document.getElementById("filter-project-tags");
+  const cardView = document.getElementById("project-card-view");
+  cardView.options = [{ value: "full", label: "完整" }, { value: "mini", label: "迷你" }];
+  cardView.value = config.get().projectCardView;
+  grid.dataset.cardView = cardView.value;
+  cardView.addEventListener("change", () => {
+    grid.dataset.cardView = cardView.value;
+    config.set("projectCardView", cardView.value);
+  });
+  search.querySelector("input").setAttribute("aria-label", "搜索项目");
   const template = document.getElementById("project-card-template");
   const busy = new Map();
   const imageCache = new Map();
+  const selectedTags = new Set();
   let projects = [];
+  let savedTags = [];
   let revision = 0;
   let unlisten;
   let projectMenu;
@@ -98,16 +130,37 @@ export function bindEvents() {
   let tagChoices = "";
 
   function updateTags() {
-    const tags = new Map();
+    const tags = new Map(savedTags.map(({ name }) => [name.toLowerCase(), name]));
     for (const project of projects) {
-      for (const tag of project.tags ?? []) tags.set(tag.toLowerCase(), tag);
+      for (const tag of project.tags ?? []) {
+        const key = tag.toLowerCase();
+        if (!tags.has(key)) tags.set(key, tag);
+      }
     }
     const options = [...tags].sort(([, left], [, right]) => left.localeCompare(right, "zh-CN"));
     const key = JSON.stringify(options);
     if (key === tagChoices) return;
     tagChoices = key;
-    const selected = tagFilter.value;
-    tagFilter.options = [{ value: "", label: "全部标签" }, ...options.map(([value, label]) => ({ value, label, selected: value === selected }))];
+    for (const tag of selectedTags) {
+      if (!tags.has(tag)) selectedTags.delete(tag);
+    }
+    tagFilter.hidden = options.length === 0;
+    tagFilter.replaceChildren(...[["", "全部标签"], ...options].map(([value, label]) => {
+      const chip = document.createElement("ui-button");
+      chip.setAttribute("variant", "secondary");
+      chip.setAttribute("size", "sm");
+      chip.dataset.tag = value;
+      chip.textContent = label;
+      return chip;
+    }));
+    updateTagSelection();
+  }
+
+  function updateTagSelection() {
+    for (const chip of tagFilter.children) {
+      const tag = chip.dataset.tag;
+      chip.querySelector("button").setAttribute("aria-pressed", String(tag ? selectedTags.has(tag) : selectedTags.size === 0));
+    }
   }
 
   function message(text, error = true) {
@@ -120,21 +173,24 @@ export function bindEvents() {
     if (projectMenu && UiContextMenu.current === projectMenu) UiContextMenu.close();
     const focused = document.activeElement?.closest("[data-action]");
     const focusProject = focused?.closest("[data-project]")?.dataset.project;
-    const cards = document.createDocumentFragment();
+    const attentionCards = document.createDocumentFragment();
+    const pinnedCards = document.createDocumentFragment();
+    const recentCards = document.createDocumentFragment();
     const query = search.value.trim().toLowerCase();
-    const tag = tagFilter.value;
     const visible = projects.filter((project) => {
       const tags = (project.tags ?? []).map((value) => value.toLowerCase());
-      return (!tag || tags.includes(tag)) && (!query || [project.name.toLowerCase(), project.localPath.toLowerCase(), ...tags].some((value) => value.includes(query)));
+      return (!selectedTags.size || tags.some((tag) => selectedTags.has(tag)))
+        && (!query || [project.name.toLowerCase(), project.localPath.toLowerCase(), ...tags].some((value) => value.includes(query)));
     });
     for (const project of visible) {
       const card = template.content.cloneNode(true).querySelector("ui-panel");
       const field = (name) => card.querySelector(`[data-field="${name}"]`);
       const button = (action) => card.querySelector(`[data-action="${action}"]`);
       card.dataset.project = project.id;
-      paintProjectIcon(card.querySelector(".project-card__icon"), project.icon, project.id, imageCache);
+      paintProjectIcon(card.querySelector(".project-card__icon"), savedProjectIcon(project), project.id, imageCache);
       card.classList.toggle("is-pinned", project.pinned);
       field("name").textContent = project.name;
+      field("name").title = project.name;
       field("protocol").textContent = protocols(project);
       field("path").textContent = project.localPath;
       const tags = project.tags ?? [];
@@ -155,6 +211,7 @@ export function bindEvents() {
       button("open-folder").title = `打开本地文件夹\n${project.localPath}`;
       const active = project.running || busy.has(project.id);
       const missingDirectory = isLocalDirectoryMissing(project);
+      button("open").title = missingDirectory ? "选择本地目录恢复方式" : "打开内置文件管理器";
       const split = button("sync");
       split.items = missingDirectory ? [] : project.endpoints.map((entry) => ({
         value: entry.id,
@@ -191,20 +248,27 @@ export function bindEvents() {
         const control = button(action);
         control.toggleAttribute("disabled", active);
       }
-      cards.append(card);
+      const group = project.fileStatus?.state === "needsAttention"
+        ? attentionCards
+        : project.pinned ? pinnedCards : recentCards;
+      group.append(card);
     }
     if (!visible.length) {
       const empty = document.createElement("ui-panel");
       empty.className = "projects-empty";
       empty.setAttribute("heading", projects.length ? "没有匹配的项目" : "暂无同步项目");
       empty.setAttribute("desc", projects.length ? "可以更换搜索词或选择其他标签。" : "添加一个项目，连接此电脑上的文件夹和 NAS。");
-      cards.append(empty);
+      recentCards.append(empty);
     }
-    grid.replaceChildren(cards);
+    for (const [sectionGrid, cards] of [[attentionGrid, attentionCards], [pinnedGrid, pinnedCards], [recentGrid, recentCards]]) {
+      sectionGrid.parentElement.hidden = !cards.childElementCount;
+      sectionGrid.replaceChildren(cards);
+    }
     for (const split of grid.querySelectorAll("[data-sync-hint]")) {
       split.querySelector(".ui-split-button__main button").title = split.dataset.syncHint;
     }
     for (const trigger of grid.querySelectorAll('[data-action="more"] button')) {
+      trigger.setAttribute("aria-label", "更多操作");
       trigger.setAttribute("aria-haspopup", "menu");
       trigger.setAttribute("aria-expanded", "false");
     }
@@ -291,6 +355,8 @@ export function bindEvents() {
         busy.delete(project.id);
         if (grid.isConnected) refresh();
       }
+    }, (detail, warning) => {
+      if (grid.isConnected) message(detail, warning);
     });
   }
 
@@ -382,6 +448,11 @@ export function bindEvents() {
     openProjectMenu(title, project, position);
   }
 
+  function openFileBrowser(project) {
+    if (isLocalDirectoryMissing(project)) recoverLocalDirectory(project);
+    else navigate("project-files", { project });
+  }
+
   function openProjectMenu(button, project, position) {
     const trigger = button.querySelector("button");
     const disabled = project.running || busy.has(project.id);
@@ -389,16 +460,18 @@ export function bindEvents() {
       ...(position ?? { anchor: trigger, placement: "auto" }),
       keyboardNavigation: true,
       items: [
-        { label: "打开本地文件夹", icon: "ri-folder-open-line", onClick: () => openLocalFolder(project) },
         { label: "编辑项目", icon: "ri-pencil-line", disabled, onClick: () => navigate("project", { project }) },
-        { label: "迁移本地文件夹", icon: "ri-folder-transfer-line", disabled, onClick: () => selectProjectDirectory({
-          project, onComplete: () => { if (grid.isConnected) { message("本地文件夹已迁移。", false); void refresh(); } },
-        }) },
         {
           label: project.pinned ? "取消置顶" : "置顶",
           icon: project.pinned ? "ri-pushpin-fill" : "ri-pushpin-line",
           onClick: () => pinProject(project),
         },
+        { divider: true },
+        { label: "文件管理", icon: "ri-file-search-line", disabled, onClick: () => openFileBrowser(project) },
+        { label: "打开本地文件夹", icon: "ri-folder-open-line", onClick: () => openLocalFolder(project) },
+        { label: "迁移本地文件夹", icon: "ri-folder-transfer-line", disabled, onClick: () => selectProjectDirectory({
+          project, onComplete: () => { if (grid.isConnected) { message("本地文件夹已迁移。", false); void refresh(); } },
+        }) },
         { divider: true },
         { label: "日志", icon: "ri-file-list-3-line", onClick: () => openSyncHistory(project) },
         ...(project.lastReport?.localMissing?.length ? [{
@@ -457,7 +530,21 @@ export function bindEvents() {
   importButton.querySelector("button").setAttribute("aria-haspopup", "menu");
   importButton.querySelector("button").setAttribute("aria-expanded", "false");
   search.addEventListener("input", draw);
-  tagFilter.addEventListener("change", draw);
+  tagFilter.addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-tag]");
+    if (!chip) return;
+    const tag = chip.dataset.tag;
+    if (!tag) selectedTags.clear();
+    else if (selectedTags.has(tag)) selectedTags.delete(tag);
+    else selectedTags.add(tag);
+    updateTagSelection();
+    draw();
+  });
+  void invoke("list_sync_tags").then((tags) => {
+    if (!grid.isConnected) return;
+    savedTags = tags;
+    updateTags();
+  }).catch((error) => console.error("[sync] 无法读取标签", error));
   grid.addEventListener("contextmenu", openTitleMenu);
   grid.addEventListener("keydown", (event) => {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openTitleMenu(event);
@@ -470,7 +557,7 @@ export function bindEvents() {
     const action = button.dataset.action;
     if (isLocalDirectoryMissing(project) && ["open-folder", "refresh-status"].includes(action)) { recoverLocalDirectory(project); return; }
     if (action === "open-folder") { openLocalFolder(project); return; }
-    if (action === "open") { navigate("project", { project }); return; }
+    if (action === "open") { openFileBrowser(project); return; }
     if (action === "refresh-status") { runProject(project, { preview: true, showPreview: false }); return; }
     if (action === "more") openProjectMenu(button, project);
   });

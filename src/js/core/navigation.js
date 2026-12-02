@@ -35,7 +35,9 @@ function ensureTopicMenu() {
     icon: route.icon,
   }));
   topicMenu.addEventListener("select", (event) => {
-    if (event.detail?.value) navigate(event.detail.value);
+    if (event.detail?.value && navigate(event.detail.value) === false) {
+      topicMenu.value = lastMainPath;
+    }
   });
   return topicMenu;
 }
@@ -91,7 +93,7 @@ export function initNavigation() {
         syncActive(nav, getActiveRoute());
         return;
       }
-      if (value) navigate(value);
+      if (value && navigate(value) === false) syncActive(nav, getActiveRoute());
     });
   }
 

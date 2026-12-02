@@ -167,6 +167,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             sync::list_sync_projects,
+            sync::tags::list_sync_tags,
+            sync::tags::edit_sync_tag,
+            sync::project_browser::list_sync_project_files,
+            sync::project_browser::open_sync_project_directory,
+            sync::project_browser::reveal_sync_project_file,
+            sync::project_browser::preview_sync_project_file,
+            sync::browser_edit::edit_sync_project_files,
+            sync::browser_drag::drag_sync_project_files,
+            sync::browser_drag::project_file_drop_modifier,
             sync::test_sync_endpoint,
             sync::save_sync_project,
             sync::project_icon::read_sync_project_icon,

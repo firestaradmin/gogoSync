@@ -1,7 +1,8 @@
 import { UiContextMenu, UiToast } from "my-tauri-ui-kit";
-import { navigate } from "../core/router.js";
+import { guardNavigation, navigate } from "../core/router.js";
+import { openModal } from "../components/modal.js";
 import { editProjectIgnore } from "./project-files.js";
-import { openProjectIconPicker, paintProjectIcon } from "./project-icons.js";
+import { openProjectIconPicker, paintProjectIcon, savedProjectIcon } from "./project-icons.js";
 import localIcon from "../../assets/icons/protocol-local.png";
 import smbIcon from "../../assets/icons/protocol-smb.png";
 import webdavIcon from "../../assets/icons/protocol-webdav.png";
@@ -214,8 +215,8 @@ function bindProjectTags(form, initial = []) {
   });
   initial.forEach(addChoice);
   if (window.__TAURI__?.core) {
-    invoke("list_sync_projects").then((projects) => {
-      if (form.isConnected) projects.flatMap(({ tags }) => tags ?? []).forEach(addChoice);
+    invoke("list_sync_tags").then((tags) => {
+      if (form.isConnected) tags.forEach(({ name }) => addChoice(name));
     }).catch((error) => console.error("[project] 无法读取已有标签", error));
   }
   return () => [...selected.values()];
@@ -232,10 +233,11 @@ export function bindEvents({ project, importExisting = false } = {}) {
   iconButton.querySelector("button").setAttribute("aria-label", "设置项目图标");
   let iconChoice;
   let closePicker;
-  paintProjectIcon(icon, project?.icon, project?.id);
+  const originalIcon = savedProjectIcon(project);
+  paintProjectIcon(icon, originalIcon, project?.id);
   iconButton.addEventListener("click", () => {
     if (closePicker) return;
-    closePicker = openProjectIconPicker(iconChoice ?? project?.icon, (choice) => {
+    closePicker = openProjectIconPicker(iconChoice ?? originalIcon, (choice) => {
       iconChoice = choice;
       paintProjectIcon(icon, choice);
     }, () => { closePicker = undefined; });
@@ -263,6 +265,7 @@ export function bindEvents({ project, importExisting = false } = {}) {
   const openFolderButton = form.querySelector("#open-local-sync-folder");
   const folderFeedback = form.querySelector("#local-sync-folder-feedback");
   const backButtons = document.querySelectorAll("#content-body [data-back-to-projects]");
+  const fields = form.querySelector(".sync-project-form__scroll");
   const status = form.querySelector(".sync-project-form__toolbar .sync-project-form__status");
   for (const name of names) {
     if (project?.[name] != null) field(name).value = String(project[name]);
@@ -424,16 +427,60 @@ export function bindEvents({ project, importExisting = false } = {}) {
     }
   });
 
-  async function save() {
-    if (saveButton.disabled) return;
+  function readForm() {
     const input = Object.fromEntries(names.map((name) => [name, field(name).value]));
     input.id = project?.id ?? null;
     input.importExisting = importExisting;
     input.tags = selectedTags();
     if (iconChoice) input.icon = { kind: iconChoice.kind, value: iconChoice.value };
-    input.intervalMinutes = Number(input.intervalMinutes);
+    if (iconChoice?.kind === "remix") input.iconColor = iconChoice.color;
     input.autoRefreshMode = refreshMode.value;
     input.endpoints = [...list.children].map(readEndpoint);
+    return input;
+  }
+
+  function snapshot(input = readForm()) {
+    const current = input.icon ?? originalIcon;
+    const color = input.icon ? input.iconColor : originalIcon?.color;
+    return JSON.stringify({
+      ...input,
+      tags: [...input.tags].sort(),
+      icon: { kind: current?.kind ?? "default", value: current?.value },
+      iconColor: current?.kind === "remix" ? color ?? "#ffffff" : undefined,
+    });
+  }
+
+  let savedSnapshot = snapshot();
+  let leaveDialog;
+  guardNavigation((proceed) => {
+    if (saveButton.disabled) return false;
+    if (snapshot() === savedSnapshot) return true;
+    if (leaveDialog) return false;
+    leaveDialog = openModal({
+      title: "有未保存的修改",
+      size: "sm",
+      body: "<p>离开前要保存对这个项目的修改吗？</p>",
+      footer: `
+        <ui-button data-continue variant="ghost">继续编辑</ui-button>
+        <ui-button data-discard variant="danger">放弃修改</ui-button>
+        <ui-button data-save variant="primary">保存并离开</ui-button>`,
+      onOpen({ footerEl, close }) {
+        const keepEditing = footerEl.querySelector("[data-continue]");
+        keepEditing.addEventListener("click", close);
+        footerEl.querySelector("[data-discard]").addEventListener("click", () => { close(); proceed(); });
+        footerEl.querySelector("[data-save]").addEventListener("click", () => { close(); void save(proceed); });
+        queueMicrotask(() => { if (keepEditing.isConnected) keepEditing.focus(); });
+      },
+      onClose() { leaveDialog = undefined; },
+    });
+    return false;
+  });
+
+  async function save(onSaved = backToProjects) {
+    if (saveButton.disabled) return;
+    const input = readForm();
+    const submittedSnapshot = snapshot(input);
+    input.intervalMinutes = Number(input.intervalMinutes);
     if (!Number.isInteger(input.intervalMinutes) || input.intervalMinutes < 0 || input.intervalMinutes > 1440) {
       showStatus(status, "请输入 0 到 1440 之间的整数分钟。", true);
       field("intervalMinutes").focus();
@@ -458,28 +505,34 @@ export function bindEvents({ project, importExisting = false } = {}) {
 
     saveButton.disabled = true;
     iconButton.disabled = true;
+    fields.inert = true;
     for (const button of backButtons) button.disabled = true;
     showStatus(status, "正在保存并验证项目…");
+    let saved;
     try {
-      const saved = await invoke("save_sync_project", { input });
-      if (form.isConnected) navigate("home");
-      if (saved?.iconCleanupWarning) {
-        const content = document.createElement("span");
-        content.textContent = saved.iconCleanupWarning;
-        UiToast.show({ title: "项目已保存，旧图标清理未完成", content, type: "warning", position: "top-right", sound: false, closable: true });
-      }
+      saved = await invoke("save_sync_project", { input });
+      savedSnapshot = submittedSnapshot;
     } catch (error) {
       showStatus(status, String(error), true);
+      return;
     } finally {
       saveButton.disabled = false;
       iconButton.disabled = false;
+      fields.inert = false;
       for (const button of backButtons) button.disabled = false;
+    }
+    if (form.isConnected) onSaved();
+    if (saved?.iconCleanupWarning) {
+      const content = document.createElement("span");
+      content.textContent = saved.iconCleanupWarning;
+      UiToast.show({ title: "项目已保存，旧图标清理未完成", content, type: "warning", position: "top-right", sound: false, closable: true });
     }
   }
 
   form.addEventListener("submit", (event) => { event.preventDefault(); save(); });
-  saveButton.addEventListener("click", save);
+  saveButton.addEventListener("click", () => { void save(); });
   return () => {
+    leaveDialog?.close();
     closePicker?.();
     window.removeEventListener("keydown", onKeyDown, true);
     if (endpointMenu && UiContextMenu.current === endpointMenu) UiContextMenu.close();

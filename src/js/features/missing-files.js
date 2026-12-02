@@ -76,7 +76,7 @@ function confirmDelete(files, endpoint, confirm) {
   });
 }
 
-export function openMissingFiles(project, report, resolve) {
+export function openMissingFiles(project, report, resolve, onComplete) {
   const body = document.createElement("div");
   body.className = "missing-files missing-files--workspace";
   const list = document.createElement("ul");
@@ -131,8 +131,8 @@ export function openMissingFiles(project, report, resolve) {
     size: "md",
     footer: `
       <ui-button data-later variant="ghost">关闭</ui-button>
-      <ui-button data-restore variant="primary"><span>下载回本地</span></ui-button>
-      <ui-button data-delete variant="danger"><span>删除远端文件</span></ui-button>`,
+      <ui-button data-restore variant="primary"><span data-label>下载回本地</span></ui-button>
+      <ui-button data-delete variant="danger"><span data-label>删除远端文件</span></ui-button>`,
     onClose() {
       window.removeEventListener("keydown", closeFilterOnEscape, true);
     },
@@ -161,8 +161,8 @@ export function openMissingFiles(project, report, resolve) {
         const deletableCount = selection().filter(({ canDelete }) => canDelete).length;
         restore.disabled = running || selected.size === 0;
         remove.disabled = running || deletableCount === 0;
-        restore.querySelector("span").textContent = selected.size ? `下载 ${selected.size} 个文件` : "下载回本地";
-        remove.querySelector("span").textContent = deletableCount ? `删除 ${deletableCount} 个远端文件` : "删除远端文件";
+        restore.querySelector("[data-label]").textContent = selected.size ? `下载 ${selected.size} 个文件` : "下载回本地";
+        remove.querySelector("[data-label]").textContent = deletableCount ? `删除 ${deletableCount} 个远端文件` : "删除远端文件";
         summary.textContent = `待处理 ${pending.size} 个 · 已选 ${selected.size} 个`
           + (deletableCount < selected.size ? ` · 其中 ${selected.size - deletableCount} 个仅可下载` : "");
         selectAll.disabled = running || filtered.every(({ file }) => selected.has(file.path));
@@ -245,7 +245,13 @@ export function openMissingFiles(project, report, resolve) {
             pending.delete(path);
           }
           const changed = action === "delete" ? `已从远端移除 ${result.deleted || 0} 个文件。` : `已下载 ${result.downloaded} 个文件。`;
-          status.textContent = [changed, result.trashPath && `回收位置 ${result.trashPath}`, result.indexWarning].filter(Boolean).join(" ");
+          const detail = [changed, result.trashPath && `回收位置 ${result.trashPath}`, result.indexWarning].filter(Boolean).join(" ");
+          if (pending.size === 0 && !result.resolutionErrors?.length) {
+            close();
+            onComplete?.(detail, Boolean(result.indexWarning));
+            return;
+          }
+          status.textContent = detail;
           for (const { path, error } of result.resolutionErrors ?? []) {
             failures.append(textElement("li", `${path} · ${error}`));
           }

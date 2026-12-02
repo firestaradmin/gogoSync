@@ -15,6 +15,7 @@ import { initNavigation } from "./core/navigation.js";
 
 import * as homeView from "./features/home.js";
 import * as projectView from "./features/project.js";
+import * as fileBrowser from "./features/file-browser.js";
 import * as controlsView from "./features/controls.js";
 import * as cardsView from "./features/cards.js";
 import * as syncSettingsView from "./features/sync-settings.js";
@@ -28,7 +29,6 @@ function registerRoutes() {
   registerRoute({
     path: "home",
     title: "主页",
-    subtitle: "最近的同步项目",
     icon: "ri-home-4-line",
     render: homeView.render,
     headerActions: homeView.headerActions,
@@ -69,6 +69,16 @@ function registerRoutes() {
     render: projectView.render,
     headerActions: projectView.headerActions,
     bindEvents: projectView.bindEvents,
+  });
+  registerRoute({
+    path: "project-files",
+    title: "文件管理",
+    windowTitle: ({ project } = {}) => project ? `${project.name} · 文件管理` : "文件管理",
+    hideHeader: true,
+    showInNav: false,
+    navParent: "home",
+    render: fileBrowser.render,
+    bindEvents: fileBrowser.bindEvents,
   });
 }
 

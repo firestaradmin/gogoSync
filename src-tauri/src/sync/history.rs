@@ -18,6 +18,7 @@ pub struct LogSummary {
     conflicts: u64,
     skipped: u64,
     deleted: u64,
+    moved: u64,
 }
 
 #[derive(Serialize)]
@@ -130,7 +131,8 @@ pub(super) fn list(db: &Connection, id: &str, before: Option<i64>) -> Result<Log
         "SELECT id, attempt, error IS NOT NULL, json_extract(report, '$.protocol'),
                 COALESCE(json_extract(report, '$.uploaded'), 0), COALESCE(json_extract(report, '$.downloaded'), 0),
                 COALESCE(json_extract(report, '$.conflicts'), 0), COALESCE(json_extract(report, '$.skipped'), 0),
-                COALESCE(json_extract(report, '$.deleted'), 0)
+                COALESCE(json_extract(report, '$.deleted'), 0),
+                COALESCE(json_extract(report, '$.moved'), 0)
          FROM sync_logs WHERE project_id=?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     let mut entries = query
@@ -151,6 +153,7 @@ pub(super) fn list(db: &Connection, id: &str, before: Option<i64>) -> Result<Log
                     conflicts: row.get(6)?,
                     skipped: row.get(7)?,
                     deleted: row.get(8)?,
+                    moved: row.get(9)?,
                 })
             },
         )?

@@ -461,7 +461,7 @@ impl WebDav {
         Ok(())
     }
 
-    pub fn move_to_trash(
+    pub fn move_file(
         &self,
         key: &str,
         target: &str,
@@ -471,7 +471,7 @@ impl WebDav {
         let tag = expected
             .tag
             .as_deref()
-            .context("WebDAV 未提供强 ETag，无法安全删除此文件")?;
+            .context("WebDAV 未提供强 ETag，无法安全移动此文件")?;
         self.ensure_parent_directories(target, folders)?;
         let response = self
             .request(Method::from_bytes(b"MOVE")?, key, false)?
@@ -696,7 +696,7 @@ mod tests {
         dav.remove_file(".gogosync/index-old.json", index.tag.as_deref())
             .unwrap();
         dirs.extend([".gogosync/trash".into(), ".gogosync/trash/batch".into()]);
-        dav.move_to_trash(
+        dav.move_file(
             "资料/plan.txt",
             ".gogosync/trash/batch/plan.txt",
             &expected,

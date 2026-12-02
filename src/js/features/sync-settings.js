@@ -1,20 +1,22 @@
 import { config } from "../core/config.js";
+import { bindTags, renderTags } from "./sync-tags.js";
 
 export function render() {
   return `
     <ui-panel heading="自动刷新同步状态设置" desc="可组合选择刷新时机。是否参与及检查方式由各项目设置决定。">
       <div class="sync-status-settings">
+        <ui-switch id="enable-sync-status-refresh" label="自动刷新同步状态"></ui-switch>
         <div class="sync-status-options" role="group" aria-label="自动刷新时机">
           <ui-checkbox data-refresh-trigger="interval" label="定时刷新"></ui-checkbox>
           <ui-checkbox data-refresh-trigger="home" label="切换到主页时刷新"></ui-checkbox>
           <ui-checkbox data-refresh-trigger="startup" label="程序启动时刷新"></ui-checkbox>
-          <ui-checkbox id="disable-sync-status-refresh" label="不自动刷新"></ui-checkbox>
         </div>
         <label class="sync-status-interval" for="sync-status-interval">检查间隔（分钟）
           <ui-stepper id="sync-status-interval-field" min="1" max="1440" step="1"></ui-stepper>
         </label>
       </div>
     </ui-panel>
+    ${renderTags()}
     <ui-panel heading="同步通知" desc="手动同步和自动同步完成时，可分别开启右上角通知和提示音。">
       <div class="sync-notification-settings">
         <ui-switch data-sync-setting="syncNotifications" label="右上角弹窗消息"></ui-switch>
@@ -102,33 +104,33 @@ export function bindEvents() {
     toggle.addEventListener("change", () => config.set(key, toggle.checked, { immediate: true }));
   }
   const triggers = [...document.querySelectorAll("[data-refresh-trigger]")];
-  const noRefresh = document.getElementById("disable-sync-status-refresh");
+  const enabled = document.getElementById("enable-sync-status-refresh");
   const interval = document.getElementById("sync-status-interval-field");
   const intervalInput = interval.querySelector("input");
   intervalInput.id = "sync-status-interval";
   interval.value = settings.syncStatusIntervalMinutes;
-  function showTriggers(selected) {
+  function showTriggers({ syncStatusRefreshTriggers: selected, syncStatusRefreshEnabled: active }) {
+    enabled.checked = active;
     for (const checkbox of triggers) {
       checkbox.checked = selected.includes(checkbox.dataset.refreshTrigger);
+      checkbox.disabled = !active;
     }
-    noRefresh.checked = selected.length === 0;
-    interval.disabled = !selected.includes("interval");
+    interval.disabled = !active || !selected.includes("interval");
   }
-  function saveTriggers(selected) {
-    showTriggers(selected);
-    config.set("syncStatusRefreshTriggers", selected);
-  }
-  showTriggers(settings.syncStatusRefreshTriggers);
+  showTriggers(settings);
   for (const checkbox of triggers) {
     checkbox.addEventListener("change", (event) => {
       if (event.target !== checkbox) return;
-      saveTriggers(triggers.filter((option) => option.checked).map((option) => option.dataset.refreshTrigger));
+      config.set("syncStatusRefreshTriggers", triggers.filter((option) => option.checked).map((option) => option.dataset.refreshTrigger), { immediate: true });
+      showTriggers(config.get());
     });
   }
-  noRefresh.addEventListener("change", (event) => {
-    if (event.target !== noRefresh) return;
-    if (noRefresh.checked) saveTriggers([]);
-    else showTriggers(config.get().syncStatusRefreshTriggers);
+  enabled.addEventListener("change", (event) => {
+    if (event.target !== enabled) return;
+    const patch = { syncStatusRefreshEnabled: enabled.checked };
+    if (enabled.checked && !config.get().syncStatusRefreshTriggers.length) patch.syncStatusRefreshTriggers = ["interval"];
+    config.patch(patch, { immediate: true });
+    showTriggers(config.get());
   });
   interval.addEventListener("input", () => {
     const minutes = interval.value;
@@ -140,6 +142,7 @@ export function bindEvents() {
   const button = document.getElementById("open-sync-database-dir");
   const feedback = document.getElementById("sync-database-feedback");
   const core = window.__TAURI__?.core;
+  bindTags(core);
   bindRetention(core, {
     name: "log", resource: "日志保留条数", argument: "limit", min: 1, max: 0xffffffff,
     saved: (limit) => `已保存。每个项目保留最近 ${limit} 条日志。`,

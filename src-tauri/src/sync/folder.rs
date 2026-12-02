@@ -150,13 +150,26 @@ impl Folder {
         }
     }
 
-    pub fn move_to_trash(&self, key: &str, target: &str, expected: &Version) -> Result<()> {
+    pub fn move_file(&self, key: &str, target: &str, expected: &Version) -> Result<()> {
         let source = self.path(key)?;
         let destination = self.path(target)?;
-        fs::create_dir_all(destination.parent().context("缺少远端回收目录")?)?;
+        fs::create_dir_all(destination.parent().context("缺少远端目标目录")?)?;
         if !fs::symlink_metadata(&source)?.is_file() || destination.exists() {
-            bail!("源文件或远端回收路径已变化");
+            bail!("源文件或远端目标路径已变化");
         }
+        #[cfg(windows)]
+        {
+            use windows::{core::PCWSTR, Win32::Storage::FileSystem::MoveFileW};
+            let source_wide = super::browser_drag::wide(&source);
+            let destination_wide = super::browser_drag::wide(&destination);
+            unsafe {
+                MoveFileW(
+                    PCWSTR(source_wide.as_ptr()),
+                    PCWSTR(destination_wide.as_ptr()),
+                )?;
+            }
+        }
+        #[cfg(not(windows))]
         fs::rename(&source, &destination)?;
         let moved = self
             .read(target)

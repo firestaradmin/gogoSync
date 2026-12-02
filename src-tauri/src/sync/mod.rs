@@ -1,12 +1,16 @@
+pub(crate) mod browser_drag;
+pub(crate) mod browser_edit;
 mod engine;
 mod folder;
 mod history;
 mod index;
+pub(crate) mod project_browser;
 pub(crate) mod project_files;
 pub(crate) mod project_icon;
 mod rules;
 mod state;
 mod status;
+pub(crate) mod tags;
 mod trash;
 mod webdav;
 
@@ -47,6 +51,8 @@ pub struct Project {
     tags: Vec<String>,
     #[serde(default, skip_serializing_if = "project_icon::ProjectIcon::is_default")]
     icon: project_icon::ProjectIcon,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_color: Option<String>,
     #[serde(
         default,
         alias = "autoRefreshStatus",
@@ -65,6 +71,7 @@ pub struct ProjectInput {
     interval_minutes: u32,
     tags: Option<Vec<String>>,
     icon: Option<project_icon::IconInput>,
+    icon_color: Option<String>,
     #[serde(default)]
     import_existing: bool,
     auto_refresh_mode: Option<RefreshMode>,
@@ -392,6 +399,7 @@ impl SyncStore {
         )?;
         history::initialize(&mut db)?;
         trash::initialize(&db)?;
+        tags::initialize(&mut db)?;
         Ok(store)
     }
 
@@ -542,9 +550,7 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
             .map(|tag| tag.trim())
             .filter(|tag| !tag.is_empty())
         {
-            if tag.chars().count() > 32 || tag.chars().any(char::is_control) {
-                bail!("每个标签最多 32 个字符，且不能包含控制字符");
-            }
+            tags::validate(tag)?;
             if tag_keys.insert(tag.to_lowercase()) {
                 tags.push(tag.to_owned());
             }
@@ -565,6 +571,7 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
         interval_minutes: input.interval_minutes,
         tags,
         icon: old.map(|project| project.icon.clone()).unwrap_or_default(),
+        icon_color: old.and_then(|project| project.icon_color.clone()),
         auto_refresh_mode: input
             .auto_refresh_mode
             .or_else(|| input.auto_refresh_status.map(RefreshMode::from))
@@ -604,6 +611,15 @@ fn save(app: &AppHandle, mut input: ProjectInput) -> Result<SaveProjectResult> {
     let mut project = input_project(&input, old.as_ref(), id.clone())?;
     let image = if let Some(choice) = input.icon.take() {
         let (icon, image) = choice.prepare()?;
+        project.icon_color = if matches!(icon, project_icon::ProjectIcon::Remix(_)) {
+            input
+                .icon_color
+                .as_deref()
+                .map(project_icon::normalize_color)
+                .transpose()?
+        } else {
+            None
+        };
         project.icon = icon;
         image
     } else {
@@ -702,6 +718,7 @@ fn save(app: &AppHandle, mut input: ProjectInput) -> Result<SaveProjectResult> {
             .context("无法恢复项目图标")?;
     }
     let tx = db.transaction()?;
+    tags::register(&tx, &project.tags)?;
     tx.execute(
         "INSERT INTO projects(id, config, updated) VALUES(?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET config=excluded.config, updated=excluded.updated",
@@ -868,6 +885,7 @@ fn sync(
                     serde_json::json!({
                         "uploaded": report.uploaded,
                         "downloaded": report.downloaded,
+                        "moved": report.moved,
                         "conflicts": report.conflicts,
                         "skipped": report.skipped,
                     })
@@ -1146,6 +1164,7 @@ fn deleting_a_project_only_clears_verified_local_files_when_selected() -> Result
         interval_minutes: 0,
         tags: Vec::new(),
         icon: Default::default(),
+        icon_color: None,
         auto_refresh_mode: RefreshMode::Light,
     };
     let db = store.connect()?;
@@ -1215,18 +1234,25 @@ pub async fn resolve_sync_missing(
                 &files,
                 action,
             )
+            .map(|(report, mut verification)| {
+                store.update_file_check(&id, |check| match &mut verification {
+                    Ok(verified) => check.verified(verified, now()),
+                    Err(error) => {
+                        *check = status::FileCheck::default();
+                        check.failed(now(), false, error);
+                    }
+                });
+                report
+            })
         })();
         let logged = match &result {
-            Ok(report) => {
-                store.clear_file_check(&id);
-                history::record(
-                    &mut db,
-                    &id,
-                    attempt,
-                    Some(&serde_json::to_string(report)?),
-                    None,
-                )
-            }
+            Ok(report) => history::record(
+                &mut db,
+                &id,
+                attempt,
+                Some(&serde_json::to_string(report)?),
+                None,
+            ),
             Err(error) => history::record(&mut db, &id, attempt, None, Some(&format!("{error:#}"))),
         };
         drop(guard);

@@ -122,6 +122,7 @@ body:has(#app.is-maximized) #float-toolbar {
   align-items: center;
   gap: 6px;
   height: 100%;
+  max-inline-size: 45vw;
   padding: 0 8px;
 }
 .titlebar-center-icon {
@@ -132,6 +133,9 @@ body:has(#app.is-maximized) #float-toolbar {
   font-size: var(--font-size-md);
   font-weight: 600;
   color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 标题栏自定义按钮图标（titlebar 的 actions 把 <i class="ri-…"> 直接交给 ui-icon-button 渲染） */

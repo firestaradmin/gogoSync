@@ -57,7 +57,9 @@ export const DEFAULT_SETTINGS = {
   syncNotifications: true,
   syncSounds: true,
   syncStatusRefreshTriggers: [],
+  syncStatusRefreshEnabled: false,
   syncStatusIntervalMinutes: 10,
+  projectCardView: "full",
   theme: "dark", // light | dark
   accent: "blue",
   customAccent: "#3b82f6", // 自定义强调色 hex
@@ -92,14 +94,17 @@ export function normalizeSettings(raw) {
   };
   const validHex = (value, fallback) => /^#[0-9a-f]{6}$/i.test(String(value ?? "")) ? String(value).toUpperCase() : fallback;
 
+  const refreshTriggers = Array.isArray(input.syncStatusRefreshTriggers)
+    ? STATUS_REFRESH_TRIGGERS.filter((trigger) => input.syncStatusRefreshTriggers.includes(trigger))
+    : input.autoRefreshSyncStatus === true ? ["interval"] : defaults.syncStatusRefreshTriggers;
   return {
     ...defaults,
     version: CONFIG_VERSION,
     syncNotifications: typeof input.syncNotifications === "boolean" ? input.syncNotifications : defaults.syncNotifications,
     syncSounds: typeof input.syncSounds === "boolean" ? input.syncSounds : defaults.syncSounds,
-    syncStatusRefreshTriggers: Array.isArray(input.syncStatusRefreshTriggers)
-      ? STATUS_REFRESH_TRIGGERS.filter((trigger) => input.syncStatusRefreshTriggers.includes(trigger))
-      : input.autoRefreshSyncStatus === true ? ["interval"] : defaults.syncStatusRefreshTriggers,
+    projectCardView: input.projectCardView === "mini" ? "mini" : defaults.projectCardView,
+    syncStatusRefreshTriggers: refreshTriggers,
+    syncStatusRefreshEnabled: typeof input.syncStatusRefreshEnabled === "boolean" ? input.syncStatusRefreshEnabled : refreshTriggers.length > 0,
     syncStatusIntervalMinutes: Math.round(numberInRange(
       input.syncStatusIntervalMinutes ?? defaults.syncStatusIntervalMinutes,
       defaults.syncStatusIntervalMinutes,

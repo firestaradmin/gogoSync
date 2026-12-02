@@ -201,6 +201,16 @@
 .sync-notification-settings { display: flex; flex-wrap: wrap; gap: 12px 24px; }
 .sync-status-settings { display: grid; justify-items: start; gap: 14px; }
 .sync-status-options { display: flex; flex-wrap: wrap; gap: 10px 20px; }
+.sync-tag-settings { display: grid; justify-items: start; gap: 10px; }
+.sync-tag-settings [data-tags] { width: min(100%, 36rem); }
+.sync-tag-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border-color); }
+.sync-tag-row__name { overflow-wrap: anywhere; }
+.sync-tag-row small { color: var(--text-secondary); }
+.sync-tag-settings [data-tag-editor] { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.sync-tag-settings [data-tag-editor][hidden] { display: none; }
+.sync-tag-settings label { display: grid; gap: 5px; }
+.sync-tag-settings p { margin: 0; overflow-wrap: anywhere; }
+.sync-tag-settings .is-error { color: var(--danger, #f87171); }
 .sync-status-interval { display: grid; width: min(100%, 12rem); gap: 5px; }
 .sync-log-settings p { grid-column: 1 / -1; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
 #content-body:has(.sync-log-settings) > ui-panel + ui-panel { margin-top: 12px; }

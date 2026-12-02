@@ -145,6 +145,14 @@ impl ProjectState {
         Ok(())
     }
 
+    pub fn record_move(&self, source: &str, target: &str, version: &Version) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.record(target, version)?;
+        tx.execute("DELETE FROM baseline WHERE path=?1", [source])?;
+        tx.execute("DELETE FROM cache WHERE path=?1", [source])?;
+        Ok(tx.commit()?)
+    }
+
     pub fn cache(&self, scope: &str) -> Result<HashCache> {
         let mut query = self
             .0

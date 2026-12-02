@@ -18,6 +18,12 @@
 .sync-project-form__icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--radius-md); background: var(--accent-selected); color: var(--accent-base); font-size: 1.3rem; }
 .project-icon img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
 .project-icon-picker { display: grid; gap: 16px; }
+.project-icon.project-icon--remix { background: transparent; box-shadow: none; color: var(--project-glyph-color, white); }
+.project-icon--remix > i { font-size: var(--project-glyph-size, 36px); line-height: 1; }
+.project-icon-picker__remix { display: flex; align-items: start; gap: 12px; min-width: 0; }
+.project-icon-picker__remix details { min-width: 0; max-width: 100%; }
+.project-icon-picker__remix summary { cursor: pointer; padding: 7px 0; }
+.project-icon-picker__preview { display: grid; place-items: center; flex: 0 0 40px; width: 40px; height: 40px; }
 .project-icon-picker [data-image-error] { margin: 8px 0 0; color: var(--danger, #f87171); }
 .sync-project-form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .sync-project-form__scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable both-edges; }

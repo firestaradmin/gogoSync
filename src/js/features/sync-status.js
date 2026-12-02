@@ -9,14 +9,15 @@ export function initSyncStatusRefresh() {
 
   function scheduleInterval() {
     clearTimeout(timer);
-    const { syncStatusRefreshTriggers, syncStatusIntervalMinutes } = config.get();
-    if (syncStatusRefreshTriggers.includes("interval") && !running) {
+    const { syncStatusRefreshEnabled, syncStatusRefreshTriggers, syncStatusIntervalMinutes } = config.get();
+    if (syncStatusRefreshEnabled && syncStatusRefreshTriggers.includes("interval") && !running) {
       timer = setTimeout(() => poll("interval"), syncStatusIntervalMinutes * 60_000);
     }
   }
 
   async function poll(trigger) {
-    if (running || !config.get().syncStatusRefreshTriggers.includes(trigger)) return;
+    const { syncStatusRefreshEnabled, syncStatusRefreshTriggers } = config.get();
+    if (running || !syncStatusRefreshEnabled || !syncStatusRefreshTriggers.includes(trigger)) return;
     clearTimeout(timer);
     running = true;
     try {
@@ -30,7 +31,7 @@ export function initSyncStatusRefresh() {
   }
 
   config.subscribe((key) => {
-    if (key === "syncStatusRefreshTriggers" || key === "syncStatusIntervalMinutes") scheduleInterval();
+    if (["syncStatusRefreshEnabled", "syncStatusRefreshTriggers", "syncStatusIntervalMinutes"].includes(key)) scheduleInterval();
   });
   let previousRoute = getActiveRoute();
   document.addEventListener("routechange", ({ detail }) => {

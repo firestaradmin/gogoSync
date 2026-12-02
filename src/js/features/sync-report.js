@@ -6,6 +6,7 @@ const metrics = [
   { count: "conflicts", action: "conflict", label: "冲突", icon: "ri-error-warning-line", description: "两端的同名文件内容不同，且无法安全判断应采用哪一份。两端文件都会保留。" },
   { count: "skipped", action: "missing", label: "缺失", icon: "ri-file-warning-line", description: "以前同步过、现在只在一端存在的文件数。本轮保留现有文件。" },
   { count: "deleted", action: "delete_remote", label: "远端删除", icon: "ri-delete-bin-line", description: "手动确认后，从远端目录移入回收区的文件数。" },
+  { count: "moved", action: "move_remote", label: "远端移动", icon: "ri-folder-transfer-line", description: "根据项目内的本地移动更新远端路径的文件数。" },
 ];
 const dates = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 const logDates = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "medium" });
@@ -41,7 +42,7 @@ function summaryFor(report, preview, error) {
   if (!report) return { tone: "neutral", label: "暂无同步日志", icon: "ri-history-line" };
   if (report.conflicts || report.skipped) return { tone: "attention", label: "有文件需要留意", icon: "ri-alert-line" };
   if (report.deleted) return { tone: "success", label: "远端文件已移入回收区", icon: "ri-delete-bin-line" };
-  if (report.uploaded || report.downloaded) {
+  if (report.uploaded || report.downloaded || report.moved) {
     return preview
       ? { tone: "neutral", label: "有文件待同步", icon: "ri-folder-transfer-line" }
       : { tone: "success", label: "本轮同步已完成", icon: "ri-checkbox-circle-line" };
@@ -63,7 +64,7 @@ function renderStats(report) {
   stats.setAttribute("aria-label", "同步统计");
   for (const metric of metrics) {
     const value = report[metric.count] ?? 0;
-    if (metric.count === "deleted" && !value) continue;
+    if (["deleted", "moved"].includes(metric.count) && !value) continue;
     const stat = element("li", "", "sync-report__stat");
     if (value > 0) stat.dataset.action = metric.action;
     stat.title = metric.description;
@@ -93,7 +94,7 @@ function renderItems(items) {
   heading.append(element("h4", "文件明细"), element("span", `${items.length} 项`));
   section.append(heading);
 
-  const order = ["conflict", "missing", "upload", "download", "delete_remote"];
+  const order = ["conflict", "missing", "move_remote", "upload", "download", "delete_remote"];
   const sorted = [...items].sort((a, b) => order.indexOf(a.action) - order.indexOf(b.action));
   const list = element("ul", "", "sync-report__list");
   list.setAttribute("role", "list");
@@ -105,6 +106,7 @@ function renderItems(items) {
     const separator = item.path.lastIndexOf("/");
     path.append(element("strong", item.path.slice(separator + 1)));
     if (separator >= 0) path.append(element("span", item.path.slice(0, separator + 1)));
+    if (item.from) path.append(element("span", `原位置 · ${item.from}`));
     const action = element("span", "", "sync-report__action");
     action.dataset.action = item.action;
     action.append(icon(metric?.icon ?? "ri-file-3-line"), element("span", metric?.label ?? "变更"));

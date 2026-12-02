@@ -1,11 +1,20 @@
 import { openModal } from "../components/modal.js";
 
-const defaultIcon = "ri-folder-transfer-line";
+const defaultIcon = "ri-folder-line";
 const imagePrefix = "data:image/png;base64,";
+const defaultColor = "#ffffff";
+const validColor = value => /^#[\da-f]{6}$/i.test(value) ? value : defaultColor;
+
+export function savedProjectIcon(project) {
+  return project?.icon?.kind === "remix" ? { ...project.icon, color: project.iconColor } : project?.icon;
+}
 
 export function paintProjectIcon(target, icon, projectId, cache = new Map()) {
   const glyph = document.createElement("i");
-  glyph.className = icon?.kind === "remix" && /^ri-[a-z0-9-]+$/.test(icon.value) ? icon.value : defaultIcon;
+  const remix = icon?.kind === "remix" && /^ri-[a-z0-9-]+$/.test(icon.value);
+  glyph.className = remix ? icon.value : defaultIcon;
+  target.classList.toggle("project-icon--remix", icon?.kind !== "image");
+  target.style.setProperty("--project-glyph-color", remix ? validColor(icon.color) : "");
   glyph.setAttribute("aria-hidden", "true");
   target.replaceChildren(glyph);
   if (icon?.kind !== "image") return;
@@ -56,18 +65,36 @@ export function openProjectIconPicker(current, onChoose, onClose) {
         <ui-button data-upload variant="secondary"><i slot="icon" class="ri-image-add-line" aria-hidden="true"></i>选择图片</ui-button>
         <p data-image-error role="alert" hidden></p>
       </ui-panel>
+      <div class="project-icon-picker__remix">
+        <span class="project-icon project-icon-picker__preview" aria-hidden="true"></span>
+        <details><summary>图标颜色</summary><ui-color-picker></ui-color-picker></details>
+      </div>
       <ui-remix-icon-picker></ui-remix-icon-picker>
     </div>`,
-    footer: `<ui-button data-reset variant="ghost">使用默认图标</ui-button>`,
+    footer: `<ui-button data-reset variant="ghost">使用默认图标</ui-button><ui-button data-use-remix variant="primary" disabled>使用图标</ui-button>`,
     onClose,
   });
   const picker = bodyEl.querySelector("ui-remix-icon-picker");
-  if (current?.kind === "remix") picker.value = current.value;
+  const color = bodyEl.querySelector("ui-color-picker");
+  const preview = bodyEl.querySelector(".project-icon-picker__preview");
+  const applyRemix = footerEl.querySelector("[data-use-remix]");
+  let iconName = current?.kind === "remix" ? current.value : "";
+  if (iconName) picker.value = iconName;
+  color.value = validColor(current?.color);
+  const remixChoice = () => ({ kind: "remix", value: iconName, color: color.value });
+  const updateRemix = () => {
+    paintProjectIcon(preview, { ...remixChoice(), value: iconName || defaultIcon });
+    applyRemix.disabled = !iconName;
+  };
+  updateRemix();
   const fileInput = bodyEl.querySelector('input[type="file"]');
   const upload = bodyEl.querySelector("[data-upload]");
   const error = bodyEl.querySelector("[data-image-error]");
   const select = (icon) => { onChoose(icon); close(); };
-  picker.addEventListener("select", ({ detail }) => select({ kind: "remix", value: detail.value }));
+  picker.addEventListener("select", ({ detail }) => { iconName = detail.value; updateRemix(); });
+  color.addEventListener("input", updateRemix);
+  color.addEventListener("change", updateRemix);
+  applyRemix.addEventListener("click", () => { if (iconName) select(remixChoice()); });
   footerEl.querySelector("[data-reset]").addEventListener("click", () => select({ kind: "default" }));
   upload.addEventListener("click", () => fileInput.click());
   fileInput.addEventListener("change", async () => {

@@ -5,6 +5,16 @@ use std::io::{Cursor, Read, Write};
 
 const MAX_BYTES: usize = 512 * 1024;
 
+pub(super) fn normalize_color(color: &str) -> Result<String> {
+    if color.len() != 7
+        || !color.starts_with('#')
+        || !color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+    {
+        bail!("图标颜色需要使用 #RRGGBB 格式");
+    }
+    Ok(color.to_ascii_lowercase())
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "lowercase")]
 pub(super) enum ProjectIcon {
@@ -287,6 +297,7 @@ fn publishes_validated_icon_once_and_restores_the_same_image() -> Result<()> {
         interval_minutes: 0,
         tags: vec![],
         icon,
+        icon_color: None,
         auto_refresh_mode: RefreshMode::Light,
     };
     for _ in 0..2 {

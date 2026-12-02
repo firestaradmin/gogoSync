@@ -69,7 +69,11 @@ impl FileCheck {
         let state = if report.conflicts > 0 || report.skipped > 0 {
             State::NeedsAttention
         } else {
-            directions(report.uploaded > 0, report.downloaded > 0, State::Equal)
+            directions(
+                report.uploaded > 0 || report.moved > 0,
+                report.downloaded > 0,
+                State::Equal,
+            )
         };
         self.reference = report.snapshot.take();
         self.verified = Some(state);
