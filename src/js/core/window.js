@@ -142,13 +142,6 @@ export function initWindowControls() {
     sidebar.addEventListener("maximize", () => toggleMaximize());
   }
 
-  // 标题栏左侧测试按钮（占位）：点击逻辑由宿主自行扩展
-  ["btn-test-1", "btn-test-2"].forEach((id) => {
-    document.getElementById(id)?.addEventListener("click", () => {
-      console.log(`[window] 标题栏测试按钮被点击：${id}`);
-    });
-  });
-
   // 绑定窗口缩放手柄（全平台，调用原生 startResizeDragging）
   //
   // WebKitGTK 缺陷：在 pointerdown 内同步调用 startResizeDragging 会开启原生 GTK

@@ -29,41 +29,23 @@
       <!-- 磨砂遮罩 -->
       <div class="glass-overlay"></div>
 
-      <!-- 全局浮动工具条（组件默认固定于窗口左上角、全透明、无边框、margin=0；
-           原先标题栏左区的折叠/测试按钮挪到此承载。窗口拖拽区均为组件自研拖拽
-           （utils/window-drag.js），拖拽区仍是 WebView 客户区、事件不被吞，
-           浮层压在拖拽区上时 hover/tooltip 正常，无需任何打洞机制） -->
-      <ui-float-toolbar id="float-toolbar">
-        <ui-icon-button id="btn-sidebar-toggle" title="收起侧边栏" aria-expanded="true">
-          <i class="ri-side-bar-line"></i>
-        </ui-icon-button>
-        <ui-titlebar-keen-divider></ui-titlebar-keen-divider>
-        <ui-icon-button id="btn-test-1" title="测试按钮1">
-          <i class="ri-flask-line"></i>
-        </ui-icon-button>
-        <ui-icon-button id="btn-test-2" title="测试按钮2">
-          <i class="ri-sparkling-2-line"></i>
-        </ui-icon-button>
-      </ui-float-toolbar>
-
-      <!-- 全高左侧导航侧边栏（ui-sidebar-keen：items 原生渲染导航项 / 仅右侧边框 /
-           中部拖拽手柄 / 可折叠）。navigation.js 在内容区顶部放置主要界面切换器
-           ui-topic-menu-button，其菜单切换主页/控件示例/卡片示例；常驻导航项位于其下，
-           底部保持分割线 + 设置。宿主 #app 呈水平排列，并补 position:relative + z-index
-           以盖在窗口遮罩层之上（见 layout.css）。 -->
-      <ui-sidebar-keen id="sidebar-keen" width="220" min-width="140" max-width="360"></ui-sidebar-keen>
+      <!-- 全高左侧导航，设置入口固定在底部。 -->
+      <ui-sidebar-keen id="sidebar-keen" width="220" min-width="200" max-width="360">
+        <div slot="header" id="sidebar-header">
+          <ui-icon-button id="btn-sidebar-toggle" title="收起侧边栏" aria-expanded="true">
+            <i class="ri-side-bar-line" aria-hidden="true"></i>
+          </ui-icon-button>
+          <div class="app-brand"><img class="app-brand__icon" src="./assets/icons/appIcon.png" width="20" height="20" alt="" draggable="false" /><span>gogoSync</span></div>
+        </div>
+      </ui-sidebar-keen>
 
       <!-- 主内容 -->
       <div class="app-main">
         <!-- 标题栏（极简组件：自研拖拽/双击最大化/窗口按钮由 ui-titlebar-keen 负责，
              左/中/右自定义区经命名插槽传入，分割线用 <ui-titlebar-keen-divider>） -->
         <ui-titlebar-keen id="titlebar">
-          <!-- 左区：留空、可拖拽 -->
-          <!-- 中区：可拖拽，居中放置 -->
-          <div slot="center" class="titlebar-center">
-            <img class="titlebar-center-icon" src="./assets/icons/appIcon.png" width="20" height="20" alt="" draggable="false" />
-            <span class="titlebar-center-label">gogoSync</span>
-          </div>
+          <div slot="left" id="titlebar-brand-slot"></div>
+          <h2 slot="left" class="titlebar-page-title" tabindex="-1"></h2>
           <!-- 右区：空白处可拖拽，内部按钮正常交互（自研拖拽经 _inNoDragArea 过滤交互控件） -->
           <div slot="right" class="titlebar-right-actions">
             <ui-icon-button id="btn-search" title="搜索">

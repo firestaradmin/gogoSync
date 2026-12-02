@@ -19,6 +19,7 @@ import * as fileBrowser from "./features/file-browser.js";
 import * as controlsView from "./features/controls.js";
 import * as cardsView from "./features/cards.js";
 import * as syncSettingsView from "./features/sync-settings.js";
+import * as settingsView from "./features/settings.js";
 import { initSyncNotifications } from "./features/sync-outcome.js";
 import { initSyncStatusRefresh } from "./features/sync-status.js";
 
@@ -29,6 +30,7 @@ function registerRoutes() {
   registerRoute({
     path: "home",
     title: "主页",
+    navGroup: "同步管理",
     icon: "ri-home-4-line",
     render: homeView.render,
     headerActions: homeView.headerActions,
@@ -38,6 +40,7 @@ function registerRoutes() {
   registerRoute({
     path: "controls",
     title: "控件展示",
+    navGroup: "组件示例",
     subtitle: "常用控件的示例与样式",
     icon: "ri-tools-line",
     render: controlsView.render,
@@ -47,6 +50,7 @@ function registerRoutes() {
   registerRoute({
     path: "cards",
     title: "卡片容器",
+    navGroup: "组件示例",
     subtitle: "面板与卡片容器组件示例",
     icon: "ri-layout-grid-line",
     render: cardsView.render,
@@ -55,15 +59,29 @@ function registerRoutes() {
 
   registerRoute({
     path: "sync-settings",
-    title: "同步设置",
+    title: "项目同步",
+    titlePrefix: "设置",
+    navPosition: "bottom",
     icon: "ri-settings-4-line",
     render: syncSettingsView.render,
     bindEvents: syncSettingsView.bindEvents,
   });
 
   registerRoute({
+    path: "settings",
+    title: "外观",
+    titlePrefix: "设置",
+    icon: "ri-palette-line",
+    navPosition: "bottom",
+    render: settingsView.render,
+    bindEvents: settingsView.bindEvents,
+  });
+
+  registerRoute({
     path: "project",
     title: "新建同步项目",
+    windowTitle: ({ project, importExisting } = {}) =>
+      project ? "编辑项目" : importExisting ? "导入远端项目" : "新建同步项目",
     showInNav: false,
     navParent: "home",
     render: projectView.render,
@@ -74,7 +92,6 @@ function registerRoutes() {
     path: "project-files",
     title: "文件管理",
     windowTitle: ({ project } = {}) => project ? `${project.name} · 文件管理` : "文件管理",
-    hideHeader: true,
     showInNav: false,
     navParent: "home",
     render: fileBrowser.render,

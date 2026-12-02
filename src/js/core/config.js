@@ -71,7 +71,7 @@ export const DEFAULT_SETTINGS = {
   panelOpacity: 0.4, // 左侧导航与右侧卡片不透明度 0.1 ~ 0.95
   cardOpacity: 0.9, // 浮层 / 卡片不透明度 0.1 ~ 0.95（即 --surface-alpha-elevated）
   panelBlur: 10, // 左侧导航与右侧卡片磨砂强度 px 0 ~ 60
-  textSecondaryBrightness: 0.7, // 次要颜色(--text-secondary)亮度 0.3 ~ 0.9，0.5 为原始色
+  textSecondaryBrightness: 0.6, // 次要颜色(--text-secondary)亮度 0.3 ~ 0.9，0.5 为原始色
 };
 
 const clone = (value) => JSON.parse(JSON.stringify(value));

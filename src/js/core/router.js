@@ -5,7 +5,6 @@
 
 /** 注册的路由表 */
 const routes = [];
-const appTitle = document.title;
 
 /** 当前激活路由 */
 let activeRoute = null;
@@ -65,12 +64,22 @@ export function navigate(path, params) {
 
   activeRoute = path;
 
-  const windowTitle = route.windowTitle?.(params) ?? appTitle;
-  document.title = windowTitle;
-  const titlebarLabel = document.querySelector(".titlebar-center-label");
+  const windowTitle = route.windowTitle?.(params) ?? route.title;
+  const fullTitle = route.titlePrefix ? `${route.titlePrefix} / ${windowTitle}` : windowTitle;
+  document.title = fullTitle;
+  const titlebarLabel = document.querySelector(".titlebar-page-title");
   if (titlebarLabel) {
     titlebarLabel.textContent = windowTitle;
-    titlebarLabel.title = windowTitle;
+    titlebarLabel.title = fullTitle;
+    if (route.titlePrefix) {
+      const prefix = document.createElement("span");
+      prefix.className = "titlebar-page-title__prefix";
+      prefix.textContent = `${route.titlePrefix} / `;
+      const current = document.createElement("span");
+      current.className = "titlebar-page-title__current";
+      current.textContent = windowTitle;
+      titlebarLabel.replaceChildren(prefix, current);
+    }
   }
 
   // 通知外部（如左侧导航 ui-sidebar-keen）同步激活态
@@ -78,21 +87,18 @@ export function navigate(path, params) {
     detail: { path },
   }));
 
-  // 渲染视图内容（标题/子标题随视图内容一起渲染到 content-body）
+  // 内容区只在有说明或操作时渲染页头。
   const body = document.getElementById("content-body");
   if (body) {
     const viewContent =
       typeof route.render === "function" ? route.render(params) : "";
     const actions =
       typeof route.headerActions === "function" ? route.headerActions(params) : "";
-    const header = route.hideHeader ? "" : `
+    const header = route.subtitle || actions ? `
       <header class="content__header">
-        <div class="content__header-main">
-          <h2 class="content__title">${route.title}</h2>
-          ${route.subtitle ? `<p class="content__subtitle">${route.subtitle}</p>` : ""}
-        </div>
+        ${route.subtitle ? `<p class="content__subtitle">${route.subtitle}</p>` : ""}
         ${actions ? `<div class="content__header-actions">${actions}</div>` : ""}
-      </header>`;
+      </header>` : "";
     body.innerHTML = header + viewContent;
   }
 

@@ -4,6 +4,7 @@
    ============================================ */
 
 #app {
+  --titlebar-keen-height: 50px;
   position: relative;
   width: 100%;
   height: 100%;
@@ -27,6 +28,14 @@
   z-index: 3;
   height: 100%;
 }
+
+#sidebar-keen .ui-sidebar-keen__group-header {
+  margin: 12px 8px 5px;
+  font-weight: 500;
+  letter-spacing: normal;
+}
+#sidebar-keen .ui-sidebar-keen__group-header::before,
+#sidebar-keen .ui-sidebar-keen__group-header::after { content: none; }
 
 /* 最大化时取消圆角，铺满屏幕 */
 #app.is-maximized {
@@ -79,34 +88,15 @@ body:has(#app.is-maximized) {
 /* 标题栏容器、拖拽区已由极简组件 <ui-titlebar-keen>（子仓库）封装，
    见 my-tauri-ui-kit/src/components/titlebar-keen.js。 */
 
-/* 全局浮动工具条（<ui-float-toolbar>，组件默认固定于窗口左上角、全透明、
-   无边框、margin=0）。这里把它的定位偏移对齐到应用表面（#app）的左上角：
-   body 外圈 8px 为窗口外阴影预留的空隙，故 top/left 各补 8px，
-   使其贴合圆角窗口的内容区左上角而非落在阴影空隙里。 */
-#float-toolbar {
-  --float-toolbar-top: 8px;
-  --float-toolbar-left: 8px;
-  /* 提到窗口缩放手柄层（z-index:10000）之上，避免左上角按钮被缩放手柄拦截 */
-  --float-toolbar-z: 10001;
+#sidebar-keen .ui-sidebar-keen__drag {
+  flex-basis: var(--titlebar-keen-height);
+  height: var(--titlebar-keen-height);
 }
 
-/* 最大化时窗口铺满屏幕（body 内边距归零），应用表面左上角移到 (0,0)。
-   把工具条的 8px 补偿偏移归零，让它始终贴合内容区左上角、与标题栏对齐，
-   避免最大化后工具条相对内容偏移 8px。 */
-body:has(#app.is-maximized) #float-toolbar {
-  --float-toolbar-top: 0;
-  --float-toolbar-left: 0;
+#btn-sidebar-toggle .ui-icon-button__btn {
+  inline-size: 26px;
+  block-size: 26px;
 }
-
-/* 去掉工具条内容区上方的内边距：按钮贴紧工具条顶部（其余边保持 4px）。
-   light DOM 下直接以内部类选择器覆写（::part() 已废除） */
-#float-toolbar .ui-float-toolbar__toolbar {
-  padding-top: 0;
-}
-
-/* 标题栏左区留空、可拖拽。浮动工具条悬在左侧满高侧边栏上方，不在标题栏拖拽区上。
-   窗口拖拽均为组件自研拖拽（kit utils/window-drag.js），拖拽区仍是 WebView 客户区、
-   事件不被吞，任何浮层压在拖拽区上都无需打洞。 */
 
 /* 标题栏右区（slot="right"，不参与拖拽） */
 .titlebar-right-actions {
@@ -116,26 +106,56 @@ body:has(#app.is-maximized) #float-toolbar {
   padding-right: 8px;
 }
 
-/* 标题栏中区（slot="center"，可拖拽） */
-.titlebar-center {
+#sidebar-header,
+#titlebar-brand-slot {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+}
+
+#sidebar-header {
+  height: 100%;
+  padding-inline: 8px;
+}
+
+.app-brand {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 100%;
-  max-inline-size: 45vw;
-  padding: 0 8px;
+  min-inline-size: 0;
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
 }
-.titlebar-center-icon {
-  flex: none;
-  object-fit: contain;
-}
-.titlebar-center-label {
-  font-size: var(--font-size-md);
-  font-weight: 600;
-  color: var(--text-secondary);
+.app-brand > span {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+[data-theme="dark"] .app-brand { color: #fff; }
+.app-brand__icon { flex: none; object-fit: contain; }
+
+.titlebar-page-title {
+  margin: 0;
+  margin-inline-start: 18px;
+  max-inline-size: 45vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-secondary);
   white-space: nowrap;
+  font-size: 18px;
+  font-weight: 700;
+}
+.titlebar-page-title:focus { outline: none; }
+.titlebar-page-title__prefix { font-weight: 400; }
+.titlebar-page-title__current { color: var(--text-primary); }
+
+#titlebar-brand-slot:empty { display: none; }
+#titlebar-brand-slot { margin-inline-start: 18px; }
+
+#titlebar-brand-slot:not(:empty) + .titlebar-page-title {
+  margin-inline-start: 12px;
 }
 
 /* 标题栏自定义按钮图标（titlebar 的 actions 把 <i class="ri-…"> 直接交给 ui-icon-button 渲染） */
@@ -264,35 +284,20 @@ body.resizing {
 }
 
 .content__header {
-  padding: 24px 16px 12px;
+  padding-block-end: 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 16px;
 }
 
-.content__header-main {
-  min-width: 0;
-}
-
-.content__header .content__title,
-.content__header .content__subtitle {
-  margin-left: -12px;
-  padding-left: 0;
-}
-
 .content__header-actions {
-  flex-shrink: 0;
-  margin-right: -12px;
-}
-
-.content__title {
-  font-size: 22px;
-  font-weight: 700;
+  min-inline-size: 0;
 }
 
 .content__subtitle {
-  margin-top: 4px;
+  margin: 0;
   color: var(--text-secondary);
   font-size: 13px;
 }

@@ -1,7 +1,6 @@
 /**
  * settings.js - 设置视图
- * 以「中央弹窗（tab 标签页）」呈现：外观 / 窗口背景 / 玻璃效果 三个标签，
- * 其中外观/背景/玻璃各对应一段面板；弹窗脚注提供「打开配置文件目录」与「恢复默认设置」。
+ * 外观设置页面包含外观、窗口背景和玻璃效果。
  * 颜色选择器（<ui-color-picker>）也复用通用 openModal（见 js/components/modal.js）。
  */
 
@@ -19,13 +18,6 @@ import { setTheme } from "../core/theme.js";
 import { renderPanel } from "../components/panel.js";
 import { openModal } from "../components/modal.js";
 import { getPresetWallpapers, setWallpaper, saveCustomWallpaper } from "../core/wallpaper.js";
-
-/** 设置标签页列表（<ui-tabs> items） */
-const SETTINGS_TABS = [
-  { value: "appearance", label: "外观", icon: "ri-sun-line" },
-  { value: "wallpaper", label: "窗口背景", icon: "ri-image-line" },
-  { value: "glass", label: "玻璃效果", icon: "ri-window-2-line" },
-];
 
 /**
  * 渲染主题选项卡片
@@ -384,22 +376,10 @@ function updateCustomBackgroundSwatch(root) {
 }
 
 /**
- * 绑定设置弹窗内的交互（root 为弹窗内容容器）
- * @returns {Function} 清理函数（关闭弹窗时调用，释放配置订阅等全局监听）
+ * 绑定设置页交互，并在离开页面时解除配置订阅。
  */
-function wireSettingsModal(root) {
-  const tabs = root.querySelector("#settings-tabs");
-  if (tabs) {
-    tabs.items = SETTINGS_TABS;
-    tabs.value = "appearance";
-    tabs.addEventListener("select", (e) => {
-      const value = e.detail?.value;
-      root.querySelectorAll(".settings-tab-body").forEach((panel) => {
-        panel.classList.toggle("is-hidden", panel.dataset.panel !== value);
-      });
-    });
-  }
-
+export function bindEvents() {
+  const root = document.getElementById("content-body");
   bindWallpaperCards(root);
 
   const btnOpenDir = root.querySelector("#btn-open-settings-dir");
@@ -520,40 +500,22 @@ function wireSettingsModal(root) {
   bindSlider("card-opacity", true, "cardOpacity");
   bindSlider("text-secondary-brightness", true, "textSecondaryBrightness");
 
-  return () => {
-    unsubConfig();
-  };
+  return unsubConfig;
 }
 
-/**
- * 打开设置弹窗
- */
-export function openSettingsModal() {
-  let cleanup;
-  openModal({
-    title: "设置",
-    size: "md",
-    body: `
-      <div class="settings-tabs">
-        <ui-tabs id="settings-tabs"></ui-tabs>
-        <div class="settings-tab-body" data-panel="appearance" role="tabpanel">${renderAppearancePanel()}</div>
-        <div class="settings-tab-body is-hidden" data-panel="wallpaper" role="tabpanel">${renderWallpaperPanel()}</div>
-        <div class="settings-tab-body is-hidden" data-panel="glass" role="tabpanel">${renderGlassPanel()}</div>
+export function render() {
+  return `
+    <section class="appearance-settings" aria-label="外观设置">
+      <div class="appearance-settings__actions">
+        <ui-button id="btn-open-settings-dir" variant="secondary" size="sm">
+          <i class="ri-folder-open-line" slot="icon" aria-hidden="true"></i>打开配置文件目录
+        </ui-button>
+        <ui-button id="btn-reset-settings" variant="secondary" size="sm">
+          <i class="ri-refresh-line" slot="icon" aria-hidden="true"></i>恢复默认设置
+        </ui-button>
       </div>
-    `,
-    footer: `
-      <ui-button id="btn-open-settings-dir" variant="secondary">
-        <span class="ri-folder-open-line" slot="icon"></span>
-        <span>打开配置文件目录</span>
-      </ui-button>
-      <ui-button id="btn-reset-settings" variant="secondary">
-        <span class="ri-refresh-line" slot="icon"></span>
-        <span>恢复默认设置</span>
-      </ui-button>
-    `,
-    onOpen: ({ root }) => {
-      cleanup = wireSettingsModal(root);
-    },
-    onClose: () => cleanup?.(),
-  });
+      ${renderAppearancePanel()}
+      ${renderWallpaperPanel()}
+      ${renderGlassPanel()}
+    </section>`;
 }

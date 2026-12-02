@@ -16,7 +16,7 @@ const protocolIcons = new Map([
 const names = ["name", "localPath", "intervalMinutes"];
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
 const refreshModes = [
-  { value: "off", label: "不参与", description: "跳过同步设置中配置的自动刷新，仍可手动刷新。" },
+  { value: "off", label: "不参与", description: "跳过项目同步设置中配置的自动刷新，仍可手动刷新。" },
   { value: "light", label: "轻度刷新", description: "检查目录、文件属性和共享索引，不读取文件内容。" },
   { value: "heavy", label: "重度刷新", description: "核对文件内容，优先使用已有哈希，必要时读取远端文件。" },
 ];
@@ -223,10 +223,6 @@ function bindProjectTags(form, initial = []) {
 }
 
 export function bindEvents({ project, importExisting = false } = {}) {
-  const title = document.querySelector("#content-body .content__title");
-  if (project) title.textContent = "编辑项目";
-  else if (importExisting) title.textContent = "导入远端项目";
-  title.tabIndex = -1;
   const form = document.querySelector(".sync-project-form");
   const iconButton = form.querySelector(".sync-project-form__icon-button");
   const icon = iconButton.querySelector(".project-icon");
@@ -242,7 +238,7 @@ export function bindEvents({ project, importExisting = false } = {}) {
       paintProjectIcon(icon, choice);
     }, () => { closePicker = undefined; });
   });
-  title.focus();
+  document.querySelector(".titlebar-page-title")?.focus();
 
   const selectedTags = bindProjectTags(form, project?.tags);
   const ignoreButton = form.querySelector("#edit-project-ignore");

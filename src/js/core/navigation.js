@@ -1,98 +1,71 @@
-/**
- * navigation.js - 导航管理
- * 管理左侧 <ui-sidebar-keen> 顶部的主要界面切换器、常驻导航项与路由同步。
- * <ui-topic-menu-button> 切换主页 / 控件 / 卡片等主要界面；设置继续固定在侧边栏底部。
- */
+/** 侧边栏导航与页面激活状态。 */
 
 import { navigate, getActiveRoute, getRoutes } from "./router.js";
-import { openSettingsModal } from "../features/settings.js";
 
-let topicMenu = null;
-let lastMainPath = null;
+let lastSettingsPage = "settings";
 
-/** 底部常驻项：设置作为弹窗打开（不再路由为页面），点击由 select 拦截。 */
-const BOTTOM_ITEMS = [
-  { value: "settings", label: "设置", icon: "ri-settings-3-line", position: "bottom" },
-];
-
-/** 返回可从顶部主题菜单切换的主要界面（排除设置等 bottom 辅助入口）。 */
-function getMainRoutes() {
-  return getRoutes().filter(
-    (route) => route.showInNav !== false && route.navPosition !== "bottom",
-  );
-}
-
-/** 创建并配置唯一的主要界面切换按钮。 */
-function ensureTopicMenu() {
-  if (topicMenu) return topicMenu;
-
-  topicMenu = document.createElement("ui-topic-menu-button");
-  topicMenu.id = "topic-menu-button";
-  topicMenu.setAttribute("placeholder", "选择主要界面");
-  topicMenu.items = getMainRoutes().map((route) => ({
-    value: route.path,
-    label: route.title,
-    icon: route.icon,
-  }));
-  topicMenu.addEventListener("select", (event) => {
-    if (event.detail?.value && navigate(event.detail.value) === false) {
-      topicMenu.value = lastMainPath;
-    }
-  });
-  return topicMenu;
-}
-
-/**
- * 同步主题菜单与 sidebar-keen 的导航激活态并重渲染。
- * 设置页不属于主题菜单，进入设置时保留上一次主要界面名称。
- */
 function syncActive(navEl, path) {
+  const previousSettings = navEl.querySelector(".ui-sidebar-keen__disclosure");
+  const summaryFocused = document.activeElement === previousSettings?.querySelector("summary");
+  const focusItem = previousSettings?.contains(document.activeElement)
+    ? document.activeElement.closest("ui-nav-item")
+    : null;
   const routes = getRoutes();
-  const top = routes.filter((route) => route.showInNav !== false && route.navPosition !== "bottom");
-  const bottom = BOTTOM_ITEMS;
   const mainPath = routes.find((route) => route.path === path)?.navParent ?? path;
-  const mainRoute = top.find((route) => route.path === mainPath);
-  const switcher = ensureTopicMenu();
-
-  if (mainRoute) {
-    lastMainPath = mainRoute.path;
-    switcher.value = mainRoute.path;
-  } else if (lastMainPath) {
-    switcher.value = lastMainPath;
-  }
-
-  navEl.items = [
-    switcher,
-    ...top.map((route) => ({
+  const groups = new Map();
+  const bottom = [];
+  for (const route of routes) {
+    if (route.showInNav === false) continue;
+    const item = {
       value: route.path,
       label: route.title,
       icon: route.icon,
       active: route.path === mainPath,
-    })),
-    ...(bottom.length ? [{ type: "divider", position: "bottom" }] : []),
-    ...bottom.map((route) => ({
-      value: route.value,
-      label: route.label,
-      icon: route.icon,
-      active: false,
-      position: "bottom",
-    })),
+    };
+    if (route.navPosition === "bottom") {
+      bottom.push(item);
+    } else {
+      if (!groups.has(route.navGroup)) groups.set(route.navGroup, []);
+      groups.get(route.navGroup).push(item);
+    }
+  }
+  const currentSettings = bottom.find(({ active }) => active);
+  if (currentSettings) lastSettingsPage = currentSettings.value;
+  navEl.items = [
+    ...Array.from(groups, ([title, items]) => title ? [{ type: "group", title }, ...items] : items).flat(),
+    ...(bottom.length ? [
+      { type: "divider", position: "bottom" },
+      {
+        type: "disclosure",
+        label: "设置",
+        icon: "ri-settings-3-line",
+        position: "bottom",
+        items: bottom,
+        open: Boolean(currentSettings) && (previousSettings?.open || !previousSettings?.hasAttribute("data-active")),
+      },
+    ] : []),
   ];
+  if (summaryFocused) {
+    navEl.querySelector(".ui-sidebar-keen__disclosure > summary")?.focus();
+  } else if (focusItem) {
+    [...navEl.querySelectorAll(".ui-sidebar-keen__disclosure ui-nav-item")]
+      .find((item) => item.value === focusItem.value)?.querySelector("button")?.focus();
+  }
 }
 
-/** 初始化左侧导航及顶部主要界面切换器。 */
+/** 初始化左侧导航。 */
 export function initNavigation() {
   const nav = document.getElementById("sidebar-keen");
   if (nav) {
     syncActive(nav, getActiveRoute?.());
+    nav.addEventListener("click", (event) => {
+      const summary = event.target.closest(".ui-sidebar-keen__disclosure > summary");
+      if (!summary || summary.parentElement.hasAttribute("data-active")) return;
+      event.preventDefault();
+      navigate(lastSettingsPage);
+    });
     nav.addEventListener("select", (event) => {
       const value = event.detail?.value;
-      if (value === "settings") {
-        openSettingsModal();
-        // 设置是弹窗、不占导航激活态：恢复到当前主要界面（设置项不保持选中）
-        syncActive(nav, getActiveRoute());
-        return;
-      }
       if (value && navigate(value) === false) syncActive(nav, getActiveRoute());
     });
   }
