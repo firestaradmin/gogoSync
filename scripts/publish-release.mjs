@@ -50,12 +50,14 @@ try {
   gh("release", "upload", tag, installer, `${installer}.sig`, "--repo", repository, "--clobber");
   const info = JSON.parse(gh("release", "view", tag, "--repo", repository, "--json", "assets"));
   const asset = info.assets.find(({ name }) => name === basename(installer));
-  if (!asset?.url || !info.assets.some(({ name }) => name === `${basename(installer)}.sig`)) {
+  if (!asset || !info.assets.some(({ name }) => name === `${basename(installer)}.sig`)) {
     throw new Error("Release is missing the installer or its signature.");
   }
+  // Draft asset URLs use a temporary tag that disappears when the release is published.
+  const downloadUrl = `https://github.com/${repository}/releases/download/${tag}/${encodeURIComponent(asset.name)}`;
   writeFileSync(manifest, JSON.stringify({
     version, notes, pub_date: new Date().toISOString(),
-    platforms: { "windows-x86_64": { signature, url: asset.url } },
+    platforms: { "windows-x86_64": { signature, url: downloadUrl } },
   }, null, 2) + "\n");
   gh("release", "upload", tag, manifest, "--repo", repository, "--clobber");
   gh("release", "edit", tag, "--repo", repository, "--notes-file", body, "--draft=false", "--latest");

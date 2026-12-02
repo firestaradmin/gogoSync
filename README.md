@@ -24,6 +24,8 @@ npm run tauri dev
 
 发布说明根据上次正式发布以来的提交生成，也可在 `.release-notes/vX.Y.Z.md` 提供编排好的说明。构建依赖仓库的 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 和只读 `KIT_DEPLOY_KEY`。更新签名私钥需在 Git 之外备份并在后续版本沿用。本机生成的首发密钥位于被 Git 忽略的 `.release-keys/`。
 
+可在 GitHub Actions 手动运行 `Publish Windows installer`，输入一个已推送的版本标签来重试构建和发布。
+
 安装包可从 [GitHub Releases](https://github.com/firestaradmin/gogoSync/releases) 下载。应用内检查、下载和安装还需接入 Tauri 更新器。
 
 ## 连接 NAS
