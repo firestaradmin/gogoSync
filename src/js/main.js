@@ -9,6 +9,7 @@ import { initWindowControls } from "./core/window.js";
 import { initWallpaper } from "./core/wallpaper.js";
 import { initGlassSettings } from "./core/glassSettings.js";
 import "my-tauri-ui-kit";
+import { disableDefaultContextMenu } from "my-tauri-ui-kit/src/utils/webview-context-menu.js";
 import { createGeneralSettings } from "my-tauri-ui-kit/src/utils/general-settings.js";
 import { registerRoute, navigate } from "./core/router.js";
 import { initSidebar } from "./core/sidebar.js";
@@ -21,12 +22,20 @@ import * as controlsView from "./features/controls.js";
 import * as cardsView from "./features/cards.js";
 import * as syncSettingsView from "./features/sync-settings.js";
 import * as settingsView from "./features/settings.js";
+import { createConfigBackup } from "my-tauri-ui-kit/src/utils/config-backup.js";
+import { openModal } from "./components/modal.js";
 import * as updatesView from "./features/app-updates.js";
 import { initSyncNotifications } from "./features/sync-outcome.js";
 import { initSyncStatusRefresh } from "./features/sync-status.js";
 
 const generalSettings = createGeneralSettings({
   description: "保存应用设置、同步项目配置和日志。",
+  configBackup: createConfigBackup({
+    flush: () => config.flush(),
+    openModal,
+    description: "备份应用设置、自定义壁纸和同步项目配置。",
+    restoreMessage: "恢复会替换当前外观和项目列表。被移除项目的本机同步日志会随项目移除，项目文件会保留。当前配置会先备份到本机。",
+  }),
 });
 
 /**
@@ -43,25 +52,27 @@ function registerRoutes() {
     bindEvents: homeView.bindEvents,
   });
 
-  registerRoute({
-    path: "controls",
-    title: "控件展示",
-    navGroup: "组件示例",
-    icon: "ri-tools-line",
-    render: controlsView.render,
-    bindEvents: controlsView.bindEvents,
-    titlebarActions: controlsView.titlebarActions,
-  });
+  if (import.meta.env.DEV) {
+    registerRoute({
+      path: "controls",
+      title: "控件展示",
+      navGroup: "组件示例",
+      icon: "ri-tools-line",
+      render: controlsView.render,
+      bindEvents: controlsView.bindEvents,
+      titlebarActions: controlsView.titlebarActions,
+    });
 
-  registerRoute({
-    path: "cards",
-    title: "卡片容器",
-    navGroup: "组件示例",
-    subtitle: "面板与卡片容器组件示例",
-    icon: "ri-layout-grid-line",
-    render: cardsView.render,
-    bindEvents: cardsView.bindEvents,
-  });
+    registerRoute({
+      path: "cards",
+      title: "卡片容器",
+      navGroup: "组件示例",
+      subtitle: "面板与卡片容器组件示例",
+      icon: "ri-layout-grid-line",
+      render: cardsView.render,
+      bindEvents: cardsView.bindEvents,
+    });
+  }
 
   registerRoute({
     path: "general-settings",
@@ -156,4 +167,5 @@ async function init() {
   void updatesView.initUpdates();
 }
 
+disableDefaultContextMenu();
 document.addEventListener("DOMContentLoaded", init);

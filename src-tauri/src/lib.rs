@@ -1,6 +1,10 @@
 mod sync;
-#[cfg(windows)]
 use sync::PROJECT_OPERATIONS;
+use sync::backup as backup_profile;
+#[path = "../../my-tauri-ui-kit/templates/config-backup/backup.rs"]
+mod config_backup;
+#[path = "../../my-tauri-ui-kit/templates/config-backup/webdav.rs"]
+mod backup_webdav;
 #[cfg(windows)]
 #[path = "../../my-tauri-ui-kit/templates/github-release/updater.rs"]
 mod updates;
@@ -32,6 +36,9 @@ fn load_settings(app: tauri::AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 fn save_settings(app: tauri::AppHandle, settings: String) -> Result<(), String> {
+    let _operation = sync::PROJECT_OPERATIONS
+        .try_read()
+        .map_err(|_| "配置正在恢复或应用正在更新")?;
     let path = settings_path(&app)?;
     serde_json::from_str::<serde_json::Value>(&settings)
         .map_err(|e| format!("settings is not valid JSON: {e}"))?;
@@ -47,6 +54,7 @@ fn save_settings(app: tauri::AppHandle, settings: String) -> Result<(), String> 
         return Err(format!("failed to replace settings: {err}"));
     }
     let _ = fs::remove_file(&backup);
+    crate::config_backup::changed(&app);
     Ok(())
 }
 
@@ -57,6 +65,9 @@ fn save_wallpaper(
     extension: String,
     old_name: Option<String>,
 ) -> Result<String, String> {
+    let _operation = sync::PROJECT_OPERATIONS
+        .try_read()
+        .map_err(|_| "配置正在恢复或应用正在更新")?;
     let dir = app
         .path()
         .app_data_dir()
@@ -95,6 +106,9 @@ fn save_wallpaper(
 
 #[tauri::command]
 fn delete_wallpaper(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    let _operation = sync::PROJECT_OPERATIONS
+        .try_read()
+        .map_err(|_| "配置正在恢复或应用正在更新")?;
     let dir = app
         .path()
         .app_data_dir()
@@ -161,6 +175,8 @@ pub fn run() {
             let store = sync::SyncStore::new(&app.path().app_data_dir()?)
                 .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             app.manage(store);
+            app.manage(config_backup::BackupState::default());
+            config_backup::start(app.handle().clone())?;
             sync::start_scheduler(app.handle().clone())
                 .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             // 所有平台均使用自定义标题栏（tauri.conf.json 中 decorations: false）。
@@ -173,6 +189,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            config_backup::get_backup_settings,
+            config_backup::save_backup_settings,
+            config_backup::list_config_backups,
+            config_backup::create_config_backup,
+            config_backup::restore_config_backup,
+            config_backup::export_config_backup,
+            config_backup::import_config_backup,
+            config_backup::pick_config_backup_directory,
             updates_supported,
             #[cfg(windows)]
             updates::check_update,

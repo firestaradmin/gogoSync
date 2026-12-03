@@ -133,6 +133,7 @@ pub async fn list_sync_tags(app: AppHandle) -> Result<Vec<Tag>, String> {
 pub async fn edit_sync_tag(app: AppHandle, edit: TagEdit) -> Result<Vec<Tag>, String> {
     background(move || {
         let tags = apply(&mut app.state::<SyncStore>().connect()?, edit)?;
+        crate::config_backup::changed(&app);
         notify(&app);
         Ok(tags)
     })

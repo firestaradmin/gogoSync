@@ -1,3 +1,4 @@
+pub(crate) mod backup;
 pub(crate) mod browser_drag;
 pub(crate) mod browser_edit;
 mod engine;
@@ -1068,6 +1069,7 @@ pub async fn save_sync_project(
 ) -> Result<SaveProjectResult, String> {
     background(move || {
         let id = save(&app, input)?;
+        crate::config_backup::changed(&app);
         notify(&app);
         Ok(id)
     })
@@ -1084,6 +1086,7 @@ pub async fn pin_sync_project(app: AppHandle, id: String, pinned: bool) -> Resul
         if count == 0 {
             bail!("项目不存在");
         }
+        crate::config_backup::changed(&app);
         notify(&app);
         Ok(())
     })
@@ -1129,6 +1132,7 @@ pub async fn delete_sync_project(
 ) -> Result<(), String> {
     background(move || {
         let project = delete_project(&app.state::<SyncStore>(), &id, &local_path, clear_local)?;
+        crate::config_backup::changed(&app);
         for entry in project
             .endpoints
             .iter()
@@ -1318,8 +1322,12 @@ pub async fn get_sync_log_retention(app: AppHandle) -> Result<u32, String> {
 
 #[tauri::command]
 pub async fn set_sync_log_retention(app: AppHandle, limit: u32) -> Result<(), String> {
-    background(move || history::set_retention(&mut app.state::<SyncStore>().connect()?, limit))
-        .await
+    background(move || {
+        history::set_retention(&mut app.state::<SyncStore>().connect()?, limit)?;
+        crate::config_backup::changed(&app);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1329,7 +1337,12 @@ pub async fn get_sync_trash_retention(app: AppHandle) -> Result<u32, String> {
 
 #[tauri::command]
 pub async fn set_sync_trash_retention(app: AppHandle, months: u32) -> Result<(), String> {
-    background(move || trash::set_retention(&app.state::<SyncStore>().connect()?, months)).await
+    background(move || {
+        trash::set_retention(&app.state::<SyncStore>().connect()?, months)?;
+        crate::config_backup::changed(&app);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

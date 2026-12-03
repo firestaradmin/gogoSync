@@ -1390,36 +1390,7 @@ pub fn is_internal(name: &str) -> bool {
     name.eq_ignore_ascii_case(CONTROL) || name.to_ascii_lowercase().starts_with(".gogosync-tmp-")
 }
 
-pub fn validate_segment(name: &str) -> Result<()> {
-    let prefix = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = matches!(
-        prefix.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || prefix
-        .strip_prefix("COM")
-        .or_else(|| prefix.strip_prefix("LPT"))
-        .is_some_and(|n| {
-            matches!(
-                n,
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        });
-    if name.is_empty()
-        || name.ends_with(['.', ' '])
-        || reserved
-        || name.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        })
-    {
-        bail!("文件名无法在 Windows 上安全同步：{name}");
-    }
-    Ok(())
-}
+pub use crate::backup_webdav::validate_segment;
 
 fn check_case(paths: &BTreeSet<&String>) -> Result<()> {
     let mut names = BTreeMap::new();

@@ -219,6 +219,7 @@ pub async fn restore_sync_local_project(
             local_path.trim(),
             expected_project_id.as_deref(),
         )?;
+        crate::config_backup::changed(&app);
         notify(&app);
         Ok(id)
     })
@@ -234,6 +235,7 @@ pub async fn redownload_sync_local_project(app: AppHandle, id: String) -> Result
         let result = rebuild_local(&store, &id, endpoint_password);
         if let Ok(report) = &result {
             store.update_file_check(&id, |check| check.synced(Some(report), now()));
+            crate::config_backup::changed(&app);
         }
         drop(guard);
         notify(&app);
@@ -250,6 +252,7 @@ pub async fn migrate_sync_local_project(
 ) -> Result<String, String> {
     background(move || {
         let path = migrate(&app.state::<SyncStore>(), &id, parent.trim())?;
+        crate::config_backup::changed(&app);
         notify(&app);
         Ok(path)
     })

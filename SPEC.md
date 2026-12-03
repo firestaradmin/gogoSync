@@ -25,11 +25,12 @@ Windows 本地目录分别通过 SMB 或 WebDAV over HTTPS 与 NAS 同步，允�
 版本号设置
 自动打包和发布
 检查新版本和自动下载更新功能
+webdav备份同步设置
 
 
 ## TODO
 GIT 同步管理功能
-webdav备份同步设置
+
 ·
 托盘图标
 托盘右键菜单
