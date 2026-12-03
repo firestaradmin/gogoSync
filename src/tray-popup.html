@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>gogoSync · 同步项目</title>
+    <link rel="stylesheet" href="./styles.css">
+    <link rel="stylesheet" href="./css/features/tray-popup.css">
+    <script type="module" src="./js/features/tray-popup.js"></script>
+  </head>
+  <body class="tray-popup-page">
+    <ui-tray-popup aria-label="gogoSync 托盘迷你窗口">
+      <header slot="header" class="tray-popup-header">
+        <img src="./assets/icons/appIcon.png" width="24" height="24" alt="">
+        <h1>同步项目</h1>
+        <ui-button size="sm" variant="ghost" data-refresh-all disabled>
+          <i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>刷新状态
+        </ui-button>
+        <ui-button size="sm" variant="primary" data-sync-all disabled>同步所有</ui-button>
+        <div class="tray-popup-filters">
+          <ui-input size="sm" type="search" placeholder="搜索项目名称、路径或标签" data-project-search></ui-input>
+          <div class="tray-popup-tags" role="group" aria-label="按项目标签筛选" data-project-tags hidden></div>
+        </div>
+      </header>
+      <section slot="body">
+        <p data-project-empty>正在载入项目…</p>
+        <ul class="tray-projects" data-projects></ul>
+      </section>
+      <footer slot="footer" class="tray-popup-footer">
+        <p data-tray-status role="status"></p>
+        <ui-button size="sm" variant="ghost" data-tray-open-main>
+          <i slot="icon" class="ri-external-link-line" aria-hidden="true"></i>打开主窗口
+        </ui-button>
+      </footer>
+    </ui-tray-popup>
+    <template id="tray-project-template">
+      <li class="tray-project">
+        <span class="project-icon tray-project__icon" aria-hidden="true"></span>
+        <div class="tray-project__text">
+          <strong data-name></strong>
+          <span class="tray-project__status"><i aria-hidden="true"></i><span></span></span>
+        </div>
+        <ui-button size="sm" variant="ghost" data-project-action="refresh">
+          <i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>
+        </ui-button>
+        <ui-button size="sm" data-project-action="sync">同步</ui-button>
+        <ui-button size="sm" variant="ghost" data-project-action="open-folder">
+          <i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i>
+        </ui-button>
+      </li>
+    </template>
+  </body>
+</html>

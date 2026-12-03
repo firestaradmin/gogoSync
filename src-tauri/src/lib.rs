@@ -1,10 +1,15 @@
 mod sync;
+#[cfg(desktop)]
+#[path = "../../my-tauri-ui-kit/templates/window-tray/tray.rs"]
+mod tray;
 use sync::PROJECT_OPERATIONS;
 use sync::backup as backup_profile;
 #[path = "../../my-tauri-ui-kit/templates/config-backup/backup.rs"]
 mod config_backup;
 #[path = "../../my-tauri-ui-kit/templates/config-backup/webdav.rs"]
 mod backup_webdav;
+#[path = "../../my-tauri-ui-kit/templates/windows-startup/startup.rs"]
+mod startup;
 #[cfg(windows)]
 #[path = "../../my-tauri-ui-kit/templates/github-release/updater.rs"]
 mod updates;
@@ -155,6 +160,10 @@ fn open_settings_dir(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_notification::init())
+        .on_window_event(tray::keep_main_window);
     #[cfg(windows)]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -169,6 +178,7 @@ pub fn run() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(StateFlags::POSITION)
+                .with_denylist(&["tray-popup"])
                 .build(),
         )
         .setup(|app| {
@@ -186,6 +196,12 @@ pub fn run() {
             // Windows：补回 Aero Snap 所需窗口样式（拖到屏幕顶/边触发系统半屏/最大化）
             #[cfg(target_os = "windows")]
             enable_window_snap(app.handle());
+            #[cfg(desktop)]
+            if let Err(error) =
+                tray::setup(app.handle(), &[("tray-sync-all-requested", "同步所有项目")], Some("tray-popup.html"))
+            {
+                eprintln!("[tray] 无法创建系统托盘：{error}");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -197,6 +213,21 @@ pub fn run() {
             config_backup::export_config_backup,
             config_backup::import_config_backup,
             config_backup::pick_config_backup_directory,
+            startup::get_startup_enabled,
+            #[cfg(desktop)]
+            tray::tray_available,
+            #[cfg(desktop)]
+            tray::hide_main_window,
+            #[cfg(desktop)]
+            tray::reveal_main_window,
+            #[cfg(desktop)]
+            tray::hide_tray_popup,
+            #[cfg(desktop)]
+            quit_application,
+            #[cfg(desktop)]
+            notify_tray_sync_result,
+            #[cfg(windows)]
+            startup::set_startup_enabled,
             updates_supported,
             #[cfg(windows)]
             updates::check_update,
@@ -244,6 +275,24 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn quit_application(app: tauri::AppHandle) -> Result<(), String> {
+    tray::quit_when_idle(app, &PROJECT_OPERATIONS)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn notify_tray_sync_result(app: tauri::AppHandle, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title("gogoSync · 同步所有项目")
+        .body(body)
+        .show()
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

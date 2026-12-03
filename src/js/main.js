@@ -11,7 +11,8 @@ import { initGlassSettings } from "./core/glassSettings.js";
 import "my-tauri-ui-kit";
 import { disableDefaultContextMenu } from "my-tauri-ui-kit/src/utils/webview-context-menu.js";
 import { createGeneralSettings } from "my-tauri-ui-kit/src/utils/general-settings.js";
-import { registerRoute, navigate } from "./core/router.js";
+import { createWindowTray } from "my-tauri-ui-kit/src/utils/window-tray.js";
+import { hasPendingEdits, registerRoute, navigate } from "./core/router.js";
 import { initSidebar } from "./core/sidebar.js";
 import { initNavigation } from "./core/navigation.js";
 
@@ -27,8 +28,20 @@ import { openModal } from "./components/modal.js";
 import * as updatesView from "./features/app-updates.js";
 import { initSyncNotifications } from "./features/sync-outcome.js";
 import { initSyncStatusRefresh } from "./features/sync-status.js";
+import { initTrayProjectActions, projectBatch, runTraySync } from "./features/project-batch.js";
+
+const windowTray = createWindowTray({
+  config,
+  openModal,
+  hasPendingEdits: () => hasPendingEdits()
+    || Boolean(document.querySelector(".file-browser__inline-editor, [data-tag-editor]:not([hidden])")),
+  getQuitBlocker: () => projectBatch?.running ? "批量操作正在执行，请完成后再退出。" : "",
+  trayActions: { "tray-sync-all-requested": runTraySync },
+});
 
 const generalSettings = createGeneralSettings({
+  startup: true,
+  sections: [windowTray.settings],
   description: "保存应用设置、同步项目配置和日志。",
   configBackup: createConfigBackup({
     flush: () => config.flush(),
@@ -141,6 +154,8 @@ function registerRoutes() {
  * 初始化应用
  */
 async function init() {
+  void windowTray.init();
+  void initTrayProjectActions().catch((error) => console.error("[tray]", error));
   try {
     await config.init();
   } catch (err) {

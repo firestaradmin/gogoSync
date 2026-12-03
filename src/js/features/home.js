@@ -8,6 +8,8 @@ import { navigate } from "../core/router.js";
 import { formatSyncDate, openSyncHistory, openSyncReport } from "./sync-report.js";
 import { notifySyncOutcome } from "./sync-outcome.js";
 import { isLocalDirectoryMissing, missingDirectoryMessage, projectStatusOutcome } from "./sync-status.js";
+import { confirmSyncAll } from "./project-batch-dialog.js";
+import { isBatchPending, projectBatch, projectBatchEvents, runProjectBatch, summarizeProjectBatch } from "./project-batch.js";
 
 const tauri = () => window.__TAURI__;
 const invoke = (command, args) => tauri().core.invoke(command, args);
@@ -23,8 +25,8 @@ export function titlebarActions() {
   return `
     <div class="projects-titlebar">
       <ui-segmented-control id="project-card-view" aria-label="项目卡片显示方式"></ui-segmented-control>
-      <ui-button id="import-sync-project" variant="ghost" size="sm" title="导入/恢复项目"><i slot="icon" class="ri-import-line" aria-hidden="true"></i><span class="projects-titlebar__label">导入/恢复项目</span></ui-button>
-      <ui-button id="add-sync-project" variant="ghost" size="sm" title="添加项目"><i slot="icon" class="ri-add-line" aria-hidden="true"></i><span class="projects-titlebar__label">添加项目</span></ui-button>
+      <ui-button id="project-entry-menu" variant="ghost" size="sm" title="添加或导入项目"><i slot="icon" class="ri-add-line" aria-hidden="true"></i><span class="projects-titlebar__label">添加项目</span><i class="ri-arrow-down-s-line" aria-hidden="true"></i></ui-button>
+      <ui-button id="sync-all-projects" variant="ghost" size="sm" title="同步所有项目" disabled><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span class="projects-titlebar__label">同步所有项目</span></ui-button>
     </div>`;
 }
 
@@ -32,9 +34,22 @@ export function render() {
   return `
     <div class="projects-filters">
       <div id="filter-project-tags" class="projects-tag-filters" role="group" aria-label="按项目标签筛选" hidden></div>
-      <ui-input id="search-projects" type="search" placeholder="搜索项目名称、本地路径或标签"></ui-input>
+      <div class="projects-filter-actions">
+        <ui-input id="search-projects" type="search" placeholder="搜索项目名称、本地路径或标签"></ui-input>
+        <ui-button id="select-projects" variant="ghost" size="sm" disabled><i slot="icon" class="ri-checkbox-multiple-line" aria-hidden="true"></i><span data-selection-label>多选</span></ui-button>
+      </div>
+      <div id="project-selection-actions" class="project-selection-actions" role="group" aria-label="选中项目的批量操作" hidden>
+        <ui-checkbox id="select-all-projects" label="全选" title="全选所有项目（含筛选隐藏的项目）"></ui-checkbox>
+        <span class="project-selection-count" data-selection-count role="status">已选 0 项</span>
+        <ui-button id="refresh-selected-projects" variant="ghost" size="sm" disabled><i slot="icon" class="ri-file-search-line" aria-hidden="true"></i>刷新状态</ui-button>
+        <ui-button id="sync-selected-projects" variant="primary" size="sm" disabled><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>立即同步</ui-button>
+      </div>
     </div>
     <p id="projects-feedback" class="projects-feedback" role="status" hidden></p>
+    <div id="project-batch-feedback" class="project-batch-feedback" hidden>
+      <p data-batch-summary role="status"></p>
+      <details data-batch-details hidden><summary>查看未完成项目</summary><ul></ul></details>
+    </div>
     <div id="project-sections" class="projects-sections">
       <section aria-labelledby="attention-projects-heading" hidden>
         <h3 id="attention-projects-heading" class="projects-section-heading"><i class="ri-alert-line" aria-hidden="true"></i>待处理项目</h3>
@@ -53,6 +68,7 @@ export function render() {
       <ui-panel class="project-card">
         <div class="project-card__body">
           <header class="project-card__header">
+            <ui-checkbox class="project-card__selection" data-select-project hidden></ui-checkbox>
             <h3 class="project-card__title"><ui-button class="project-card__name" variant="ghost" size="lg" data-action="open">
               <span slot="icon" class="project-icon project-card__icon" aria-hidden="true"></span>
               <span class="project-card__name-label">
@@ -106,12 +122,19 @@ export function bindEvents() {
   const pinnedGrid = document.getElementById("pinned-projects");
   const recentGrid = document.getElementById("recent-projects");
   const feedback = document.getElementById("projects-feedback");
-  const add = document.getElementById("add-sync-project");
-  const importButton = document.getElementById("import-sync-project");
+  const entryMenu = document.getElementById("project-entry-menu");
+  const syncAll = document.getElementById("sync-all-projects");
+  const selectProjects = document.getElementById("select-projects");
+  const selectAll = document.getElementById("select-all-projects");
+  const selectionActions = document.getElementById("project-selection-actions");
+  const selectionCount = selectionActions.querySelector("[data-selection-count]");
+  const refreshSelected = document.getElementById("refresh-selected-projects");
+  const syncSelected = document.getElementById("sync-selected-projects");
+  const batchFeedback = document.getElementById("project-batch-feedback");
   const search = document.getElementById("search-projects");
   const tagFilter = document.getElementById("filter-project-tags");
   const cardView = document.getElementById("project-card-view");
-  cardView.options = [{ value: "full", label: "完整" }, { value: "mini", label: "迷你" }];
+  cardView.options = [{ value: "full", label: "完整显示" }, { value: "mini", label: "迷你显示" }];
   cardView.value = config.get().projectCardView;
   grid.dataset.cardView = cardView.value;
   cardView.addEventListener("change", () => {
@@ -123,6 +146,8 @@ export function bindEvents() {
   const busy = new Map();
   const imageCache = new Map();
   const selectedTags = new Set();
+  const selectedProjects = new Set();
+  let selecting = false;
   let projects = [];
   let savedTags = [];
   let revision = 0;
@@ -130,6 +155,7 @@ export function bindEvents() {
   let projectMenu;
   let deleteDialog;
   let tagChoices = "";
+  selectProjects.querySelector("button").setAttribute("aria-controls", selectionActions.id);
 
   function updateTags() {
     const tags = new Map(savedTags.map(({ name }) => [name.toLowerCase(), name]));
@@ -170,9 +196,65 @@ export function bindEvents() {
     feedback.classList.toggle("is-error", error);
   }
 
+  function updateSelection() {
+    const total = projects.length;
+    const count = selectedProjects.size;
+    const running = Boolean(projectBatch?.running);
+    selectProjects.toggleAttribute("disabled", !total && !selecting);
+    selectProjects.querySelector("button").setAttribute("aria-expanded", String(selecting));
+    selectProjects.querySelector("[data-selection-label]").textContent = selecting ? "退出多选" : "多选";
+    selectionActions.hidden = !selecting;
+    selectAll.disabled = !total;
+    selectAll.checked = total > 0 && count === total;
+    selectAll.querySelector("input").indeterminate = count > 0 && count < total;
+    refreshSelected.toggleAttribute("disabled", !count || running);
+    syncSelected.toggleAttribute("disabled", !count || running);
+    const countLabel = `已选 ${count} 项`;
+    if (selectionCount.textContent !== countLabel) selectionCount.textContent = countLabel;
+    syncAll.toggleAttribute("disabled", !total || running);
+    grid.toggleAttribute("data-selecting", selecting);
+    for (const card of grid.querySelectorAll("[data-project]")) {
+      const checked = selectedProjects.has(card.dataset.project);
+      card.toggleAttribute("data-selected", selecting && checked);
+      const checkbox = card.querySelector("[data-select-project]");
+      checkbox.hidden = !selecting;
+      checkbox.checked = checked;
+      checkbox.querySelector("input").setAttribute("aria-label", `选择项目：${card.querySelector('[data-field="name"]').textContent}`);
+      for (const button of card.querySelectorAll("[data-action]")) button.inert = selecting;
+    }
+  }
+
+  function setSelected(card, checked) {
+    if (checked) selectedProjects.add(card.dataset.project);
+    else selectedProjects.delete(card.dataset.project);
+    updateSelection();
+  }
+
+  function updateBatchFeedback() {
+    if (!projectBatch) return;
+    const { running, mode, total, pending, current, issues } = projectBatch;
+    const label = mode === "refresh" ? "批量刷新状态" : "批量同步";
+    batchFeedback.hidden = false;
+    const summary = batchFeedback.querySelector("[data-batch-summary]");
+    const details = batchFeedback.querySelector("[data-batch-details]");
+    if (running) {
+      details.hidden = true;
+      summary.textContent = `${label} · ${total - pending.size} / ${total}${current ? ` · 正在处理 ${current}` : ""}`;
+      return;
+    }
+    summary.textContent = `${label}完成 · ${summarizeProjectBatch(projectBatch)}`;
+    details.hidden = !issues.length;
+    details.open = false;
+    details.querySelector("ul").replaceChildren(...issues.map(({ name, text }) => {
+      const item = document.createElement("li");
+      item.textContent = `${name} · ${text}`;
+      return item;
+    }));
+  }
+
   function draw() {
     if (projectMenu && UiContextMenu.current === projectMenu) UiContextMenu.close();
-    const focused = document.activeElement?.closest("[data-action]");
+    const focused = document.activeElement?.closest("[data-action], [data-select-project]");
     const focusProject = focused?.closest("[data-project]")?.dataset.project;
     const attentionCards = document.createDocumentFragment();
     const pinnedCards = document.createDocumentFragment();
@@ -210,7 +292,8 @@ export function bindEvents() {
         list.append(item);
       }
       button("open-folder").title = `打开本地文件夹\n${project.localPath}`;
-      const active = project.running || busy.has(project.id);
+      const batchPending = isBatchPending(project.id);
+      const active = project.running || busy.has(project.id) || batchPending;
       const missingDirectory = isLocalDirectoryMissing(project);
       button("open").title = missingDirectory ? "选择本地目录恢复方式" : "打开内置文件管理器";
       const split = button("sync");
@@ -226,7 +309,8 @@ export function bindEvents() {
       }
       split.addEventListener("activate", () => missingDirectory ? recoverLocalDirectory(project) : runProject(project));
       split.addEventListener("select", ({ detail }) => runProject(project, { endpointId: detail.value }));
-      const outcome = projectStatusOutcome(project, busy.get(project.id));
+      const outcome = projectStatusOutcome(project, busy.get(project.id)
+        ?? (batchPending ? "批量处理中…" : undefined));
       button("refresh-status").title = active || missingDirectory ? `${outcome.label}\n${outcome.action}` : `点击刷新状态\n${outcome.action}`;
       split.dataset.syncHint = `${outcome.label}\n${outcome.action}`;
       const statusIcon = field("status-icon");
@@ -273,8 +357,11 @@ export function bindEvents() {
       trigger.setAttribute("aria-haspopup", "menu");
       trigger.setAttribute("aria-expanded", "false");
     }
+    updateSelection();
     if (focusProject) {
-      grid.querySelector(`[data-project="${CSS.escape(focusProject)}"] [data-action="${CSS.escape(focused.dataset.action)}"]`)?.focus();
+      const card = grid.querySelector(`[data-project="${CSS.escape(focusProject)}"]`);
+      if (focused.hasAttribute("data-select-project")) card?.querySelector("[data-select-project] input")?.focus();
+      else card?.querySelector(`[data-action="${CSS.escape(focused.dataset.action)}"]`)?.focus();
     }
   }
 
@@ -282,7 +369,13 @@ export function bindEvents() {
     const request = ++revision;
     try {
       const updated = await invoke("list_sync_projects");
-      if (request === revision && grid.isConnected) { projects = updated; updateTags(); draw(); }
+      if (request === revision && grid.isConnected) {
+        projects = updated;
+        const ids = new Set(projects.map(({ id }) => id));
+        for (const id of selectedProjects) if (!ids.has(id)) selectedProjects.delete(id);
+        updateTags();
+        draw();
+      }
     } catch (err) {
       if (request === revision) message(String(err));
     }
@@ -290,7 +383,7 @@ export function bindEvents() {
 
   async function runProject(project, { preview = false, endpointId = null, operation, showPreview = preview } = {}) {
     const { id } = project;
-    if (project.running || busy.has(id)) return;
+    if (project.running || busy.has(id) || isBatchPending(id)) return;
     const attempt = Math.floor(Date.now() / 1000);
     busy.set(id, operation === "repair" ? "正在修复共享索引…" : preview ? "正在检查…" : "正在同步…");
     message("");
@@ -326,7 +419,7 @@ export function bindEvents() {
   function recoverLocalDirectory(project) {
     chooseLocalRecovery(project, {
       async redownload() {
-        if (busy.has(project.id)) throw new Error("项目正在执行，请稍后重试");
+        if (busy.has(project.id) || isBatchPending(project.id)) throw new Error("项目正在执行，请稍后重试");
         busy.set(project.id, "正在下载项目…");
         draw();
         try {
@@ -348,7 +441,7 @@ export function bindEvents() {
 
   function offerMissingFiles(project, report) {
     openMissingFiles(project, report, async (action, files) => {
-      if (busy.has(project.id)) throw new Error("项目正在执行，请稍后重试");
+      if (busy.has(project.id) || isBatchPending(project.id)) throw new Error("项目正在执行，请稍后重试");
       busy.set(project.id, "正在处理缺失文件…");
       try {
         return await invoke("resolve_sync_missing", { id: project.id, endpointId: report.endpointId, files, action });
@@ -440,6 +533,7 @@ export function bindEvents() {
   }
 
   function openTitleMenu(event) {
+    if (selecting) return;
     const title = event.target.closest('[data-action="open"]');
     if (!title) return;
     const project = projects.find(({ id }) => id === title.closest("[data-project]")?.dataset.project);
@@ -454,45 +548,17 @@ export function bindEvents() {
     else navigate("project-files", { project });
   }
 
-  function openProjectMenu(button, project, position) {
+  function openActionMenu(button, items, position) {
     const trigger = button.querySelector("button");
-    const disabled = project.running || busy.has(project.id);
     const menu = UiContextMenu.open({
       ...(position ?? { anchor: trigger, placement: "auto" }),
       keyboardNavigation: true,
-      items: [
-        { label: "编辑项目", icon: "ri-pencil-line", disabled, onClick: () => navigate("project", { project }) },
-        {
-          label: project.pinned ? "取消置顶" : "置顶",
-          icon: project.pinned ? "ri-pushpin-fill" : "ri-pushpin-line",
-          onClick: () => pinProject(project),
-        },
-        { divider: true },
-        { label: "文件管理", icon: "ri-file-search-line", disabled, onClick: () => openFileBrowser(project) },
-        { label: "打开本地文件夹", icon: "ri-folder-open-line", onClick: () => openLocalFolder(project) },
-        { label: "迁移本地文件夹", icon: "ri-folder-transfer-line", disabled, onClick: () => selectProjectDirectory({
-          project, onComplete: () => { if (grid.isConnected) { message("本地文件夹已迁移。", false); void refresh(); } },
-        }) },
-        { divider: true },
-        { label: "日志", icon: "ri-file-list-3-line", onClick: () => openSyncHistory(project) },
-        ...(project.lastReport?.localMissing?.length ? [{
-          label: "处理缺失文件",
-          icon: "ri-file-warning-line",
-          disabled,
-          onClick: () => offerMissingFiles(project, project.lastReport),
-        }] : []),
-        ...Object.entries(reportActions).map(([operation, item]) => ({
-          ...item,
-          disabled,
-          onClick: () => runProject(project, { preview: true, operation }),
-        })),
-        { divider: true },
-        { label: "删除项目", icon: "ri-delete-bin-line", danger: true, disabled, onClick: () => confirmDelete(project) },
-      ],
+      items,
       onClose() {
         trigger.setAttribute("aria-expanded", "false");
         trigger.removeAttribute("aria-controls");
         if (trigger.isConnected && menu.contains(document.activeElement)) trigger.focus();
+        menu.inert = true;
       },
     });
     projectMenu = menu;
@@ -500,36 +566,83 @@ export function bindEvents() {
     trigger.setAttribute("aria-controls", menu.id);
   }
 
+  function openProjectMenu(button, project, position) {
+    const disabled = project.running || busy.has(project.id) || isBatchPending(project.id);
+    openActionMenu(button, [
+      { label: "编辑项目", icon: "ri-pencil-line", disabled, onClick: () => navigate("project", { project }) },
+      {
+        label: project.pinned ? "取消置顶" : "置顶",
+        icon: project.pinned ? "ri-pushpin-fill" : "ri-pushpin-line",
+        onClick: () => pinProject(project),
+      },
+      { divider: true },
+      { label: "文件管理", icon: "ri-file-search-line", disabled, onClick: () => openFileBrowser(project) },
+      { label: "打开本地文件夹", icon: "ri-folder-open-line", onClick: () => openLocalFolder(project) },
+      { label: "迁移本地文件夹", icon: "ri-folder-transfer-line", disabled, onClick: () => selectProjectDirectory({
+        project, onComplete: () => { if (grid.isConnected) { message("本地文件夹已迁移。", false); void refresh(); } },
+      }) },
+      { divider: true },
+      { label: "日志", icon: "ri-file-list-3-line", onClick: () => openSyncHistory(project) },
+      ...(project.lastReport?.localMissing?.length ? [{
+        label: "处理缺失文件",
+        icon: "ri-file-warning-line",
+        disabled,
+        onClick: () => offerMissingFiles(project, project.lastReport),
+      }] : []),
+      ...Object.entries(reportActions).map(([operation, item]) => ({
+        ...item,
+        disabled,
+        onClick: () => runProject(project, { preview: true, operation }),
+      })),
+      { divider: true },
+      { label: "删除项目", icon: "ri-delete-bin-line", danger: true, disabled, onClick: () => confirmDelete(project) },
+    ], position);
+  }
+
+  function startBatch(targets, mode) {
+    void runProjectBatch(targets, mode, invoke);
+  }
+
+  function startSelectedBatch(mode) {
+    startBatch(projects.filter(({ id }) => selectedProjects.has(id)), mode);
+  }
+
   if (!tauri()) {
-    add.setAttribute("disabled", "");
-    importButton.setAttribute("disabled", "");
+    entryMenu.setAttribute("disabled", "");
     message("请打开桌面应用来连接目录并运行同步。", false);
     draw();
     return;
   }
-  add.addEventListener("click", () => navigate("project"));
-  importButton.addEventListener("click", () => {
-    const trigger = importButton.querySelector("button");
-    const menu = UiContextMenu.open({
-      anchor: trigger, placement: "auto", keyboardNavigation: true,
-      items: [
-        { label: "导入远端项目", icon: "ri-download-cloud-line", onClick: () => navigate("project", { importExisting: true }) },
-        { label: "恢复本地项目", icon: "ri-folder-history-line", onClick: () => selectProjectDirectory({
-          onComplete: () => { if (grid.isConnected) { message("本地项目已恢复。", false); void refresh(); } },
-        }) },
-      ],
-      onClose() {
-        trigger.setAttribute("aria-expanded", "false");
-        trigger.removeAttribute("aria-controls");
-        if (trigger.isConnected && menu.contains(document.activeElement)) trigger.focus();
-      },
-    });
-    projectMenu = menu;
-    trigger.setAttribute("aria-expanded", "true");
-    trigger.setAttribute("aria-controls", menu.id);
+  entryMenu.querySelector("button").setAttribute("aria-haspopup", "menu");
+  entryMenu.querySelector("button").setAttribute("aria-expanded", "false");
+  entryMenu.addEventListener("click", () => openActionMenu(entryMenu, [
+    { label: "新建项目", icon: "ri-add-line", onClick: () => navigate("project") },
+    { divider: true },
+    { label: "导入远端项目", icon: "ri-download-cloud-line", onClick: () => navigate("project", { importExisting: true }) },
+    { label: "恢复本地项目", icon: "ri-folder-history-line", onClick: () => selectProjectDirectory({
+      onComplete: () => { if (grid.isConnected) { message("本地项目已恢复。", false); void refresh(); } },
+    }) },
+  ]));
+  syncAll.addEventListener("click", confirmSyncAll);
+  selectProjects.addEventListener("click", () => {
+    selecting = !selecting;
+    if (!selecting) selectedProjects.clear();
+    updateSelection();
   });
-  importButton.querySelector("button").setAttribute("aria-haspopup", "menu");
-  importButton.querySelector("button").setAttribute("aria-expanded", "false");
+  selectAll.addEventListener("change", (event) => {
+    if (event.target !== selectAll) return;
+    selectedProjects.clear();
+    if (selectAll.checked) for (const { id } of projects) selectedProjects.add(id);
+    updateSelection();
+  });
+  refreshSelected.addEventListener("click", () => startSelectedBatch("refresh"));
+  syncSelected.addEventListener("click", () => startSelectedBatch("sync"));
+  function onBatchStart() { updateBatchFeedback(); draw(); }
+  function onBatchFinish() { updateBatchFeedback(); draw(); void refresh(); }
+  projectBatchEvents.addEventListener("start", onBatchStart);
+  projectBatchEvents.addEventListener("progress", updateBatchFeedback);
+  projectBatchEvents.addEventListener("finish", onBatchFinish);
+  updateBatchFeedback();
   search.addEventListener("input", draw);
   tagFilter.addEventListener("click", (event) => {
     const chip = event.target.closest("[data-tag]");
@@ -550,7 +663,18 @@ export function bindEvents() {
   grid.addEventListener("keydown", (event) => {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openTitleMenu(event);
   });
+  grid.addEventListener("change", (event) => {
+    if (!selecting || !event.target.matches("[data-select-project]")) return;
+    setSelected(event.target.closest("[data-project]"), event.target.checked);
+  });
   grid.addEventListener("click", (event) => {
+    if (selecting) {
+      const card = event.target.closest("[data-project]");
+      if (card && !event.target.closest("[data-select-project]")) {
+        setSelected(card, !selectedProjects.has(card.dataset.project));
+      }
+      return;
+    }
     const button = event.target.closest("[data-action]");
     if (!button || button.hasAttribute("disabled")) return;
     const project = projects.find(({ id }) => id === button.closest("[data-project]")?.dataset.project);
@@ -562,13 +686,18 @@ export function bindEvents() {
     if (action === "refresh-status") { runProject(project, { preview: true, showPreview: false }); return; }
     if (action === "more") openProjectMenu(button, project);
   });
-  tauri().event.listen("sync-projects-changed", refresh).then((stop) => {
+  tauri().event.listen("sync-projects-changed", () => {
+    if (!projectBatch?.running) void refresh();
+  }).then((stop) => {
     if (!grid.isConnected) stop();
     else { unlisten = stop; refresh(); }
   }).catch((err) => { message(String(err)); refresh(); });
   return () => {
     revision++;
     unlisten?.();
+    projectBatchEvents.removeEventListener("start", onBatchStart);
+    projectBatchEvents.removeEventListener("progress", updateBatchFeedback);
+    projectBatchEvents.removeEventListener("finish", onBatchFinish);
     if (projectMenu && UiContextMenu.current === projectMenu) UiContextMenu.close();
     deleteDialog?.close();
   };

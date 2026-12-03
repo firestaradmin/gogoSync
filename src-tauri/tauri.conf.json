@@ -59,7 +59,8 @@
         "installMode": "currentUser",
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
-        "installerIcon": "icons/icon.ico"
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "../my-tauri-ui-kit/templates/windows-startup/startup-hooks.nsh"
       },
       "wix": {
         "language": "zh-CN"

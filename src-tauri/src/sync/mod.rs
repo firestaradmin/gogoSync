@@ -863,6 +863,8 @@ fn sync(
             Ok(report) => check.verified(report, now()),
             Err(error) => check.failed(now(), false, error),
         });
+        drop(guard);
+        notify(app);
     } else {
         store.update_file_check(id, |check| match &result {
             Err(error) if error.is::<LocalDirectoryMissing>() => check.failed(now(), false, error),

@@ -63,6 +63,7 @@ export const DEFAULT_SETTINGS = {
   syncStatusRefreshEnabled: false,
   syncStatusIntervalMinutes: 10,
   projectCardView: "full",
+  windowCloseAction: null,
   theme: "dark", // light | dark
   accent: "blue",
   customAccent: "#3b82f6", // 自定义强调色 hex
@@ -107,6 +108,7 @@ export function normalizeSettings(raw) {
     syncNotifications: typeof input.syncNotifications === "boolean" ? input.syncNotifications : defaults.syncNotifications,
     syncSounds: typeof input.syncSounds === "boolean" ? input.syncSounds : defaults.syncSounds,
     projectCardView: input.projectCardView === "mini" ? "mini" : defaults.projectCardView,
+    windowCloseAction: ["background", "quit"].includes(input.windowCloseAction) ? input.windowCloseAction : null,
     syncStatusRefreshTriggers: refreshTriggers,
     syncStatusRefreshEnabled: typeof input.syncStatusRefreshEnabled === "boolean" ? input.syncStatusRefreshEnabled : refreshTriggers.length > 0,
     syncStatusIntervalMinutes: Math.round(numberInRange(
