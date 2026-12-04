@@ -46,7 +46,7 @@ Windows 上，应用数据目录默认是 `%APPDATA%\com.firestaradmin.gogosync`
 | `settings.json` | 应用级偏好，包括主题、强调色、壁纸选择、通知、提示音、自动状态检查的刷新时机和检查间隔。保存时可能短暂出现 `settings.json.tmp` 或 `settings.json.bak`。 |
 | `wallpapers/` | 用户导入的自定义壁纸。随程序提供的预设壁纸来自应用资源。 |
 
-窗口位置由 Tauri 插件保存在应用配置目录的 `.window-state.json`，Windows 默认与应用数据目录重合。侧边栏宽度和折叠状态存于 WebView 的本地存储。WebDAV 密码由操作系统凭据库保存，SMB 登录由操作系统管理。
+原生窗口位置由 Tauri 插件保存在应用配置目录的 `.window-state.json`，Windows 默认与应用数据目录重合。侧边栏的展开、图标栏和完全收起状态及展开宽度记录在 `settings.json` 的 `sidebarLayout` 中。项目卡片的完整或迷你显示记录在同一文件的 `projectCardView` 中。这两项随应用配置一起备份和恢复。WebDAV 密码由操作系统凭据库保存，SMB 登录由操作系统管理。
 
 ## 配置备份与恢复
 

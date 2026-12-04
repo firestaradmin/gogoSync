@@ -157,11 +157,21 @@ fn open_settings_dir(app: tauri::AppHandle) -> Result<(), String> {
     tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn is_debug_build() -> bool {
+    cfg!(debug_assertions) || tauri::is_dev()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Err(error) = tray::reveal_main_window(app.clone()) {
+                eprintln!("[single-instance] {error}");
+            }
+        }))
         .plugin(tauri_plugin_notification::init())
         .on_window_event(tray::keep_main_window);
     #[cfg(windows)]
@@ -205,6 +215,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            is_debug_build,
             config_backup::get_backup_settings,
             config_backup::save_backup_settings,
             config_backup::list_config_backups,
@@ -246,16 +257,20 @@ pub fn run() {
             sync::browser_drag::drag_sync_project_files,
             sync::browser_drag::project_file_drop_modifier,
             sync::test_sync_endpoint,
+            sync::replace_sync_endpoint_address,
             sync::save_sync_project,
             sync::project_icon::read_sync_project_icon,
             sync::project_files::restore_sync_local_project,
             sync::project_files::redownload_sync_local_project,
             sync::project_files::migrate_sync_local_project,
+            sync::project_files::migrate_sync_remote_project,
             sync::project_files::read_sync_ignore,
             sync::project_files::save_sync_ignore,
             sync::pin_sync_project,
             sync::delete_sync_project,
             sync::run_sync_project,
+            sync::stop_sync_project,
+            sync::refresh_sync_project_status,
             sync::resolve_sync_missing,
             sync::poll_sync_statuses,
             sync::list_sync_logs,

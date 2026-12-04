@@ -5,6 +5,7 @@ mod engine;
 mod folder;
 mod history;
 mod index;
+mod progress;
 pub(crate) mod project_browser;
 pub(crate) mod project_files;
 pub(crate) mod project_icon;
@@ -35,7 +36,7 @@ pub(crate) static PROJECT_OPERATIONS: RwLock<()> = RwLock::const_new(());
 
 pub struct SyncStore {
     path: PathBuf,
-    active: Mutex<HashMap<String, bool>>,
+    active: Mutex<HashMap<String, ActiveRun>>,
     file_checks: Mutex<HashMap<String, status::FileCheck>>,
 }
 
@@ -51,6 +52,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_id: Option<Uuid>,
     interval_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_sync_enabled: Option<bool>,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default, skip_serializing_if = "project_icon::ProjectIcon::is_default")]
@@ -65,6 +68,16 @@ pub struct Project {
     auto_refresh_mode: RefreshMode,
 }
 
+impl Project {
+    fn automatic_sync_due(&self, last_attempt: Option<u64>, time: u64) -> bool {
+        self.auto_sync_enabled != Some(false)
+            && self.interval_minutes > 0
+            && last_attempt.is_none_or(|attempt| {
+                time.saturating_sub(attempt) >= u64::from(self.interval_minutes) * 60
+            })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectInput {
@@ -73,6 +86,7 @@ pub struct ProjectInput {
     local_path: String,
     endpoints: Vec<EndpointInput>,
     interval_minutes: u32,
+    auto_sync_enabled: Option<bool>,
     tags: Option<Vec<String>>,
     icon: Option<project_icon::IconInput>,
     icon_color: Option<String>,
@@ -87,8 +101,8 @@ pub struct ProjectInput {
 enum RefreshMode {
     Off,
     #[default]
+    #[serde(alias = "heavy")]
     Light,
-    Heavy,
 }
 
 impl From<bool> for RefreshMode {
@@ -322,12 +336,36 @@ fn project_refresh_mode_migrates_and_round_trips() {
     config["autoRefreshMode"] = "heavy".into();
     let project = parse_project(&config.to_string()).unwrap();
     let saved = serde_json::to_value(project).unwrap();
-    assert_eq!(saved["autoRefreshMode"], "heavy");
+    assert_eq!(saved["autoRefreshMode"], "light");
     assert!(saved.get("autoRefreshStatus").is_none());
     assert_eq!(
         parse_project(&saved.to_string()).unwrap().auto_refresh_mode,
-        RefreshMode::Heavy
+        RefreshMode::Light
     );
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_sync_switch_preserves_legacy_behavior_and_the_paused_interval() -> Result<()> {
+    let mut config = serde_json::json!({
+        "id": "test", "name": "test", "localPath": "local", "intervalMinutes": 0
+    });
+    assert!(!parse_project(&config.to_string())?.automatic_sync_due(None, 1000));
+    config["intervalMinutes"] = 20.into();
+    let legacy = parse_project(&config.to_string())?;
+    assert!(legacy.automatic_sync_due(None, 1000));
+    assert!(!legacy.automatic_sync_due(Some(0), 1199));
+    assert!(legacy.automatic_sync_due(Some(0), 1200));
+
+    config["autoSyncEnabled"] = false.into();
+    let paused = parse_project(&config.to_string())?;
+    assert!(!paused.automatic_sync_due(None, 1000));
+    let mut saved = serde_json::to_value(paused)?;
+    assert_eq!(saved["intervalMinutes"], 20);
+    assert_eq!(saved["autoSyncEnabled"], false);
+    saved["autoSyncEnabled"] = true.into();
+    assert!(parse_project(&saved.to_string())?.automatic_sync_due(None, 1000));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -363,6 +401,12 @@ pub struct ProjectCard {
     running: bool,
     checking_status: bool,
     file_status: Option<status::Summary>,
+}
+
+enum ActiveRun {
+    Status,
+    Other,
+    Sync(progress::RunControl),
 }
 
 struct RunGuard<'a> {
@@ -420,11 +464,15 @@ impl SyncStore {
     }
 
     fn try_claim<'a>(&'a self, id: &'a str, checking_status: bool) -> Result<Option<RunGuard<'a>>> {
+        self.try_claim_run(id, if checking_status { ActiveRun::Status } else { ActiveRun::Other })
+    }
+
+    fn try_claim_run<'a>(&'a self, id: &'a str, run: ActiveRun) -> Result<Option<RunGuard<'a>>> {
         let mut active = self.active.lock().map_err(|_| anyhow!("项目状态不可用"))?;
         let std::collections::hash_map::Entry::Vacant(entry) = active.entry(id.to_owned()) else {
             return Ok(None);
         };
-        entry.insert(checking_status);
+        entry.insert(run);
         Ok(Some(RunGuard { store: self, id }))
     }
 
@@ -471,7 +519,7 @@ impl SyncStore {
                 .transpose()?;
             result.push(ProjectCard {
                 running: active.contains_key(&project.id),
-                checking_status: active.get(&project.id) == Some(&true),
+                checking_status: matches!(active.get(&project.id), Some(ActiveRun::Status)),
                 file_status: checks
                     .get(&project.id)
                     .and_then(|check| check.summary.clone()),
@@ -514,7 +562,9 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
     if name.is_empty() || name.chars().count() > 100 {
         bail!("请输入 1 到 100 个字符的项目名称");
     }
-    if input.interval_minutes > 1440 {
+    if input.interval_minutes > 1440
+        || (input.auto_sync_enabled == Some(true) && input.interval_minutes == 0)
+    {
         bail!("自动间隔需在 1 到 1440 分钟之间");
     }
     if input.endpoints.is_empty() {
@@ -573,6 +623,7 @@ fn input_project(input: &ProjectInput, old: Option<&Project>, id: String) -> Res
         remote_id: old.and_then(|project| project.remote_id),
         local_id: old.and_then(|project| project.local_id),
         interval_minutes: input.interval_minutes,
+        auto_sync_enabled: input.auto_sync_enabled,
         tags,
         icon: old.map(|project| project.icon.clone()).unwrap_or_default(),
         icon_color: old.and_then(|project| project.icon_color.clone()),
@@ -825,18 +876,47 @@ fn verified_local(project: &Project) -> Result<(folder::Folder, LocalMarker)> {
     Ok((local, binding))
 }
 
+fn operation_progress<T>(
+    app: &AppHandle,
+    id: &str,
+    phase: &'static str,
+    control: Option<progress::RunControl>,
+    operation: impl FnOnce(&mut progress::Progress) -> T,
+) -> T {
+    let mut progress = progress::Progress::start(id, phase, control, {
+        let app = app.clone();
+        move |update| { let _ = app.emit("sync-file-progress", update); }
+    });
+    let result = operation(&mut progress);
+    progress.finish();
+    result
+}
+
 fn sync(
     app: &AppHandle,
     id: &str,
     mode: RunMode,
     endpoint_id: Option<&str>,
     scheduled: bool,
+    run_id: Option<Uuid>,
 ) -> Result<Report> {
     let store = app.state::<SyncStore>();
-    let guard = store.claim(id)?;
+    let control = mode.transfers().then(|| progress::RunControl::new(run_id));
+    let guard = store.try_claim_run(id, control.clone().map_or(ActiveRun::Other, ActiveRun::Sync))?
+        .context("项目正在执行，请稍后重试")?;
     let mut db = store.connect()?;
     let mut project = SyncStore::get(&db, id)?;
     let attempt = now();
+    if scheduled {
+        let last_attempt = db.query_row(
+            "SELECT last_attempt FROM projects WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !project.automatic_sync_due(last_attempt, attempt) {
+            return Ok(Report::default());
+        }
+    }
     let preview = !mode.transfers();
     if !preview {
         db.execute(
@@ -845,7 +925,7 @@ fn sync(
         )?;
         notify(app);
     }
-    let mut result = (|| {
+    let mut result = operation_progress(app, id, "checking", control, |progress| {
         let (local, binding) = verified_local(&project)?;
         if !preview && project.local_id.is_none() {
             binding.ensure(&local)?;
@@ -856,8 +936,18 @@ fn sync(
             )?;
         }
         let state = state::ProjectState::open(&local, &binding, &db, id)?;
-        engine::run(&project, endpoint_id, endpoint_password, &state, mode)
-    })();
+        engine::run_with_progress(
+            &project,
+            endpoint_id,
+            endpoint_password,
+            &state,
+            mode,
+            Some(progress),
+        )
+    });
+    if result.as_ref().is_err_and(|error| error.is::<progress::Stopped>()) {
+        result = Ok(Report { cancelled: true, ..Report::default() });
+    }
     if preview {
         store.update_file_check(id, |check| match &mut result {
             Ok(report) => check.verified(report, now()),
@@ -867,7 +957,9 @@ fn sync(
         notify(app);
     } else {
         store.update_file_check(id, |check| match &result {
-            Err(error) if error.is::<LocalDirectoryMissing>() => check.failed(now(), false, error),
+            Err(error) if error.is::<LocalDirectoryMissing>() || error.is::<engine::RemoteDirectoryMissing>() => {
+                check.failed(now(), false, error)
+            }
             _ => check.synced(result.as_ref().ok(), now()),
         });
         let update = match &result {
@@ -889,6 +981,7 @@ fn sync(
                 .filter(|_| update.is_ok())
                 .map(|report| {
                     serde_json::json!({
+                        "cancelled": report.cancelled,
                         "uploaded": report.uploaded,
                         "downloaded": report.downloaded,
                         "moved": report.moved,
@@ -910,6 +1003,45 @@ fn sync(
     result
 }
 
+fn scan_project_status(
+    app: &AppHandle,
+    store: &SyncStore,
+    db: &Connection,
+    project: &Project,
+    guard: RunGuard<'_>,
+) -> Result<()> {
+    let id = &project.id;
+    notify(app);
+    let result = operation_progress(app, id, "scanning", None, |_| {
+        let (local, binding) = verified_local(project)?;
+        let state = state::ProjectState::open(&local, &binding, db, id)?;
+        let snapshot = engine::scan_status(project, &local, endpoint_password, &state)?;
+        let reference = state.observation(&snapshot)?;
+        store.update_file_check(id, |check| check.scanned_from(snapshot, reference, now()));
+        Ok(())
+    });
+    if let Err(error) = &result {
+        store.update_file_check(id, |check| check.failed(now(), true, error));
+    }
+    drop(guard);
+    notify(app);
+    result
+}
+
+#[tauri::command]
+pub async fn refresh_sync_project_status(app: AppHandle, id: String) -> Result<(), String> {
+    background(move || {
+        let store = app.state::<SyncStore>();
+        let guard = store
+            .try_claim(&id, true)?
+            .context("项目正在执行，请稍后重试")?;
+        let db = store.connect()?;
+        let project = SyncStore::get(&db, &id)?;
+        scan_project_status(&app, &store, &db, &project, guard)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn poll_sync_statuses(app: AppHandle) -> Result<(), String> {
     background(move || {
@@ -926,35 +1058,10 @@ pub async fn poll_sync_statuses(app: AppHandle) -> Result<(), String> {
             let Ok(project) = SyncStore::get(&db, &id) else {
                 continue;
             };
-            let mode = project.auto_refresh_mode;
-            if mode == RefreshMode::Off {
+            if project.auto_refresh_mode == RefreshMode::Off {
                 continue;
             }
-            notify(&app);
-            let result: Result<()> = (|| {
-                let (local, binding) = verified_local(&project)?;
-                let state = state::ProjectState::open(&local, &binding, &db, &id)?;
-                if mode == RefreshMode::Heavy {
-                    let mut report =
-                        engine::run(&project, None, endpoint_password, &state, RunMode::Preview)?;
-                    store.update_file_check(&id, |check| check.verified(&mut report, now()));
-                } else {
-                    let snapshot =
-                        engine::scan_status(&project, &local, endpoint_password, &state)?;
-                    let reference = state.observation(&snapshot)?;
-                    store.update_file_check(&id, |check| {
-                        check.scanned_from(snapshot, reference, now())
-                    });
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                store.update_file_check(&id, |check| {
-                    check.failed(now(), mode == RefreshMode::Light, &error)
-                });
-            }
-            drop(guard);
-            notify(&app);
+            let _ = scan_project_status(&app, &store, &db, &project, guard);
         }
         Ok(())
     })
@@ -972,15 +1079,11 @@ pub fn start_scheduler(app: AppHandle) -> Result<()> {
                 continue;
             };
             for card in cards {
-                let minutes = card.project.interval_minutes;
-                let due = card
-                    .last_attempt
-                    .is_none_or(|attempt| now().saturating_sub(attempt) >= u64::from(minutes) * 60);
-                if minutes > 0 && due && !card.running {
+                if !card.running && card.project.automatic_sync_due(card.last_attempt, now()) {
                     let Ok(_operation) = PROJECT_OPERATIONS.try_read() else {
                         break;
                     };
-                    let _ = sync(&app, &card.project.id, RunMode::Sync, None, true);
+                    let _ = sync(&app, &card.project.id, RunMode::Sync, None, true, None);
                 }
             }
         })?;
@@ -1064,6 +1167,154 @@ pub async fn test_sync_endpoint(
     .await
 }
 
+fn replace_endpoint_address(
+    store: &SyncStore,
+    id: &str,
+    endpoint_id: &str,
+    previous_address: &str,
+    address: &str,
+) -> Result<()> {
+    let _guard = store.claim(id)?;
+    let db = store.connect()?;
+    let mut project = SyncStore::get(&db, id)?;
+    let expected = project.remote_id.context("项目尚未验证")?;
+    let local = match verified_local(&project) {
+        Ok((local, _)) => Some(local),
+        Err(error) if error.is::<LocalDirectoryMissing>() => None,
+        Err(error) => return Err(error),
+    };
+    let entry = project.endpoints.iter_mut().find(|entry| entry.id == endpoint_id)
+        .context("这条远端路径已被修改，请重新打开窗口")?;
+    if entry.address != previous_address {
+        bail!("这条远端路径已被修改，请重新打开窗口");
+    }
+
+    let input = EndpointInput {
+        id: Some(entry.id.clone()),
+        name: entry.name.clone(),
+        kind: entry.kind,
+        address: address.to_owned(),
+        username: entry.username.clone().unwrap_or_default(),
+        password: None,
+    };
+    let replacement = input.prepare(std::slice::from_ref(entry))?;
+    if replacement.id == entry.id {
+        bail!("请输入新的远端路径");
+    }
+    if entry.username.is_some()
+        && entry.kind == RemoteKind::WebDav
+        && webdav::WebDav::parse_address(&entry.address)?.origin()
+            != webdav::WebDav::parse_address(&replacement.address)?.origin()
+    {
+        bail!("WebDAV 服务器已变更，请在「编辑项目」中填写新服务器的连接凭据");
+    }
+
+    let password = endpoint_password(entry)?;
+    engine::test_endpoint(&replacement, local.as_ref(), password.clone(), Some(expected), true)?;
+    let new_id = replacement.id.clone();
+    let old = std::mem::replace(entry, replacement);
+    let config = serde_json::to_string(&project)?;
+    if let Some(password) = password.as_deref() {
+        set_password(&new_id, Some(password))?;
+    }
+    let result = db.execute(
+        "UPDATE projects SET config=?2, updated=?3,
+         last_error=CASE WHEN substr(last_error, 1, length(?4))=?4 THEN NULL ELSE last_error END
+         WHERE id=?1",
+        params![id, config, now(), engine::MISSING_REMOTE_DIRECTORY],
+    );
+    if let Err(error) = result {
+        if password.is_some() {
+            let _ = set_password(&new_id, None);
+        }
+        return Err(error.into());
+    }
+    if old.username.is_some() {
+        let _ = set_password(&old.id, None);
+    }
+    store.clear_file_check(id);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn relocated_remote_directory_reconnects_without_resetting_the_project() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let local_path = root.path().join("local");
+    let old_path = root.path().join("original");
+    let new_path = root.path().join("moved");
+    let unrelated = root.path().join("other");
+    for path in [&local_path, &old_path, &unrelated] {
+        fs::create_dir(path)?;
+    }
+    let store = SyncStore::new(&root.path().join("data"))?;
+    let mut db = store.connect()?;
+    let id = Uuid::new_v4().to_string();
+    let endpoint_id = Uuid::new_v4().to_string();
+    let old_path_string = old_path.to_string_lossy();
+    let mut project = parse_project(&serde_json::json!({
+        "id": id, "name": "test", "localPath": local_path, "intervalMinutes": 0,
+        "endpoints": [{
+            "id": endpoint_id, "name": "remote", "kind": "local", "address": old_path,
+        }]
+    }).to_string())?;
+    let local = engine::local_path(&project.local_path)?;
+    project.remote_id = Some(engine::verify_endpoints(
+        &local, None, project.endpoints.iter().map(|entry| (entry, Ok(None))), false,
+    )?);
+    let marker = project_marker(&project)?;
+    marker.ensure(&local)?;
+    db.execute(
+        "INSERT INTO projects(id, config, pinned, updated, last_attempt) VALUES(?1, ?2, 1, 0, 42)",
+        params![id, serde_json::to_string(&project)?],
+    )?;
+    fs::write(local.0.join("example.txt"), "synchronized")?;
+    let state = state::ProjectState::open(&local, &marker, &db, &id)?;
+    let report = engine::run(&project, None, |_| Ok(None), &state, RunMode::Sync)?;
+    assert_eq!(report.uploaded, 1);
+    history::record(&mut db, &id, 42, Some(&serde_json::to_string(&report)?), None)?;
+
+    fs::rename(&old_path, &new_path)?;
+    let error = engine::select(&project, &local, None, |_| Ok(None)).err().unwrap();
+    assert!(error.is::<engine::RemoteDirectoryMissing>());
+    assert!(replace_endpoint_address(&store, &id, &endpoint_id, &old_path_string, &unrelated.to_string_lossy()).is_err());
+    assert_eq!(SyncStore::get(&db, &id)?.endpoints[0].address, old_path_string);
+    assert!(!unrelated.join(".gogosync").exists());
+
+    drop(state);
+    let moved_local = root.path().join("moved-local");
+    fs::rename(&local_path, &moved_local)?;
+    replace_endpoint_address(&store, &id, &endpoint_id, &old_path_string, &new_path.to_string_lossy())?;
+    fs::rename(&moved_local, &local_path)?;
+    let saved = SyncStore::get(&db, &id)?;
+    assert_ne!(saved.endpoints[0].id, endpoint_id);
+    assert_eq!(saved.remote_id, project.remote_id);
+    assert_eq!(saved.endpoints[0].name, "remote");
+    assert_eq!(serde_json::to_value(history::list(&db, &id, None)?)?["entries"].as_array().unwrap().len(), 1);
+    let state = state::ProjectState::open(&local, &marker, &db, &id)?;
+    assert!(state.baseline()?.contains_key("example.txt"));
+    let report = engine::run(&saved, None, |_| Ok(None), &state, RunMode::Sync)?;
+    assert_eq!((report.uploaded, report.downloaded, report.conflicts), (0, 0, 0));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn replace_sync_endpoint_address(
+    app: AppHandle,
+    id: String,
+    endpoint_id: String,
+    previous_address: String,
+    address: String,
+) -> Result<(), String> {
+    background(move || {
+        replace_endpoint_address(&app.state::<SyncStore>(), &id, &endpoint_id, &previous_address, &address)?;
+        crate::config_backup::changed(&app);
+        notify(&app);
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn save_sync_project(
     app: AppHandle,
@@ -1095,7 +1346,12 @@ pub async fn pin_sync_project(app: AppHandle, id: String, pinned: bool) -> Resul
     .await
 }
 
-fn clear_local_project(db: &Connection, project: &Project, app_data: &Path) -> Result<()> {
+fn clear_local_project(
+    db: &Connection,
+    project: &Project,
+    app_data: &Path,
+    progress: Option<&mut progress::Progress>,
+) -> Result<()> {
     let folder = engine::local_path(&project.local_path)?;
     let root = &folder.0;
     if root.parent().is_none() || fs::canonicalize(app_data)?.starts_with(root) {
@@ -1122,7 +1378,7 @@ fn clear_local_project(db: &Connection, project: &Project, app_data: &Path) -> R
             bail!("本地目录与项目「{}」重叠，无法清理", other.name);
         }
     }
-    folder.clear_project_files()
+    folder.clear_project_files(progress)
 }
 
 #[tauri::command]
@@ -1133,7 +1389,16 @@ pub async fn delete_sync_project(
     clear_local: bool,
 ) -> Result<(), String> {
     background(move || {
-        let project = delete_project(&app.state::<SyncStore>(), &id, &local_path, clear_local)?;
+        let store = app.state::<SyncStore>();
+        let guard = store.claim(&id)?;
+        let project = if clear_local {
+            operation_progress(&app, &id, "preparing", None, |progress| {
+                delete_project(&guard, &local_path, true, Some(progress))
+            })?
+        } else {
+            delete_project(&guard, &local_path, false, None)?
+        };
+        drop(guard);
         crate::config_backup::changed(&app);
         for entry in project
             .endpoints
@@ -1149,12 +1414,12 @@ pub async fn delete_sync_project(
 }
 
 fn delete_project(
-    store: &SyncStore,
-    id: &str,
+    guard: &RunGuard<'_>,
     local_path: &str,
     clear_local: bool,
+    progress: Option<&mut progress::Progress>,
 ) -> Result<Project> {
-    let _guard = store.claim(id)?;
+    let RunGuard { store, id } = *guard;
     let mut db = store.connect()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let project = SyncStore::get(&tx, id)?;
@@ -1162,11 +1427,8 @@ fn delete_project(
         bail!("项目目录已变化，请重新打开删除确认");
     }
     if clear_local {
-        clear_local_project(
-            &tx,
-            &project,
-            store.path.parent().context("缺少应用数据目录")?,
-        )?;
+        let app_data = store.path.parent().context("缺少应用数据目录")?;
+        clear_local_project(&tx, &project, app_data, progress)?;
         let (local, binding) = verified_local(&project)?;
         state::ProjectState::open(&local, &binding, &tx, id)?.clear()?;
     }
@@ -1196,6 +1458,7 @@ fn deleting_a_project_only_clears_verified_local_files_when_selected() -> Result
         endpoints: Vec::new(),
         remote_id: Some(marker.remote_id),
         local_id: Some(marker.local_id),
+        auto_sync_enabled: None,
         interval_minutes: 0,
         tags: Vec::new(),
         icon: Default::default(),
@@ -1209,18 +1472,22 @@ fn deleting_a_project_only_clears_verified_local_files_when_selected() -> Result
             params![project.id, serde_json::to_string(&project).unwrap()],
         )
     };
+    let delete = |clear| {
+        let guard = store.claim(&project.id)?;
+        delete_project(&guard, &project.local_path, clear, None)
+    };
     insert()?;
-    assert!(delete_project(&store, &project.id, &project.local_path, true).is_err());
+    assert!(delete(true).is_err());
     assert!(file.is_file());
-    delete_project(&store, &project.id, &project.local_path, false)?;
+    delete(false)?;
     assert!(file.is_file());
     insert()?;
     let folder = engine::local_path(&project.local_path)?;
     marker.ensure(&folder)?;
     let guard = store.claim(&project.id)?;
-    assert!(delete_project(&store, &project.id, &project.local_path, true).is_err());
+    assert!(delete(true).is_err());
     drop(guard);
-    delete_project(&store, &project.id, &project.local_path, true)?;
+    delete(true)?;
     assert!(!nested.exists());
     assert_eq!(LocalMarker::read(&folder)?, Some(marker));
     assert!(SyncStore::get(&db, &project.id).is_err());
@@ -1234,13 +1501,27 @@ pub async fn run_sync_project(
     preview: bool,
     endpoint_id: Option<String>,
     operation: Option<RunMode>,
+    run_id: Option<Uuid>,
 ) -> Result<Report, String> {
-    let mode = operation.unwrap_or(if preview {
-        RunMode::Preview
-    } else {
-        RunMode::Sync
-    });
-    background(move || sync(&app, &id, mode, endpoint_id.as_deref(), false)).await
+    let mode = match (operation, preview) {
+        (Some(RunMode::Preview), _) | (None, true) => return Err("同步预览已移除".into()),
+        (Some(mode), _) => mode,
+        (None, false) => RunMode::Sync,
+    };
+    background(move || sync(&app, &id, mode, endpoint_id.as_deref(), false, run_id)).await
+}
+
+#[tauri::command]
+pub fn stop_sync_project(app: AppHandle, id: String, run_id: Uuid) -> Result<bool, String> {
+    let store = app.state::<SyncStore>();
+    let active = store.active.lock().map_err(|_| "项目状态不可用".to_owned())?;
+    if let Some(ActiveRun::Sync(control)) = active.get(&id) {
+        if control.id == run_id {
+            control.request_stop();
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -1258,7 +1539,7 @@ pub async fn resolve_sync_missing(
         let project = SyncStore::get(&db, &id)?;
         let attempt = now();
         notify(&app);
-        let result = (|| {
+        let result = operation_progress(&app, &id, "preparing", None, |progress| {
             let (local, marker) = verified_local(&project)?;
             let state = state::ProjectState::open(&local, &marker, &db, &id)?;
             engine::resolve_missing(
@@ -1268,6 +1549,7 @@ pub async fn resolve_sync_missing(
                 &state,
                 &files,
                 action,
+                Some(progress),
             )
             .map(|(report, mut verification)| {
                 store.update_file_check(&id, |check| match &mut verification {
@@ -1279,7 +1561,7 @@ pub async fn resolve_sync_missing(
                 });
                 report
             })
-        })();
+        });
         let logged = match &result {
             Ok(report) => history::record(
                 &mut db,

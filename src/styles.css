@@ -23,6 +23,7 @@
 @import url("./css/features/cards.css");
 @import url("./css/features/settings.css");
 @import url("./css/features/sync-report.css");
+@import url("./css/features/sync-progress.css");
 
 /* ---------- 字体注册（必须位于所有 @import 之后） ----------
    关键字体（默认 UI 字体）在此同步加载。 */

@@ -22,32 +22,15 @@ export async function confirmSyncAll() {
       title: "同步所有项目",
       size: "sm",
       body: `<div class="project-batch-confirm">
-        <p>将依次核对全部 ${targets.length} 个项目，按各项目的远端入口顺序同步有变化的文件。</p>
-        <div>
-          <strong>遇到冲突或缺失文件时</strong>
-          <ui-segmented-control data-batch-mode aria-label="遇到冲突或缺失文件时" value="check-clean"></ui-segmented-control>
-          <p class="project-batch-confirm__hint" data-batch-hint></p>
-        </div>
+        <p>将依次同步全部 ${targets.length} 个项目，包括筛选后隐藏的项目。</p>
+        <p class="project-batch-confirm__hint">可安全传输的文件会正常同步，冲突或缺失文件留待手动处理。</p>
       </div>`,
-      footer: '<ui-button data-cancel>取消</ui-button><ui-button variant="primary" data-confirm>检查并同步</ui-button>',
-      onOpen({ bodyEl, footerEl, close }) {
-        const mode = bodyEl.querySelector("[data-batch-mode]");
-        const hint = bodyEl.querySelector("[data-batch-hint]");
-        mode.options = [
-          { value: "check-clean", label: "跳过待处理项目" },
-          { value: "check-partial", label: "同步可处理的文件" },
-        ];
-        const updateHint = () => {
-          hint.textContent = mode.value === "check-clean"
-            ? "核对时发现冲突或缺失文件，就跳过该项目，继续检查其他项目。"
-            : "继续传输可安全同步的文件，冲突和缺失项留待手动处理。";
-        };
-        updateHint();
-        mode.addEventListener("change", updateHint);
+      footer: '<ui-button data-cancel>取消</ui-button><ui-button variant="primary" data-confirm>开始同步</ui-button>',
+      onOpen({ footerEl, close }) {
         footerEl.querySelector("[data-cancel]").addEventListener("click", close);
         footerEl.querySelector("[data-confirm]").addEventListener("click", () => {
           close();
-          void runProjectBatch(targets, mode.value, invoke);
+          void runProjectBatch(targets, "sync", invoke);
         });
       },
       onClose() { dialog = null; },

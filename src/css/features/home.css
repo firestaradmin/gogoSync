@@ -90,13 +90,18 @@
   font-size: var(--font-size-sm);
   overflow-wrap: anywhere;
 }
+.project-batch-feedback__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
 .project-batch-feedback p { margin: 0; }
 .project-batch-feedback details { margin-block-start: 6px; }
 .project-batch-feedback summary { cursor: pointer; }
 .project-batch-feedback ul { max-block-size: 10rem; overflow: auto; margin-block: 6px 0; }
 .project-batch-confirm { display: grid; gap: 16px; overflow-wrap: anywhere; }
 .project-batch-confirm p { margin: 0; }
-.project-batch-confirm ui-segmented-control { display: block; margin-block: 8px; }
 .project-batch-confirm__hint { color: var(--text-secondary); font-size: var(--font-size-sm); }
 .projects-tag-filters {
   flex: 1 1 12rem;

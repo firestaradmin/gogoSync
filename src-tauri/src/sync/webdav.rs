@@ -76,15 +76,18 @@ impl WebDav {
     pub fn scan(
         &self,
         exclude: impl Fn(&str, bool) -> bool,
+        checkpoint: impl Fn() -> Result<()>,
     ) -> Result<BTreeMap<String, FileEntry>> {
         let mut pending = vec![String::new()];
         let mut visited = BTreeSet::new();
         let mut files = BTreeMap::new();
         while let Some(parent) = pending.pop() {
+            checkpoint()?;
             if !visited.insert(parent.clone()) {
                 bail!("WebDAV 重复返回目录：{parent}");
             }
             let (directories, entries) = self.list(&parent, false)?;
+            checkpoint()?;
             pending.extend(directories.into_keys().filter(|path| !exclude(path, true)));
             files.extend(
                 entries
@@ -172,6 +175,19 @@ impl WebDav {
             return Ok(());
         }
         Err(status_error("DELETE", key, &response))
+    }
+
+    pub(super) fn move_root(&self, target: &Self) -> Result<()> {
+        let response = self
+            .request(Method::from_bytes(b"MOVE")?, "", true)?
+            .header("Destination", target.url("", true)?.as_str())
+            .header("Overwrite", "F")
+            .timeout(Duration::from_secs(60))
+            .send()?;
+        if response.status() != StatusCode::CREATED {
+            return Err(status_error("MOVE", "", &response));
+        }
+        Ok(())
     }
 
     pub fn move_file(
@@ -351,7 +367,7 @@ mod tests {
             user: None,
             password: None,
         });
-        let files = dav.scan(|_, _| false).unwrap();
+        let files = dav.scan(|_, _| false, || Ok(())).unwrap();
         assert_eq!(files["资料/plan.txt"].tag.as_deref(), Some("\"v1\""));
         assert_eq!(files["资料/plan.txt"].size, Some(4));
         assert_eq!(

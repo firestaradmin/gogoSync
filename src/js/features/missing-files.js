@@ -1,5 +1,6 @@
 import { UiContextMenu } from "my-tauri-ui-kit";
 import { openModal } from "../components/modal.js";
+import { watchProjectProgress } from "./sync-progress.js";
 
 const PAGE_SIZE = 40;
 
@@ -103,6 +104,8 @@ export function openMissingFiles(project, report, resolve, onComplete) {
     </div>`;
   const status = textElement("p", "", "missing-files__status");
   status.setAttribute("role", "status");
+  const progress = textElement("div", "", "sync-file-progress");
+  progress.hidden = true;
   const failures = document.createElement("ul");
   failures.className = "missing-files__failures";
   const endpoint = textElement("p", report.endpoint, "missing-files__endpoint");
@@ -123,8 +126,9 @@ export function openMissingFiles(project, report, resolve, onComplete) {
   let running = false;
   let renderRows;
   let closeFilterOnEscape;
+  let stopProgress;
   const pager = createPager((step) => { page += step; renderRows(); });
-  body.append(endpoint, controls, list, empty, pager.element, status, failures);
+  body.append(endpoint, progress, controls, list, empty, pager.element, status, failures);
   openModal({
     title: `处理本地缺失文件 · ${project.name}`,
     body,
@@ -135,8 +139,10 @@ export function openMissingFiles(project, report, resolve, onComplete) {
       <ui-button data-delete variant="danger"><span data-label>删除远端文件</span></ui-button>`,
     onClose() {
       window.removeEventListener("keydown", closeFilterOnEscape, true);
+      stopProgress?.();
     },
     onOpen({ footerEl, root, close }) {
+      stopProgress = watchProjectProgress(progress, project.id);
       const search = controls.querySelector("[data-search]");
       const filter = controls.querySelector("[data-filter]");
       const selectAll = controls.querySelector("[data-select-all]");

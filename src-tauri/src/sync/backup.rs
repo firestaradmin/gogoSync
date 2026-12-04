@@ -190,11 +190,12 @@ mod tests {
             }],
             remote_id: Some(Uuid::new_v4()),
             local_id: Some(Uuid::new_v4()),
+            auto_sync_enabled: None,
             interval_minutes: 15,
             tags: vec!["Work".into()],
             icon: Default::default(),
             icon_color: None,
-            auto_refresh_mode: RefreshMode::Heavy,
+            auto_refresh_mode: RefreshMode::Light,
         };
         let credential_id = project.endpoints[0].id.clone();
         db.execute(

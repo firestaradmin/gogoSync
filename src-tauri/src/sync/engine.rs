@@ -3,13 +3,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
 use super::index::{FileRecord, SharedIndex};
+use super::progress::{Meter, Progress};
 use super::rules::{self, Rules};
 use super::state::{HashCache, ProjectState};
 use super::status::Snapshot;
@@ -51,6 +52,7 @@ pub struct Version {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
+    pub cancelled: bool,
     pub protocol: &'static str,
     pub endpoint: String,
     pub endpoint_id: String,
@@ -174,7 +176,18 @@ impl Remote {
     fn scan(&self, rules: &super::rules::Rules) -> Result<BTreeMap<String, FileEntry>> {
         match self {
             Self::Filesystem(root, _) => root.scan(rules),
-            Self::Dav(dav) => dav.scan(|path, directory| rules.excludes_entry(path, directory)),
+            Self::Dav(dav) => dav.scan(|path, directory| rules.excludes_entry(path, directory), || Ok(())),
+        }
+    }
+
+    fn scan_with_checkpoint(
+        &self,
+        rules: &super::rules::Rules,
+        checkpoint: impl Fn() -> Result<()>,
+    ) -> Result<BTreeMap<String, FileEntry>> {
+        match self {
+            Self::Filesystem(root, _) => root.scan_with_checkpoint(rules, checkpoint),
+            Self::Dav(dav) => dav.scan(|path, directory| rules.excludes_entry(path, directory), checkpoint),
         }
     }
 
@@ -245,12 +258,22 @@ impl Remote {
     }
 
     fn inspect(&self, key: &str, keep: bool) -> Result<Inspection> {
+        self.inspect_with_progress(key, keep, None)
+    }
+
+    fn inspect_with_progress(
+        &self,
+        key: &str,
+        keep: bool,
+        progress: Option<Progress>,
+    ) -> Result<Inspection> {
         match self {
-            Self::Filesystem(folder, _) => inspect_folder(folder, key, keep),
+            Self::Filesystem(folder, _) => inspect_folder_with_progress(folder, key, keep, progress),
             Self::Dav(dav) => {
                 let (response, tag) = dav.get(key)?.context("远端文件在扫描后移除")?;
                 let attributes = WebDav::response_attributes(&response, tag.clone());
-                let (hash, staged) = hash_file(Box::new(response), keep)?;
+                let meter = progress.map(|progress| progress.with_size(attributes.size));
+                let (hash, staged) = hash_file(measured(Box::new(response), meter), keep)?;
                 Ok(Inspection {
                     version: Version { hash, tag },
                     attributes: Some(attributes),
@@ -270,6 +293,81 @@ impl Remote {
         match self {
             Self::Filesystem(root, _) => root.move_file(key, target, version),
             Self::Dav(dav) => dav.move_file(key, target, version, folders),
+        }
+    }
+
+    fn relocation_target(&self, endpoint: &Endpoint, local: &Folder, password: Option<String>) -> Result<Self> {
+        match self {
+            Self::Filesystem(source, kind) => {
+                let requested = Path::new(&endpoint.address);
+                let parent = requested.parent().and_then(Path::to_str).context("缺少远端目标父目录")?;
+                let name = requested.file_name().and_then(|name| name.to_str()).context("远端目标目录名称无效")?;
+                validate_segment(name)?;
+                if is_internal(name) {
+                    bail!("不能使用 gogoSync 的内部目录名称");
+                }
+                let target = local_path(parent)?.0.join(name);
+                if target.starts_with(&source.0) || source.0.starts_with(&target) {
+                    bail!("远端源目录与目标目录不能重叠");
+                }
+                if target.starts_with(&local.0) || local.0.starts_with(&target) {
+                    bail!("远端目标目录与本地项目目录不能重叠");
+                }
+                match fs::symlink_metadata(&target) {
+                    Ok(_) => bail!("远端目标位置已存在"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("无法检查远端目标路径"),
+                }
+                Ok(Self::Filesystem(Folder(target), *kind))
+            }
+            Self::Dav(source) => {
+                let old_url = source.url("", true)?;
+                let new_url = WebDav::parse_address(&endpoint.address)?;
+                if old_url.origin() != new_url.origin() {
+                    bail!("WebDAV 目录只能在同一个服务器内移动");
+                }
+                fn segments(url: &reqwest::Url) -> Result<Vec<String>> {
+                    url.path().trim_matches('/').split('/').filter(|segment| !segment.is_empty()).map(|segment| {
+                        let decoded = percent_encoding::percent_decode_str(segment).decode_utf8()?;
+                        validate_segment(&decoded)?;
+                        Ok(decoded.into_owned())
+                    }).collect()
+                }
+                let old_path = segments(&old_url)?;
+                let new_path = segments(&new_url)?;
+                if old_path.starts_with(&new_path) || new_path.starts_with(&old_path) {
+                    bail!("远端源目录与目标目录不能重叠");
+                }
+                if new_path.last().is_some_and(|name| is_internal(name)) {
+                    bail!("不能使用 gogoSync 的内部目录名称");
+                }
+                Ok(Self::Dav(WebDav::new(&endpoint.address, endpoint.username.clone(), password)?))
+            }
+        }
+    }
+
+    fn root_missing(&self) -> bool {
+        match self {
+            Self::Filesystem(root, _) => fs::symlink_metadata(&root.0)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            Self::Dav(dav) => dav.check_root().is_err_and(|error| {
+                error.downcast_ref::<crate::backup_webdav::WebDavStatus>()
+                    .is_some_and(|response| response.status == reqwest::StatusCode::NOT_FOUND)
+            }),
+        }
+    }
+
+    fn move_root_to(&self, target: &Self) -> Result<()> {
+        match (self, target) {
+            (Self::Filesystem(source, _), Self::Filesystem(target, _)) => {
+                let metadata = fs::symlink_metadata(&source.0)?;
+                if !metadata.is_dir() || super::folder::is_link(&metadata) {
+                    bail!("只能移动普通目录");
+                }
+                super::browser_edit::move_new(&source.0, &target.0)
+            }
+            (Self::Dav(source), Self::Dav(target)) => source.move_root(target),
+            _ => bail!("源目录与目标目录的访问方式不一致"),
         }
     }
 
@@ -346,6 +444,30 @@ fn read_marker<T: serde::de::DeserializeOwned>(reader: Box<dyn Read>) -> Result<
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[derive(Debug)]
+struct RemotePathMissing;
+
+impl std::fmt::Display for RemotePathMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("目录不存在")
+    }
+}
+
+impl std::error::Error for RemotePathMissing {}
+
+pub(super) const MISSING_REMOTE_DIRECTORY: &str = "找不到远端项目目录";
+
+#[derive(Debug)]
+pub(super) struct RemoteDirectoryMissing(String);
+
+impl std::fmt::Display for RemoteDirectoryMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{MISSING_REMOTE_DIRECTORY}\n{}", self.0)
+    }
+}
+
+impl std::error::Error for RemoteDirectoryMissing {}
+
 fn probe_folder(
     local: Option<&Path>,
     path: &str,
@@ -363,8 +485,13 @@ fn probe_folder(
         .name("gogosync-smb-probe".into())
         .spawn(move || {
             let result = (|| {
-                let root = fs::canonicalize(&address)
-                    .with_context(|| format!("{}目录不可访问", kind.label()))?;
+                let root = fs::canonicalize(&address).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        anyhow::Error::from(error).context(RemotePathMissing)
+                    } else {
+                        anyhow::Error::from(error).context(format!("{}目录不可访问", kind.label()))
+                    }
+                })?;
                 if !root.is_dir() {
                     bail!("远端路径需要指向目录");
                 }
@@ -410,7 +537,15 @@ fn probe(
             let id = remote.marker()?;
             if id.is_none() {
                 if let Remote::Dav(dav) = &remote {
-                    dav.check_root()?;
+                    dav.check_root().map_err(|error| {
+                        if error.downcast_ref::<crate::backup_webdav::WebDavStatus>()
+                            .is_some_and(|response| response.status == reqwest::StatusCode::NOT_FOUND)
+                        {
+                            error.context(RemotePathMissing)
+                        } else {
+                            error
+                        }
+                    })?;
                 }
             }
             Ok((remote, id))
@@ -513,6 +648,7 @@ pub(super) fn select<'a>(
         entries
     };
     let mut failures = Vec::new();
+    let mut missing_path = false;
     for entry in candidates {
         let result = (|| probe(entry, Some(local), password(entry)?))();
         let reason = match result {
@@ -521,7 +657,10 @@ pub(super) fn select<'a>(
                 return Ok((remote, entry, fallback));
             }
             Ok(_) => "项目标识不符".to_owned(),
-            Err(error) => format!("{error:#}"),
+            Err(error) => {
+                missing_path |= error.is::<RemotePathMissing>();
+                format!("{error:#}")
+            }
         };
         failures.push(format!(
             "{} {}：{reason}",
@@ -532,7 +671,68 @@ pub(super) fn select<'a>(
     if failures.is_empty() {
         bail!("请添加至少一个远端路径");
     }
+    if missing_path {
+        return Err(RemoteDirectoryMissing(failures.join("\n")).into());
+    }
     bail!("无法连接远端路径\n{}", failures.join("\n"))
+}
+
+pub(super) fn relocate_remote(
+    project: &Project,
+    local: &Folder,
+    chosen: &str,
+    destination: &Endpoint,
+    password: Option<String>,
+    verify_and_save: impl FnOnce() -> Result<()>,
+) -> Result<Option<String>> {
+    let expected = project.remote_id.context("项目尚未验证")?;
+    let (source, original, _) = select(project, local, Some(chosen), |_| Ok(password.clone()))?;
+    if let Remote::Filesystem(_, _) = source {
+        if super::folder::is_link(&fs::symlink_metadata(&original.address)?) {
+            bail!("远端路径是链接，请使用真实目录执行移动");
+        }
+    }
+    let target = source.relocation_target(destination, local, password)?;
+    let mut lock = source.lock()?;
+    if source.marker()? != Some(expected) {
+        bail!("远端源目录已变化，请重新打开移动窗口");
+    }
+    if let Err(error) = source.move_root_to(&target) {
+        // An interrupted MOVE can have succeeded before its response reached the client.
+        if !(error.is::<reqwest::Error>() && source.root_missing()
+            && target.marker().is_ok_and(|marker| marker == Some(expected)))
+        {
+            if matches!(source, Remote::Dav(_)) && error.is::<reqwest::Error>() {
+                lock.active = false;
+                return Err(error.context("移动结果未确认。请检查原路径和目标路径下的项目目录及同步锁"));
+            }
+            return Err(error.context("远端目录移动失败，请检查目标权限及同名目录"));
+        }
+    }
+    if !target.marker().is_ok_and(|marker| marker == Some(expected)) {
+        lock.active = false;
+        bail!("无法在新路径读回原项目标识。请检查原路径和目标路径，再重新关联");
+    }
+    lock.remote = &target;
+    let saved = (|| -> Result<()> {
+        if !source.root_missing() {
+            bail!("无法确认原目录已经移走");
+        }
+        verify_and_save()
+    })();
+    if let Err(error) = saved {
+        if source.root_missing() && target.marker().is_ok_and(|marker| marker == Some(expected))
+            && target.move_root_to(&source).is_ok()
+        {
+            lock.remote = &source;
+            return Err(error.context("新路径验证或保存失败，远端目录已移回原位置"));
+        }
+        return Err(error.context(format!(
+            "无法自动恢复原目录。请先检查 {} 和 {}，再用「更换远端路径」重新关联",
+            original.address, destination.address
+        )));
+    }
+    Ok(lock.release().err().map(|error| format!("远端目录已移动，但同步锁释放失败：{error:#}")))
 }
 
 pub(super) fn scan_status(
@@ -543,8 +743,14 @@ pub(super) fn scan_status(
 ) -> Result<Snapshot> {
     let (remote, endpoint, _) = select(project, local, None, password)?;
     let rules = super::rules::Rules::load(local)?;
-    let local_files = local.scan(&rules)?;
-    let remote_files = remote.scan(&rules)?;
+    let (local_files, remote_files) = std::thread::scope(|scope| -> Result<_> {
+        let scan_local = scope.spawn(|| local.scan(&rules));
+        let remote_files = remote.scan(&rules);
+        let local_files = scan_local
+            .join()
+            .map_err(|_| anyhow::anyhow!("本地目录扫描异常终止"))??;
+        Ok((local_files, remote_files?))
+    })?;
     check_case(&local_files.keys().chain(remote_files.keys()).collect())?;
     let shared = SharedIndex::load(
         &remote,
@@ -558,6 +764,7 @@ pub(super) fn scan_status(
         remote: remote_files,
         shared_change: shared.differs_from(&state.baseline()?, &rules),
         rules_revision: rules.revision,
+        content_equal: false,
     })
 }
 
@@ -566,10 +773,11 @@ pub(super) fn download_project(
     destination: &Folder,
     staging: &Folder,
     password: impl Fn(&Endpoint) -> Result<Option<String>>,
+    mut progress: Option<&mut Progress>,
 ) -> Result<(Report, BTreeMap<String, Version>)> {
     let (remote, endpoint, fallback) = select(project, destination, None, password)?;
     let plan = plan_rules(staging, &remote, None)?.context("无法确定远端忽略规则")?;
-    let mut listing = remote.scan(&plan.rules)?;
+    let mut listing = remote.scan_with_checkpoint(&plan.rules, || Ok(()))?;
     check_case(&listing.keys().collect())?;
     let rule = listing.remove(rules::FILE);
     if rule.is_some() != plan.remote.is_some() {
@@ -583,12 +791,18 @@ pub(super) fn download_project(
         ..Report::default()
     };
     let mut versions = BTreeMap::new();
-    for (path, entry) in rule
+    let files = listing.len() + usize::from(rule.is_some());
+    for (checked, (path, entry)) in rule
         .into_iter()
         .map(|entry| (rules::FILE.to_owned(), entry))
         .chain(listing)
+        .enumerate()
     {
-        let inspection = remote.inspect(&path, true)?;
+        let meter = progress.as_deref_mut().map(|progress| {
+            progress.phase("restoring", checked, files, checked);
+            progress.file("download", &path, entry.size)
+        });
+        let inspection = remote.inspect_with_progress(&path, true, meter)?;
         let mut version = inspection.version;
         if (entry.tag.is_some() && entry.tag != version.tag)
             || (path == rules::FILE
@@ -622,9 +836,11 @@ fn find_local_moves<'a>(
     remote_files: &BTreeMap<String, FileEntry>,
     inspect: impl Fn(&str, &FileEntry) -> Result<Version>,
     remote: &Remote,
+    checkpoint: impl Fn() -> Result<()>,
 ) -> Result<BTreeMap<&'a str, (&'a str, Version)>> {
     let mut old_paths: HashMap<&str, Vec<&str>> = HashMap::new();
     for (path, version) in baseline {
+        checkpoint()?;
         if path == rules::FILE || local_files.contains_key(path) || !remote_files.contains_key(path)
         {
             continue;
@@ -639,6 +855,7 @@ fn find_local_moves<'a>(
     }
     let mut new_paths: HashMap<String, Vec<&str>> = HashMap::new();
     for (path, entry) in local_files {
+        checkpoint()?;
         if path == rules::FILE || remote_files.contains_key(path) || baseline.contains_key(path) {
             continue;
         }
@@ -677,6 +894,7 @@ fn find_local_moves<'a>(
     }
     let mut moves = BTreeMap::new();
     for (old, new) in pairs {
+        checkpoint()?;
         let version = remote.inspect(old, false)?.version;
         if version.hash == baseline[old].hash
             && (!matches!(remote, Remote::Dav(_)) || version.tag.is_some())
@@ -758,6 +976,7 @@ impl RunMode {
     }
 }
 
+#[cfg(test)]
 pub(super) fn run(
     project: &Project,
     chosen: Option<&str>,
@@ -765,8 +984,24 @@ pub(super) fn run(
     state: &ProjectState,
     mode: RunMode,
 ) -> Result<Report> {
+    run_with_progress(project, chosen, password, state, mode, None)
+}
+
+pub(super) fn run_with_progress(
+    project: &Project,
+    chosen: Option<&str>,
+    password: impl Fn(&Endpoint) -> Result<Option<String>>,
+    state: &ProjectState,
+    mode: RunMode,
+    mut progress: Option<&mut Progress>,
+) -> Result<Report> {
+    let control = progress.as_deref().map(|progress| progress.control.clone());
+    let checkpoint = || control.as_ref().map_or(Ok(()), |control| control.checkpoint());
+    let stopping = || control.as_ref().is_some_and(|control| control.is_stopping());
+    checkpoint()?;
     let local = local_path(&project.local_path)?;
     let (remote, endpoint, fallback) = select(project, &local, chosen, password)?;
+    checkpoint()?;
     let remote_scope = format!("remote:{}", endpoint.id);
     let cache_prefix = format!("{}:", endpoint.id);
     let baseline = state.baseline()?;
@@ -786,6 +1021,7 @@ pub(super) fn run(
     };
     let publish = mode.transfers() || mode == RunMode::Repair;
     let lock = if publish { Some(remote.lock()?) } else { None };
+    checkpoint()?;
     let mut report = Report {
         protocol: remote.label(),
         endpoint: endpoint.address.clone(),
@@ -822,8 +1058,9 @@ pub(super) fn run(
         .map(|id| id.to_string());
     let revision_key = format!("cache-revision:{remote_scope}");
     let new_revision = revision.is_some() && revision != state.get(&revision_key)?;
-    let mut local_files = local.scan(&rules)?;
-    let mut remote_files = remote.scan(&rules)?;
+    let mut local_files = local.scan_with_checkpoint(&rules, checkpoint)?;
+    let mut remote_files = remote.scan_with_checkpoint(&rules, checkpoint)?;
+    checkpoint()?;
     if local_files.contains_key(rules::FILE) != local_rule.is_some()
         || remote_files.contains_key(rules::FILE) != remote_rule.is_some()
     {
@@ -856,6 +1093,7 @@ pub(super) fn run(
                 Ok(inspect_folder(&local, path, false)?.version)
             },
             &remote,
+            checkpoint,
         )?
     };
     let moved_from: HashSet<_> = moves.values().map(|(path, _)| *path).collect();
@@ -873,10 +1111,19 @@ pub(super) fn run(
         .iter()
         .copied()
         .find(|key| key.as_str() == rules::FILE);
-    for key in rule_path
+    let files = paths.len();
+    for (checked, key) in rule_path
         .into_iter()
         .chain(paths.into_iter().filter(|key| key.as_str() != rules::FILE))
+        .enumerate()
     {
+        if stopping() {
+            report.cancelled = true;
+            break;
+        }
+        if let Some(progress) = progress.as_deref_mut() {
+            progress.phase("checking", checked, files, report.uploaded + report.downloaded);
+        }
         if moved_from.contains(key.as_str()) {
             continue;
         }
@@ -926,7 +1173,12 @@ pub(super) fn run(
             &local_cache,
             &mut observed_local,
             inspection_mode,
-            || inspect_folder(&local, key, false),
+            || {
+                let meter = progress.as_deref().map(|progress| {
+                    progress.file("readingLocal", key, local_files.get(key).and_then(|entry| entry.size))
+                });
+                inspect_folder_with_progress(&local, key, false, meter)
+            },
         )?
         .map(|result| result.version);
         let keep = mode.transfers()
@@ -976,7 +1228,15 @@ pub(super) fn run(
                         }
                     }
                 }
-                remote.inspect(key, keep)
+                let meter = progress.as_deref().map(|progress| {
+                    let phase = if local_version.is_none() && base.is_none() {
+                        "download"
+                    } else {
+                        "readingRemote"
+                    };
+                    progress.file(phase, key, remote_files.get(key).and_then(|entry| entry.size))
+                });
+                remote.inspect_with_progress(key, keep, meter)
             },
         )?;
         let remote_version = remote_inspection.as_ref().map(|result| &result.version);
@@ -1000,6 +1260,10 @@ pub(super) fn run(
                 );
             }
         }
+        if stopping() {
+            report.cancelled = true;
+            break;
+        }
         let action = compare(local_version.as_ref(), remote_version, base);
         let name = match action {
             Action::Equal => {
@@ -1012,9 +1276,28 @@ pub(super) fn run(
                 if mode.transfers() {
                     let source = local.read(key)?.context("上传前本地文件已移除")?;
                     let version = local_version.as_ref().context("缺少本地版本")?;
-                    let file = stage(source, version, key)?;
+                    let mut file = stage(source, version, key)?;
                     let size = file.metadata()?.len();
-                    remote.write(key, file, remote_version, &mut folders)?;
+                    if let Some(progress) = progress.as_deref() {
+                        let meter = Some(progress.file("upload", key, Some(size)));
+                        match &remote {
+                            Remote::Filesystem(folder, _) => {
+                                folder.write_with_progress(key, file, remote_version, meter)?;
+                            }
+                            Remote::Dav(dav) => {
+                                file.rewind()?;
+                                let body = reqwest::blocking::Body::sized(Meter::new(file, meter), size);
+                                dav.write_body(
+                                    key,
+                                    body,
+                                    remote_version.map(|version| version.tag.as_deref()),
+                                    &mut folders,
+                                )?;
+                            }
+                        }
+                    } else {
+                        remote.write(key, file, remote_version, &mut folders)?;
+                    }
                     let saved = remote.inspect(key, false)?;
                     if saved.version.hash != version.hash {
                         bail!("上传后的远端文件验证失败：{key}");
@@ -1040,7 +1323,11 @@ pub(super) fn run(
                         Some(file) => file,
                         None => {
                             let (source, _) = remote.read(key)?.context("下载前远端文件已移除")?;
-                            stage(source, version, key)?
+                            let size = inspection.attributes.as_ref().and_then(|entry| entry.size);
+                            let meter = progress
+                                .as_deref()
+                                .map(|progress| progress.file("download", key, size));
+                            stage(measured(source, meter), version, key)?
                         }
                     };
                     local.write(key, file, local_version.as_ref())?;
@@ -1076,6 +1363,19 @@ pub(super) fn run(
             action: name,
             from: None,
         });
+    }
+    if report.cancelled {
+        // A partial scan cannot replace the shared index or a complete observation.
+        if report.uploaded + report.downloaded + report.moved > 0 {
+            state.reset_observations()?;
+        }
+        if let Some(lock) = lock {
+            lock.release().context("同步已停止，NAS 同步锁释放失败")?;
+        }
+        return Ok(report);
+    }
+    if let Some(progress) = progress {
+        progress.phase("finalizing", files, files, report.uploaded + report.downloaded);
     }
     // Persist only attributes that were paired with an observed hash.
     state.save_cache("local", &local_cache, &observed_local)?;
@@ -1121,6 +1421,9 @@ pub(super) fn run(
         remote: remote_files,
         shared_change: false,
         rules_revision: rules.revision,
+        content_equal: report.conflicts == 0
+            && report.skipped == 0
+            && (mode.transfers() || report.uploaded + report.downloaded + report.moved == 0),
     };
     state.set_observation(&snapshot)?;
     if !mode.transfers() {
@@ -1136,6 +1439,7 @@ pub(super) fn resolve_missing(
     state: &ProjectState,
     files: &[MissingFile],
     action: MissingAction,
+    mut progress: Option<&mut Progress>,
 ) -> Result<(Report, Result<Report>)> {
     let paths = files.iter().map(|file| &file.path).collect::<BTreeSet<_>>();
     if paths.is_empty() || paths.len() != files.len() {
@@ -1168,8 +1472,13 @@ pub(super) fn resolve_missing(
         endpoint_id: endpoint.id.clone(),
         ..Report::default()
     };
-    for requested in files {
+    for (checked, requested) in files.iter().enumerate() {
         let path = requested.path.as_str();
+        let phase = if action == MissingAction::Restore { "restoring" } else { "trashing" };
+        if let Some(progress) = progress.as_deref_mut() {
+            progress.phase(phase, checked, files.len(), report.downloaded + report.deleted);
+            progress.detail(path);
+        }
         let change = (|| {
             if rules.excludes_file(path) {
                 bail!("文件已被 .ggsignore 排除，请重新检查同步状态");
@@ -1183,7 +1492,11 @@ pub(super) fn resolve_missing(
             if action == MissingAction::Delete && base.hash != requested.hash {
                 bail!("远端文件已改动，可以下载回来");
             }
-            let mut current = remote.inspect(path, action == MissingAction::Restore)?;
+            let meter = progress.as_deref().map(|progress| {
+                let phase = if action == MissingAction::Restore { "download" } else { "readingRemote" };
+                progress.file(phase, path, None)
+            });
+            let mut current = remote.inspect_with_progress(path, action == MissingAction::Restore, meter)?;
             if current.version.hash != requested.hash {
                 bail!("远端文件已变化，请重新同步后处理");
             }
@@ -1239,6 +1552,9 @@ pub(super) fn resolve_missing(
             });
         }
     }
+    if let Some(progress) = progress.as_deref_mut() {
+        progress.phase("finalizing", files.len(), files.len(), report.downloaded + report.deleted);
+    }
     if !removed.is_empty() {
         report.trash_path = Some(trash);
         report.index_warning = match SharedIndex::load(&remote, project_id, state, false)
@@ -1252,13 +1568,10 @@ pub(super) fn resolve_missing(
         state.reset_observations()?;
     }
     lock.release()?;
-    let check = run(
-        project,
-        Some(endpoint_id),
-        password,
-        state,
-        RunMode::Preview,
-    );
+    if let Some(progress) = progress.as_deref_mut() {
+        progress.stage("rechecking");
+    }
+    let check = run_with_progress(project, Some(endpoint_id), password, state, RunMode::Preview, progress);
     Ok((report, check))
 }
 
@@ -1337,8 +1650,19 @@ fn remember(key: &str, observed: &mut HashCache, inspection: &Inspection) {
 }
 
 fn inspect_folder(folder: &Folder, key: &str, keep: bool) -> Result<Inspection> {
+    inspect_folder_with_progress(folder, key, keep, None)
+}
+
+fn inspect_folder_with_progress(
+    folder: &Folder,
+    key: &str,
+    keep: bool,
+    progress: Option<Progress>,
+) -> Result<Inspection> {
     let before = folder.attributes(key)?;
-    let (hash, staged) = hash_file(folder.read(key)?.context("文件在扫描后移除")?, keep)?;
+    let reader = folder.read(key)?.context("文件在扫描后移除")?;
+    let meter = progress.map(|progress| progress.with_size(before.size));
+    let (hash, staged) = hash_file(measured(reader, meter), keep)?;
     let after = folder.attributes(key)?;
     if before != after {
         bail!("文件在核对期间已变化：{key}");
@@ -1348,6 +1672,13 @@ fn inspect_folder(folder: &Folder, key: &str, keep: bool) -> Result<Inspection> 
         attributes: Some(after),
         staged,
     })
+}
+
+fn measured(reader: Box<dyn Read>, progress: Option<Progress>) -> Box<dyn Read> {
+    match progress {
+        Some(progress) => Box::new(Meter::new(reader, Some(progress))),
+        None => reader,
+    }
 }
 
 fn hash_file(mut reader: Box<dyn Read>, keep: bool) -> Result<(String, Option<File>)> {
@@ -1443,6 +1774,7 @@ mod tests {
             }],
             remote_id: None,
             local_id: None,
+            auto_sync_enabled: None,
             interval_minutes: 0,
             tags: Vec::new(),
             icon: Default::default(),
@@ -1453,6 +1785,33 @@ mod tests {
 
     fn sync(project: &Project, state: &ProjectState) -> Report {
         run(project, None, |_| Ok(None), state, RunMode::Sync).unwrap()
+    }
+
+    #[test]
+    fn stopped_sync_leaves_files_available_for_the_next_run() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        let mut project = project(local.path(), remote.path());
+        let root = local_path(&project.local_path)?;
+        project.remote_id = Some(verify_endpoints(
+            &root,
+            None,
+            project.endpoints.iter().map(|entry| (entry, Ok(None))),
+            false,
+        )?);
+        fs::write(local.path().join("example.txt"), "content")?;
+        let state = ProjectState::memory()?;
+        let control = super::super::progress::RunControl::new(None);
+        let mut progress = Progress::start(&project.id, "checking", Some(control.clone()), |_| {});
+        control.request_stop();
+        match run_with_progress(&project, None, |_| Ok(None), &state, RunMode::Sync, Some(&mut progress)) {
+            Err(error) => assert!(error.is::<super::super::progress::Stopped>()),
+            Ok(_) => panic!("a stopped run must not finish as a successful sync"),
+        }
+        assert!(!remote.path().join("example.txt").exists());
+        assert_eq!(sync(&project, &state).uploaded, 1);
+        assert_eq!(fs::read_to_string(remote.path().join("example.txt"))?, "content");
+        Ok(())
     }
 
     #[test]
@@ -1611,6 +1970,7 @@ mod tests {
             &state,
             &missing.local_missing,
             MissingAction::Delete,
+            None,
         )?;
         assert_eq!((skipped.deleted, skipped.skipped), (0, 1));
         assert!(remote.path().join("tracked.tmp").exists());
@@ -1774,12 +2134,32 @@ mod tests {
                 &state,
                 std::slice::from_ref(file(name)),
                 action,
+                None,
             )
         };
-        assert_eq!(
-            resolve("restore.txt", MissingAction::Restore)?.0.downloaded,
-            1
-        );
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = updates.clone();
+        let mut progress = Progress::start(&project.id, "preparing", None, move |update| {
+            observed.lock().unwrap().push(serde_json::to_value(update).unwrap());
+        });
+        let (restored, _) = resolve_missing(
+            &project,
+            &missing.endpoint_id,
+            |_| Ok(None),
+            &state,
+            std::slice::from_ref(file("restore.txt")),
+            MissingAction::Restore,
+            Some(&mut progress),
+        )?;
+        progress.finish();
+        assert_eq!(restored.downloaded, 1);
+        {
+            let updates = updates.lock().unwrap();
+            assert!(updates.iter().any(|update| update["phase"] == "restoring" && update["files"] == 1));
+            assert!(updates.iter().any(|update| update["phase"] == "finalizing" && update["checked"] == 1));
+            assert!(updates.iter().any(|update| update["phase"] == "rechecking"));
+            assert_eq!(updates.last().unwrap()["phase"], "done");
+        }
         assert_eq!(fs::read(local.join("restore.txt"))?, b"restore.txt");
         assert_eq!(resolve("changed.txt", MissingAction::Delete)?.0.skipped, 1);
         assert_eq!(fs::read(remote.join("changed.txt"))?, b"new remote content");
@@ -1819,6 +2199,7 @@ mod tests {
             &state,
             &missing.local_missing,
             MissingAction::Delete,
+            None,
         )?;
         assert_eq!(deleted.deleted, 1);
         status.verified(&mut check?, 3);

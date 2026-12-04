@@ -28,6 +28,7 @@
       </section>
       <footer slot="footer" class="tray-popup-footer">
         <p data-tray-status role="status"></p>
+        <ui-button size="sm" variant="ghost" data-stop-batch hidden>停止批量同步</ui-button>
         <ui-button size="sm" variant="ghost" data-tray-open-main>
           <i slot="icon" class="ri-external-link-line" aria-hidden="true"></i>打开主窗口
         </ui-button>
@@ -47,6 +48,7 @@
         <ui-button size="sm" variant="ghost" data-project-action="open-folder">
           <i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i>
         </ui-button>
+        <div class="sync-file-progress" data-file-progress hidden></div>
       </li>
     </template>
   </body>

@@ -4,6 +4,7 @@ import { config } from "../core/config.js";
 export function syncOutcome(report, failed = false) {
   if (failed) return { label: "同步失败", icon: "ri-error-warning-line", tone: "error" };
   if (!report) return { label: "尚未同步", icon: "ri-time-line", tone: "info" };
+  if (report.cancelled) return { label: "同步已停止", icon: "ri-stop-circle-line", tone: "info" };
   if (report.conflicts || report.skipped) {
     return { label: "有冲突或缺失文件", icon: "ri-alert-line", tone: "warning" };
   }

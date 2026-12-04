@@ -11,8 +11,8 @@ use super::engine::{is_internal, sha256, validate_segment, FileEntry, Version};
 pub struct Folder(pub PathBuf);
 
 impl Folder {
-    pub fn clear_project_files(&self) -> Result<()> {
-        clear_directory_contents(&self.0, &fs::symlink_metadata(&self.0)?)
+    pub fn clear_project_files(&self, progress: Option<&mut super::progress::Progress>) -> Result<()> {
+        clear_directory_contents(&self.0, &fs::symlink_metadata(&self.0)?, progress)
     }
 
     pub(super) fn path(&self, key: &str) -> Result<PathBuf> {
@@ -30,9 +30,27 @@ impl Folder {
         Ok(path)
     }
     pub fn scan(&self, rules: &super::rules::Rules) -> Result<BTreeMap<String, FileEntry>> {
+        self.scan_entries(rules, || Ok(()), fs::DirEntry::metadata)
+    }
+
+    pub(super) fn scan_with_checkpoint(
+        &self,
+        rules: &super::rules::Rules,
+        checkpoint: impl Fn() -> Result<()>,
+    ) -> Result<BTreeMap<String, FileEntry>> {
+        self.scan_entries(rules, checkpoint, |entry| fs::symlink_metadata(entry.path()))
+    }
+
+    fn scan_entries(
+        &self,
+        rules: &super::rules::Rules,
+        checkpoint: impl Fn() -> Result<()>,
+        metadata: impl Fn(&fs::DirEntry) -> io::Result<Metadata>,
+    ) -> Result<BTreeMap<String, FileEntry>> {
         let mut pending = vec![String::new()];
         let mut files = BTreeMap::new();
         while let Some(parent) = pending.pop() {
+            checkpoint()?;
             let path = if parent.is_empty() {
                 self.0.clone()
             } else {
@@ -41,6 +59,7 @@ impl Folder {
             for item in
                 fs::read_dir(&path).with_context(|| format!("无法读取目录 {}", path.display()))?
             {
+                checkpoint()?;
                 let item = item?;
                 let name = item
                     .file_name()
@@ -49,7 +68,7 @@ impl Folder {
                 if is_internal(&name) {
                     continue;
                 }
-                let metadata = fs::symlink_metadata(item.path())?;
+                let metadata = metadata(&item)?;
                 if is_link(&metadata) {
                     continue;
                 }
@@ -133,7 +152,7 @@ impl Folder {
             Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {
                 let root = fs::symlink_metadata(&self.0)?;
                 validate_cleanup_entry(&path, &metadata, &root)?;
-                clear_directory_contents(&path, &root)?;
+                clear_directory_contents(&path, &root, None)?;
                 Ok(fs::remove_dir(path)?)
             }
             Ok(_) => bail!("回收批次已不再是普通目录"),
@@ -197,7 +216,17 @@ impl Folder {
         Ok(fs::remove_dir(self.path(key)?)?)
     }
 
-    pub fn write(&self, key: &str, mut source: File, expected: Option<&Version>) -> Result<()> {
+    pub fn write(&self, key: &str, source: File, expected: Option<&Version>) -> Result<()> {
+        self.write_with_progress(key, source, expected, None)
+    }
+
+    pub(super) fn write_with_progress(
+        &self,
+        key: &str,
+        mut source: File,
+        expected: Option<&Version>,
+        progress: Option<super::progress::Progress>,
+    ) -> Result<()> {
         let destination = self.path(key)?;
         let parent = destination.parent().context("缺少目标的父目录")?;
         fs::create_dir_all(parent)?;
@@ -205,7 +234,14 @@ impl Folder {
             .prefix(".gogosync-tmp-")
             .tempfile_in(parent)?;
         source.rewind()?;
-        io::copy(&mut source, temp.as_file_mut())?;
+        if progress.is_some() {
+            io::copy(
+                &mut super::progress::Meter::new(source, progress),
+                temp.as_file_mut(),
+            )?;
+        } else {
+            io::copy(&mut source, temp.as_file_mut())?;
+        }
         temp.flush()?;
         temp.as_file().sync_all()?;
 
@@ -254,15 +290,24 @@ fn attributes(metadata: &Metadata) -> FileEntry {
     entry
 }
 
-fn clear_directory_contents(directory: &Path, root: &Metadata) -> Result<()> {
+fn clear_directory_contents(
+    directory: &Path,
+    root: &Metadata,
+    mut progress: Option<&mut super::progress::Progress>,
+) -> Result<()> {
     let mut files = Vec::new();
     let mut directories = Vec::new();
     plan_cleanup(directory, root, &mut files, &mut directories)?;
-    for path in files {
-        fs::remove_file(&path).with_context(|| format!("无法清理 {}", path.display()))?;
-    }
-    for path in directories {
-        fs::remove_dir(&path).with_context(|| format!("无法清理 {}", path.display()))?;
+    let total = files.len() + directories.len();
+    for (checked, (path, is_directory)) in files.into_iter().map(|path| (path, false))
+        .chain(directories.into_iter().map(|path| (path, true))).enumerate()
+    {
+        if let Some(progress) = progress.as_deref_mut() {
+            progress.phase("deleting", checked, total, 0);
+            progress.detail(&path.to_string_lossy());
+        }
+        let result = if is_directory { fs::remove_dir(&path) } else { fs::remove_file(&path) };
+        result.with_context(|| format!("无法清理 {}", path.display()))?;
     }
     Ok(())
 }

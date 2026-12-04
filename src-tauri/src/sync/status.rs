@@ -13,6 +13,8 @@ pub(super) struct Snapshot {
     pub shared_change: bool,
     #[serde(default)]
     pub rules_revision: Option<String>,
+    #[serde(default)]
+    pub content_equal: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -28,7 +30,9 @@ enum State {
     Unchanged,
     Failed,
     SyncFailed,
+    SyncStopped,
     LocalDirectoryMissing,
+    RemoteDirectoryMissing,
 }
 
 #[derive(Clone, Serialize)]
@@ -50,6 +54,11 @@ pub(super) struct FileCheck {
 impl FileCheck {
     pub fn synced(&mut self, report: Option<&Report>, time: u64) {
         self.reference = None;
+        if report.is_some_and(|report| report.cancelled) {
+            self.verified = None;
+            self.set(State::SyncStopped, time, false, None);
+            return;
+        }
         self.verified = report.map(|report| {
             if report.conflicts > 0 || report.skipped > 0 {
                 State::NeedsAttention
@@ -94,6 +103,8 @@ impl FileCheck {
             self.verified
                 .filter(|state| *state != State::Equal)
                 .unwrap_or(State::Different)
+        } else if current.local.is_empty() && current.remote.is_empty() {
+            State::Equal
         } else if self.reference.is_some()
             && current
                 .local
@@ -101,7 +112,11 @@ impl FileCheck {
                 .chain(current.remote.values())
                 .all(has_version_hint)
         {
-            self.verified.unwrap_or(State::Unchanged)
+            self.verified.unwrap_or(if self.reference.as_ref().is_some_and(|saved| saved.content_equal) {
+                State::Equal
+            } else {
+                State::Unchanged
+            })
         } else {
             State::Unverified
         };
@@ -125,6 +140,8 @@ impl FileCheck {
     pub fn failed(&mut self, time: u64, metadata_only: bool, error: &anyhow::Error) {
         let state = if error.is::<super::LocalDirectoryMissing>() {
             State::LocalDirectoryMissing
+        } else if error.is::<super::engine::RemoteDirectoryMissing>() {
+            State::RemoteDirectoryMissing
         } else {
             State::Failed
         };
@@ -185,6 +202,7 @@ fn scans_keep_unverified_changes_visible_and_reset_when_the_endpoint_changes() {
         endpoint_id: endpoint.to_owned(),
         shared_change: false,
         rules_revision: None,
+        content_equal: false,
         local: BTreeMap::from([(
             "a.txt".into(),
             FileEntry {
@@ -225,4 +243,12 @@ fn scans_keep_unverified_changes_visible_and_reset_when_the_endpoint_changes() {
     assert_eq!(state(&check), State::RemoteChanged);
     check.scanned_from(snapshot("webdav", 7, 8), None, 7);
     assert_eq!(state(&check), State::Different);
+
+    let mut saved = snapshot("smb", 7, 7);
+    saved.content_equal = true;
+    let mut restarted = FileCheck::default();
+    restarted.scanned_from(snapshot("smb", 7, 7), Some(saved), 8);
+    assert_eq!(state(&restarted), State::Equal);
+    restarted.scanned_from(snapshot("smb", 7, 8), None, 9);
+    assert_eq!(state(&restarted), State::RemoteChanged);
 }

@@ -38,8 +38,9 @@ function protocolFor(report) {
 }
 
 function summaryFor(report, preview, error) {
-  if (error) return { tone: "failure", label: preview ? "预览失败" : "同步失败", icon: "ri-error-warning-line" };
+  if (error) return { tone: "failure", label: preview ? "检查失败" : "同步失败", icon: "ri-error-warning-line" };
   if (!report) return { tone: "neutral", label: "暂无同步日志", icon: "ri-history-line" };
+  if (report.cancelled) return { tone: "neutral", label: "同步已停止", icon: "ri-stop-circle-line" };
   if (report.conflicts || report.skipped) return { tone: "attention", label: "有文件需要留意", icon: "ri-alert-line" };
   if (report.deleted) return { tone: "success", label: "远端文件已移入回收区", icon: "ri-delete-bin-line" };
   if (report.uploaded || report.downloaded || report.moved) {
@@ -142,7 +143,8 @@ export function openSyncReport(project, { preview = false, report, error, attemp
   if (error) body.append(element("p", error, "sync-report__error"));
   if (report) {
     if (error) body.append(element("h4", "此前完成的同步", "sync-report__previous"));
-    body.append(renderConnection(report), renderStats(report));
+    if (report.protocol) body.append(renderConnection(report));
+    body.append(renderStats(report));
     if (report.indexWarning) {
       body.append(element("p", `共享索引提示 · ${report.indexWarning}`, "sync-report__error"));
     }
@@ -159,7 +161,7 @@ export function openSyncReport(project, { preview = false, report, error, attemp
     }
     if (report.items.length) body.append(renderItems(report.items));
   }
-  openReportModal(title ?? (preview ? "同步预览" : "同步日志"), project, body, {
+  openReportModal(title ?? (preview ? "检查结果" : "同步日志"), project, body, {
     files: report?.items.length,
     attempt: preview ? null : attempt,
   });

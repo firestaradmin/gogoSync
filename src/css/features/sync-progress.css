@@ -1,0 +1,30 @@
+.sync-file-progress {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 2px;
+  min-inline-size: 0;
+  padding: 2px 5px 5px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+}
+.sync-file-progress[hidden] { display: none; }
+.sync-file-progress__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-block-size: 28px;
+}
+.sync-file-progress [data-stop-sync] { flex: none; }
+[data-stop-sync][hidden], [data-stop-batch][hidden] { display: none; }
+.sync-file-progress [data-progress-stage] {
+  color: var(--text-primary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sync-file-progress ui-progress {
+  --ui-progress-thickness: 4px;
+  margin-top: 2px;
+}

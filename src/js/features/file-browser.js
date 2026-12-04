@@ -1,5 +1,6 @@
 import { navigate } from "../core/router.js";
 import { bindFileActions } from "./file-browser-actions.js";
+import { watchProjectProgress } from "./sync-progress.js";
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
@@ -29,6 +30,7 @@ export function render() {
       <ui-resize-divider data-resize-preview reverse aria-label="调整文件预览宽度" aria-controls="file-browser-preview"></ui-resize-divider>
       <aside id="file-browser-preview" class="file-browser__preview" aria-label="文件预览"><h3>预览</h3><div data-preview></div></aside>
     </div>
+    <div class="sync-file-progress" data-operation-progress hidden></div>
     <div class="file-browser__status"><span data-selection-count></span><span data-action-feedback role="status"></span></div>
     <div class="file-browser__marquee" data-marquee hidden aria-hidden="true"></div>
     <div class="file-browser__drag-image" data-drag-image hidden aria-hidden="true"><i></i><span></span><b></b></div>
@@ -284,6 +286,7 @@ export function bindEvents({ project } = {}) {
     listMessage.textContent = "请从桌面应用的项目卡片打开文件管理器。";
     return stopResize;
   }
+  const stopProgress = watchProjectProgress(find("operation-progress"), project.id);
   function feedback(message, error = false) {
     const element = find("action-feedback");
     element.textContent = message;
@@ -321,5 +324,5 @@ export function bindEvents({ project } = {}) {
   }
   resetTree();
   void openDirectory([]);
-  return () => { stopResize(); actions.cleanup(); };
+  return () => { stopResize(); stopProgress(); actions.cleanup(); };
 }

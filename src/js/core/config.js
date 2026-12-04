@@ -8,6 +8,7 @@
  */
 
 import { defaultUpdateSettings, normalizeUpdateSettings } from "my-tauri-ui-kit/src/utils/update-settings.js";
+import { normalizeSidebarLayout } from "my-tauri-ui-kit/src/utils/sidebar-layout.js";
 
 const FALLBACK_KEY = "gogosync:settings";
 export const CONFIG_VERSION = 1;
@@ -64,6 +65,7 @@ export const DEFAULT_SETTINGS = {
   syncStatusIntervalMinutes: 10,
   projectCardView: "full",
   windowCloseAction: null,
+  sidebarLayout: null,
   theme: "dark", // light | dark
   accent: "blue",
   customAccent: "#3b82f6", // 自定义强调色 hex
@@ -105,6 +107,7 @@ export function normalizeSettings(raw) {
     ...defaults,
     version: CONFIG_VERSION,
     ...normalizeUpdateSettings(input),
+    sidebarLayout: normalizeSidebarLayout(input.sidebarLayout),
     syncNotifications: typeof input.syncNotifications === "boolean" ? input.syncNotifications : defaults.syncNotifications,
     syncSounds: typeof input.syncSounds === "boolean" ? input.syncSounds : defaults.syncSounds,
     projectCardView: input.projectCardView === "mini" ? "mini" : defaults.projectCardView,

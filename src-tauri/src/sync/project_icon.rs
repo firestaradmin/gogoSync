@@ -294,6 +294,7 @@ fn publishes_validated_icon_once_and_restores_the_same_image() -> Result<()> {
         endpoints: vec![endpoint],
         remote_id: Some(remote_id),
         local_id: None,
+        auto_sync_enabled: None,
         interval_minutes: 0,
         tags: vec![],
         icon,

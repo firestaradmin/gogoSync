@@ -1,24 +1,32 @@
 import { UiContextMenu } from "my-tauri-ui-kit";
 import { openModal } from "../components/modal.js";
 import { openMissingFiles } from "./missing-files.js";
-import { chooseLocalRecovery, selectProjectDirectory } from "./project-files.js";
+import { chooseLocalRecovery, manageProjectFolders, moveRemoteFolder, replaceRemotePath, selectProjectDirectory } from "./project-files.js";
 import { paintProjectIcon, savedProjectIcon } from "./project-icons.js";
 import { config } from "../core/config.js";
 import { navigate } from "../core/router.js";
 import { formatSyncDate, openSyncHistory, openSyncReport } from "./sync-report.js";
 import { notifySyncOutcome } from "./sync-outcome.js";
-import { isLocalDirectoryMissing, missingDirectoryMessage, projectStatusOutcome } from "./sync-status.js";
+import { isLocalDirectoryMissing, isRemoteDirectoryMissing, isRemotePathError, missingDirectoryMessage, projectStatusOutcome } from "./sync-status.js";
+import { drawSyncProgress, watchProjectProgress, watchSyncProgress } from "./sync-progress.js";
 import { confirmSyncAll } from "./project-batch-dialog.js";
-import { isBatchPending, projectBatch, projectBatchEvents, runProjectBatch, summarizeProjectBatch } from "./project-batch.js";
+import { isBatchPending, projectBatch, projectBatchEvents, runProjectBatch, stopProjectBatch, summarizeProjectBatch } from "./project-batch.js";
 
 const tauri = () => window.__TAURI__;
 const invoke = (command, args) => tauri().core.invoke(command, args);
 const protocolLabels = { smb: "SMB", webdav: "WebDAV", local: "本地目录" };
 const protocolIcons = { smb: "ri-server-line", webdav: "ri-global-line", local: "ri-folder-3-line" };
 const reportActions = {
-  preview: { label: "同步预览", icon: "ri-eye-line" },
-  verify: { label: "完整校验", icon: "ri-file-search-line" },
-  repair: { label: "修复共享索引", icon: "ri-database-2-line" },
+  verify: {
+    label: "完整校验",
+    icon: "ri-file-search-line",
+    tooltip: "重新读取两端文件正文，核对内容并显示差异。远端有大文件时可能消耗较多流量。",
+  },
+  repair: {
+    label: "修复共享索引",
+    icon: "ri-database-2-line",
+    tooltip: "重新计算文件哈希并重建远端共享索引。可能读取远端所有文件的完整内容。",
+  },
 };
 
 export function titlebarActions() {
@@ -47,7 +55,10 @@ export function render() {
     </div>
     <p id="projects-feedback" class="projects-feedback" role="status" hidden></p>
     <div id="project-batch-feedback" class="project-batch-feedback" hidden>
-      <p data-batch-summary role="status"></p>
+      <div class="project-batch-feedback__header">
+        <p data-batch-summary role="status"></p>
+        <ui-button variant="ghost" size="sm" data-stop-batch hidden>停止批量同步</ui-button>
+      </div>
       <details data-batch-details hidden><summary>查看未完成项目</summary><ul></ul></details>
     </div>
     <div id="project-sections" class="projects-sections">
@@ -96,6 +107,7 @@ export function render() {
             </ui-button>
             <p data-field="error" class="is-error" hidden></p>
           </div>
+          <div class="sync-file-progress" data-file-progress hidden></div>
           <footer class="project-card__actions">
             <div class="project-card__primary-actions">
               <ui-split-button size="sm" data-action="sync" menu-label="选择同步入口"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span data-field="primary-label">立即同步</span></ui-split-button>
@@ -131,6 +143,8 @@ export function bindEvents() {
   const refreshSelected = document.getElementById("refresh-selected-projects");
   const syncSelected = document.getElementById("sync-selected-projects");
   const batchFeedback = document.getElementById("project-batch-feedback");
+  const stopBatch = batchFeedback.querySelector("[data-stop-batch]");
+  stopBatch.addEventListener("click", stopProjectBatch);
   const search = document.getElementById("search-projects");
   const tagFilter = document.getElementById("filter-project-tags");
   const cardView = document.getElementById("project-card-view");
@@ -139,7 +153,7 @@ export function bindEvents() {
   grid.dataset.cardView = cardView.value;
   cardView.addEventListener("change", () => {
     grid.dataset.cardView = cardView.value;
-    config.set("projectCardView", cardView.value);
+    config.set("projectCardView", cardView.value, { immediate: true });
   });
   search.querySelector("input").setAttribute("aria-label", "搜索项目");
   const template = document.getElementById("project-card-template");
@@ -154,6 +168,8 @@ export function bindEvents() {
   let unlisten;
   let projectMenu;
   let deleteDialog;
+  let repairDialog;
+  let remotePathDialog = false;
   let tagChoices = "";
   selectProjects.querySelector("button").setAttribute("aria-controls", selectionActions.id);
 
@@ -232,17 +248,19 @@ export function bindEvents() {
 
   function updateBatchFeedback() {
     if (!projectBatch) return;
-    const { running, mode, total, pending, current, issues } = projectBatch;
+    const { running, mode, total, pending, current, issues, stopping } = projectBatch;
+    stopBatch.hidden = !running || mode !== "sync";
+    stopBatch.disabled = stopping;
     const label = mode === "refresh" ? "批量刷新状态" : "批量同步";
     batchFeedback.hidden = false;
     const summary = batchFeedback.querySelector("[data-batch-summary]");
     const details = batchFeedback.querySelector("[data-batch-details]");
     if (running) {
       details.hidden = true;
-      summary.textContent = `${label} · ${total - pending.size} / ${total}${current ? ` · 正在处理 ${current}` : ""}`;
+      summary.textContent = `${stopping ? "正在停止批量同步" : label} · ${total - pending.size} / ${total}${current ? ` · ${current}` : ""}`;
       return;
     }
-    summary.textContent = `${label}完成 · ${summarizeProjectBatch(projectBatch)}`;
+    summary.textContent = `${stopping ? "已停止批量同步" : `${label}完成`} · ${summarizeProjectBatch(projectBatch)}`;
     details.hidden = !issues.length;
     details.open = false;
     details.querySelector("ul").replaceChildren(...issues.map(({ name, text }) => {
@@ -270,6 +288,7 @@ export function bindEvents() {
       const field = (name) => card.querySelector(`[data-field="${name}"]`);
       const button = (action) => card.querySelector(`[data-action="${action}"]`);
       card.dataset.project = project.id;
+      drawSyncProgress(card.querySelector("[data-file-progress]"), project.id);
       paintProjectIcon(card.querySelector(".project-card__icon"), savedProjectIcon(project), project.id, imageCache);
       card.classList.toggle("is-pinned", project.pinned);
       field("name").textContent = project.name;
@@ -295,6 +314,7 @@ export function bindEvents() {
       const batchPending = isBatchPending(project.id);
       const active = project.running || busy.has(project.id) || batchPending;
       const missingDirectory = isLocalDirectoryMissing(project);
+      const missingRemote = isRemoteDirectoryMissing(project);
       button("open").title = missingDirectory ? "选择本地目录恢复方式" : "打开内置文件管理器";
       const split = button("sync");
       split.items = missingDirectory ? [] : project.endpoints.map((entry) => ({
@@ -302,12 +322,16 @@ export function bindEvents() {
         label: `${entry.name || protocolLabels[entry.kind]} · ${entry.address}`,
         icon: protocolIcons[entry.kind],
       }));
-      if (missingDirectory) {
+      if (missingDirectory || missingRemote) {
         split.classList.add("project-card__handle-missing");
         split.querySelector('[slot="icon"]').className = "ri-folder-warning-line";
-        field("primary-label").textContent = "处理";
+        field("primary-label").textContent = missingDirectory ? "处理" : "更换路径";
       }
-      split.addEventListener("activate", () => missingDirectory ? recoverLocalDirectory(project) : runProject(project));
+      split.addEventListener("activate", () => {
+        if (missingDirectory) recoverLocalDirectory(project);
+        else if (missingRemote) recoverRemoteDirectory(project);
+        else void runProject(project);
+      });
       split.addEventListener("select", ({ detail }) => runProject(project, { endpointId: detail.value }));
       const outcome = projectStatusOutcome(project, busy.get(project.id)
         ?? (batchPending ? "批量处理中…" : undefined));
@@ -317,7 +341,7 @@ export function bindEvents() {
       statusIcon.className = outcome.icon;
       statusIcon.dataset.tone = outcome.tone;
       field("status-label").textContent = outcome.label;
-      const schedule = project.intervalMinutes ? `每 ${project.intervalMinutes} 分钟` : "手动同步";
+      const schedule = project.autoSyncEnabled !== false && project.intervalMinutes ? `每 ${project.intervalMinutes} 分钟` : "手动同步";
       field("status").textContent = !active && project.lastAttempt
         ? `上次同步 · ${formatSyncDate(project.lastAttempt)} · ${schedule}`
         : schedule;
@@ -333,7 +357,7 @@ export function bindEvents() {
         const control = button(action);
         control.toggleAttribute("disabled", active);
       }
-      const group = project.fileStatus?.state === "needsAttention"
+      const group = project.fileStatus?.state === "needsAttention" || missingRemote
         ? attentionCards
         : project.pinned ? pinnedCards : recentCards;
       group.append(card);
@@ -391,20 +415,25 @@ export function bindEvents() {
     let report;
     let error;
     try {
-      report = await invoke("run_sync_project", { id, preview, endpointId, operation });
+      report = operation === "status"
+        ? await invoke("refresh_sync_project_status", { id })
+        : await invoke("run_sync_project", { id, preview, endpointId, operation });
     } catch (err) {
       error = String(err) || "同步失败";
     } finally {
       busy.delete(id);
     }
     const missingDirectory = error === missingDirectoryMessage;
-    if (!preview && !missingDirectory) notifySyncOutcome(project.name, report, !!error);
+    const missingRemote = isRemotePathError(error);
+    if (!preview && !missingDirectory && !missingRemote) notifySyncOutcome(project.name, report, !!error);
     if (grid.isConnected) {
       if (missingDirectory) {
         recoverLocalDirectory(project);
+      } else if (missingRemote) {
+        recoverRemoteDirectory(project, endpointId);
       } else if (showPreview) {
         openSyncReport(project, { preview, report, error, attempt, title: reportActions[operation]?.label });
-      } else if (!preview && report?.localMissing?.length) {
+      } else if (!preview && !report?.cancelled && report?.localMissing?.length) {
         offerMissingFiles(project, report);
       } else if (preview && error) {
         message(error);
@@ -416,8 +445,23 @@ export function bindEvents() {
     }
   }
 
+  function recoverRemoteDirectory(project, endpointId) {
+    if (remotePathDialog || !project.endpoints.length) return;
+    remotePathDialog = true;
+    replaceRemotePath(project, {
+      endpointId,
+      onClose() { remotePathDialog = false; },
+      onComplete() {
+        if (!grid.isConnected) return;
+        message("远端路径已更换。", false);
+        void refresh();
+      },
+    });
+  }
+
   function recoverLocalDirectory(project) {
     chooseLocalRecovery(project, {
+      replaceRemote() { recoverRemoteDirectory(project); },
       async redownload() {
         if (busy.has(project.id) || isBatchPending(project.id)) throw new Error("项目正在执行，请稍后重试");
         busy.set(project.id, "正在下载项目…");
@@ -476,6 +520,7 @@ export function bindEvents() {
 
   function confirmDelete(project, { missingDirectory = false } = {}) {
     if (deleteDialog || busy.has(project.id)) return;
+    let stopProgress;
     deleteDialog = openModal({
       title: `删除项目「${project.name}」？`,
       size: "sm",
@@ -485,14 +530,16 @@ export function bindEvents() {
           <div class="project-delete__path">本地目录 <strong></strong></div>
           ${missingDirectory ? "" : `<ui-checkbox label="同时清理本地文件"></ui-checkbox>
           <p class="project-delete__warning is-error" hidden>本地文件将被永久删除。项目目录及其 .gogosync 标识会保留。</p>`}
+          <div class="sync-file-progress" data-cleanup-progress hidden></div>
           <p class="is-error" role="alert" hidden></p>
         </div>`,
       footer: `
         <ui-button data-cancel variant="secondary">取消</ui-button>
         <ui-button data-confirm variant="danger"><span data-confirm-label>删除项目</span></ui-button>`,
-      onClose: () => { deleteDialog = undefined; },
+      onClose: () => { stopProgress?.(); deleteDialog = undefined; },
       onOpen: ({ root, bodyEl, footerEl, close }) => {
         bodyEl.querySelector("strong").textContent = project.localPath;
+        stopProgress = watchProjectProgress(bodyEl.querySelector("[data-cleanup-progress]"), project.id);
         const checkbox = bodyEl.querySelector("ui-checkbox");
         const warning = bodyEl.querySelector(".project-delete__warning");
         const error = bodyEl.querySelector("[role=alert]");
@@ -566,6 +613,38 @@ export function bindEvents() {
     trigger.setAttribute("aria-controls", menu.id);
   }
 
+  function confirmIndexRepair(project) {
+    if (repairDialog) return;
+    repairDialog = openModal({
+      title: "修复共享索引",
+      size: "sm",
+      body: "<p>为重新计算文件哈希，修复可能会通过网络读取远端所有文件的完整内容，并产生大量流量。读取的文件不会保存到本地项目目录。</p>",
+      footer: '<ui-button data-cancel>取消</ui-button><ui-button variant="primary" data-confirm>开始修复</ui-button>',
+      onOpen({ footerEl, close }) {
+        footerEl.querySelector("[data-cancel]").addEventListener("click", close);
+        footerEl.querySelector("[data-confirm]").addEventListener("click", () => {
+          close();
+          void runProject(project, { preview: true, operation: "repair" });
+        });
+      },
+      onClose() { repairDialog = undefined; },
+    });
+  }
+
+  function openFolderLocations(project) {
+    const complete = (text, warning) => {
+      if (!grid.isConnected) return;
+      message(warning || text, Boolean(warning));
+      void refresh();
+    };
+    manageProjectFolders(project, {
+      localMove: () => selectProjectDirectory({ project, onComplete: () => complete("本地文件夹位置已更新。") }),
+      localLink: () => selectProjectDirectory({ project, restoreProject: true, onComplete: () => complete("已重新关联本地文件夹。") }),
+      remoteMove: () => moveRemoteFolder(project, (warning) => complete("远端文件夹位置已更新。", warning)),
+      remoteLink: () => recoverRemoteDirectory(project),
+    });
+  }
+
   function openProjectMenu(button, project, position) {
     const disabled = project.running || busy.has(project.id) || isBatchPending(project.id);
     openActionMenu(button, [
@@ -578,12 +657,10 @@ export function bindEvents() {
       { divider: true },
       { label: "文件管理", icon: "ri-file-search-line", disabled, onClick: () => openFileBrowser(project) },
       { label: "打开本地文件夹", icon: "ri-folder-open-line", onClick: () => openLocalFolder(project) },
-      { label: "迁移本地文件夹", icon: "ri-folder-transfer-line", disabled, onClick: () => selectProjectDirectory({
-        project, onComplete: () => { if (grid.isConnected) { message("本地文件夹已迁移。", false); void refresh(); } },
-      }) },
+      { label: "管理文件夹位置", icon: "ri-folder-transfer-line", disabled, onClick: () => openFolderLocations(project) },
       { divider: true },
       { label: "日志", icon: "ri-file-list-3-line", onClick: () => openSyncHistory(project) },
-      ...(project.lastReport?.localMissing?.length ? [{
+      ...(!project.lastReport?.cancelled && project.lastReport?.localMissing?.length ? [{
         label: "处理缺失文件",
         icon: "ri-file-warning-line",
         disabled,
@@ -592,7 +669,9 @@ export function bindEvents() {
       ...Object.entries(reportActions).map(([operation, item]) => ({
         ...item,
         disabled,
-        onClick: () => runProject(project, { preview: true, operation }),
+        onClick: () => operation === "repair"
+          ? confirmIndexRepair(project)
+          : runProject(project, { preview: true, operation }),
       })),
       { divider: true },
       { label: "删除项目", icon: "ri-delete-bin-line", danger: true, disabled, onClick: () => confirmDelete(project) },
@@ -683,9 +762,10 @@ export function bindEvents() {
     if (isLocalDirectoryMissing(project) && ["open-folder", "refresh-status"].includes(action)) { recoverLocalDirectory(project); return; }
     if (action === "open-folder") { openLocalFolder(project); return; }
     if (action === "open") { openFileBrowser(project); return; }
-    if (action === "refresh-status") { runProject(project, { preview: true, showPreview: false }); return; }
+    if (action === "refresh-status") { runProject(project, { preview: true, operation: "status", showPreview: false }); return; }
     if (action === "more") openProjectMenu(button, project);
   });
+  const stopProgress = watchSyncProgress(grid);
   tauri().event.listen("sync-projects-changed", () => {
     if (!projectBatch?.running) void refresh();
   }).then((stop) => {
@@ -693,6 +773,7 @@ export function bindEvents() {
     else { unlisten = stop; refresh(); }
   }).catch((err) => { message(String(err)); refresh(); });
   return () => {
+    stopProgress();
     revision++;
     unlisten?.();
     projectBatchEvents.removeEventListener("start", onBatchStart);
@@ -700,5 +781,6 @@ export function bindEvents() {
     projectBatchEvents.removeEventListener("finish", onBatchFinish);
     if (projectMenu && UiContextMenu.current === projectMenu) UiContextMenu.close();
     deleteDialog?.close();
+    repairDialog?.close();
   };
 }

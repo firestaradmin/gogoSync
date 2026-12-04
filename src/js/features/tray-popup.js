@@ -2,9 +2,10 @@ import "my-tauri-ui-kit";
 import { initTrayPopup } from "my-tauri-ui-kit/src/utils/tray-popup.js";
 import { disableDefaultContextMenu } from "my-tauri-ui-kit/src/utils/webview-context-menu.js";
 import { normalizeSettings } from "../core/config.js";
-import { isLocalDirectoryMissing, projectStatusOutcome } from "./sync-status.js";
+import { isLocalDirectoryMissing, isRemoteDirectoryMissing, isRemotePathError, projectStatusOutcome } from "./sync-status.js";
 import { paintProjectIcon, savedProjectIcon } from "./project-icons.js";
 import { syncOutcome } from "./sync-outcome.js";
+import { drawSyncProgress, watchSyncProgress } from "./sync-progress.js";
 
 const panel = document.querySelector("ui-tray-popup");
 const list = panel.querySelector("[data-projects]");
@@ -13,6 +14,7 @@ const empty = panel.querySelector("[data-project-empty]");
 const template = document.getElementById("tray-project-template");
 const syncAll = panel.querySelector("[data-sync-all]");
 const refreshAll = panel.querySelector("[data-refresh-all]");
+const stopBatch = panel.querySelector("[data-stop-batch]");
 const search = panel.querySelector("[data-project-search]");
 const tagFilters = panel.querySelector("[data-project-tags]");
 const desktop = window.__TAURI__;
@@ -71,6 +73,7 @@ function draw() {
   const rows = visible.map((project) => {
     const row = template.content.firstElementChild.cloneNode(true);
     row.dataset.project = project.id;
+    drawSyncProgress(row.querySelector("[data-file-progress]"), project.id);
     const name = row.querySelector("[data-name]");
     name.textContent = project.name;
     name.title = project.name;
@@ -88,7 +91,8 @@ function draw() {
     const folder = row.querySelector('[data-project-action="open-folder"]');
     const missing = isLocalDirectoryMissing(project);
     refresh.title = `刷新 ${project.name} 的状态`;
-    sync.title = missing ? "请在主窗口处理本地目录缺失" : `立即同步 ${project.name}`;
+    sync.title = missing ? "请在主窗口处理本地目录缺失"
+      : isRemoteDirectoryMissing(project) ? "远端路径找不到时，可在主窗口更换路径" : `立即同步 ${project.name}`;
     folder.title = missing ? "本地目录缺失" : "在文件资源管理器中打开本地目录";
     const blocked = Boolean(working || project.running);
     refresh.toggleAttribute("disabled", blocked);
@@ -136,13 +140,19 @@ async function runProject(project, preview) {
   status.textContent = "";
   draw();
   try {
-    const report = await invoke("run_sync_project", { id: project.id, preview, endpointId: null });
-    const needsAction = report.conflicts || report.skipped || report.localMissing?.length;
-    const outcome = needsAction ? "有文件待处理，请打开主窗口"
-      : preview ? "状态已刷新" : syncOutcome(report).label;
-    status.textContent = `${project.name} · ${report.indexWarning || outcome}`;
+    if (preview) {
+      await invoke("refresh_sync_project_status", { id: project.id });
+      status.textContent = `${project.name} · 状态已刷新`;
+    } else {
+      const report = await invoke("run_sync_project", { id: project.id, preview: false, endpointId: null });
+      const needsAction = !report.cancelled && (report.conflicts || report.skipped || report.localMissing?.length);
+      const outcome = needsAction ? "有文件待处理，请打开主窗口" : syncOutcome(report).label;
+      status.textContent = `${project.name} · ${report.indexWarning || outcome}`;
+    }
   } catch (error) {
-    status.textContent = `${project.name} · ${error}`;
+    status.textContent = isRemotePathError(String(error))
+      ? `${project.name} · 远端路径找不到，请打开主窗口更换路径。`
+      : `${project.name} · ${error}`;
   } finally {
     localWork.delete(project.id);
     await refreshProjects();
@@ -169,7 +179,9 @@ async function init() {
     draw();
   });
   if (desktop?.event) {
+    watchSyncProgress(list);
     syncAll.addEventListener("click", () => send("tray-sync-all-requested"));
+    stopBatch.addEventListener("click", () => send("tray-popup-stop-batch"));
     refreshAll.addEventListener("click", () => send("tray-popup-refresh-all"));
     list.addEventListener("click", (event) => {
       const button = event.target.closest("[data-project-action]");
@@ -187,6 +199,8 @@ async function init() {
       desktop.event.listen("tray-popup-batch-state", ({ payload }) => {
         const wasRunning = queuedProjects.size > 0;
         queuedProjects = new Set(payload.pending);
+        stopBatch.hidden = !payload.canStop;
+        stopBatch.disabled = Boolean(payload.stopping);
         if (payload.status) status.textContent = payload.status;
         if (wasRunning && !queuedProjects.size) void refreshProjects();
         else draw();

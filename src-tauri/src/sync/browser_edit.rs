@@ -68,20 +68,26 @@ fn check_tree(path: &Path) -> Result<bool> {
 }
 
 pub(super) fn check_contents(path: &Path) -> Result<()> {
-    if check_tree(path)? {
-        for entry in fs::read_dir(path)? {
-            check_contents(&entry?.path())?;
-        }
-    }
-    Ok(())
+    count_contents(path).map(|_| ())
 }
 
-fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+fn count_contents(path: &Path) -> Result<usize> {
+    let mut count = 1;
+    if check_tree(path)? {
+        for entry in fs::read_dir(path)? {
+            count += count_contents(&entry?.path())?;
+        }
+    }
+    Ok(count)
+}
+
+fn copy_tree(source: &Path, target: &Path, on_entry: &mut impl FnMut(&Path)) -> Result<()> {
+    on_entry(source);
     if check_tree(source)? {
         fs::create_dir(target)?;
         for entry in fs::read_dir(source)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &target.join(entry.file_name()), on_entry)?;
         }
     } else {
         fs::copy(source, target)?;
@@ -108,7 +114,7 @@ fn file_versions(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, Opti
 }
 
 #[cfg(windows)]
-fn move_new(source: &Path, target: &Path) -> Result<()> {
+pub(super) fn move_new(source: &Path, target: &Path) -> Result<()> {
     use windows::Win32::Storage::FileSystem::MoveFileW;
     let source = super::browser_drag::wide(source);
     let target = super::browser_drag::wide(target);
@@ -122,7 +128,7 @@ fn move_new(source: &Path, target: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn move_new(source: &Path, target: &Path) -> Result<()> {
+pub(super) fn move_new(source: &Path, target: &Path) -> Result<()> {
     require_new(target)?;
     Ok(fs::rename(source, target)?)
 }
@@ -153,7 +159,7 @@ fn same_volume(source: &Path, target: &Path) -> bool {
     }
 }
 
-fn transfer(sources: &[PathBuf], directory: &Path, mode: TransferMode) -> Result<()> {
+fn transfer(sources: &[PathBuf], directory: &Path, mode: TransferMode, mut progress: Option<&mut progress::Progress>) -> Result<()> {
     let mut jobs = Vec::with_capacity(sources.len());
     let mut destinations = HashSet::new();
     let copy = match mode {
@@ -162,7 +168,7 @@ fn transfer(sources: &[PathBuf], directory: &Path, mode: TransferMode) -> Result
         TransferMode::Move => false,
     };
     for source in sources {
-        check_contents(source)?;
+        let count = count_contents(source)?;
         if directory.starts_with(source) {
             bail!("不能把文件夹放进自身或其子目录");
         }
@@ -205,18 +211,37 @@ fn transfer(sources: &[PathBuf], directory: &Path, mode: TransferMode) -> Result
         if !destinations.insert(target.to_string_lossy().to_lowercase()) {
             bail!("有多项文件使用相同名称");
         }
-        jobs.push((source, target));
+        let copying = copy || !same_volume(source, directory);
+        jobs.push((source, target, copying, if copying { count } else { 1 }));
     }
-    for (source, target) in jobs {
+    let total = jobs.iter().map(|(_, _, _, count)| *count).sum();
+    let mut checked = 0;
+    for (source, target, copying, expected) in jobs {
+        let completed = checked;
+        if let Some(progress) = progress.as_deref_mut() {
+            progress.phase(if copy { "copying" } else { "moving" }, checked, total, 0);
+            progress.detail(&source.to_string_lossy());
+        }
         let result = (|| -> Result<()> {
-            if !copy && same_volume(source, directory) {
+            if !copying {
                 return move_new(source, &target);
             }
             let staging = tempfile::Builder::new()
                 .prefix(".gogosync-tmp-copy-")
                 .tempdir_in(directory)?;
             let item = staging.path().join("item");
-            copy_tree(source, &item)?;
+            copy_tree(source, &item, &mut |path| {
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress.phase(if copy { "copying" } else { "moving" }, checked.min(total), total, 0);
+                    progress.detail(&path.to_string_lossy());
+                }
+                checked += 1;
+            })?;
+            if !copy {
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress.stage("checkingCopy");
+                }
+            }
             if !copy && file_versions(source)? != file_versions(&item)? {
                 bail!("源文件在复制期间已变化，请重试移动");
             }
@@ -228,6 +253,7 @@ fn transfer(sources: &[PathBuf], directory: &Path, mode: TransferMode) -> Result
             Ok(())
         })();
         result.with_context(|| format!("无法处理 {}，此前已完成的项目保留", source.display()))?;
+        checked = completed + expected;
     }
     Ok(())
 }
@@ -241,7 +267,7 @@ fn remove(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply(root: &folder::Folder, edit: Edit) -> Result<()> {
+fn apply(root: &folder::Folder, edit: Edit, mut progress: Option<&mut progress::Progress>) -> Result<()> {
     use project_browser::resolve;
     match edit {
         Edit::Create { directory, name } => {
@@ -269,6 +295,7 @@ fn apply(root: &folder::Folder, edit: Edit) -> Result<()> {
                 } else {
                     TransferMode::Move
                 },
+                progress,
             )?;
         }
         Edit::Import {
@@ -291,14 +318,19 @@ fn apply(root: &folder::Folder, edit: Edit) -> Result<()> {
                     Ok(path)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            transfer(&paths, &directory, mode)?;
+            transfer(&paths, &directory, mode, progress)?;
         }
         Edit::Delete { sources: paths } => {
             let paths = sources(root, &paths)?;
             for path in &paths {
                 check_contents(path)?;
             }
-            for path in paths {
+            let total = paths.len();
+            for (checked, path) in paths.into_iter().enumerate() {
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress.phase("deleting", checked, total, 0);
+                    progress.detail(&path.to_string_lossy());
+                }
                 remove(&path)?;
             }
         }
@@ -312,7 +344,13 @@ pub async fn edit_sync_project_files(app: AppHandle, id: String, edit: Edit) -> 
         let store = app.state::<SyncStore>();
         let guard = store.claim(&id)?;
         let project = SyncStore::get(&store.connect()?, &id)?;
-        let result = apply(&verified_local(&project)?.0, edit);
+        let has_progress = !matches!(&edit, Edit::Create { .. });
+        let local = verified_local(&project)?.0;
+        let result = if has_progress {
+            operation_progress(&app, &id, "preparing", None, |progress| apply(&local, edit, Some(progress)))
+        } else {
+            apply(&local, edit, None)
+        };
         store.clear_file_check(&id);
         drop(guard);
         notify(&app);
@@ -328,6 +366,7 @@ fn edits_and_transfers_without_overwriting_or_leaving_the_project() -> Result<()
     let project = temp.path().join("project");
     fs::create_dir(&project)?;
     let root = engine::local_path(project.to_str().unwrap())?;
+    let apply = |root: &folder::Folder, edit| apply(root, edit, None);
     assert!(apply(
         &root,
         Edit::Create {

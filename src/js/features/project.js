@@ -14,11 +14,11 @@ const protocolIcons = new Map([
 ]);
 
 const names = ["name", "localPath", "intervalMinutes"];
+const defaultSyncInterval = 10;
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
 const refreshModes = [
   { value: "off", label: "不参与", description: "跳过项目同步设置中配置的自动刷新，仍可手动刷新。" },
-  { value: "light", label: "轻度刷新", description: "检查目录、文件属性和共享索引，不读取文件内容。" },
-  { value: "heavy", label: "重度刷新", description: "核对文件内容，优先使用已有哈希，必要时读取远端文件。" },
+  { value: "light", label: "参与", description: "按项目同步设置自动检查目录、文件属性和共享索引。" },
 ];
 
 function backButton(id) {
@@ -35,12 +35,9 @@ export function render({ project, importExisting } = {}) {
       <div class="sync-project-form__scroll">
         <div class="sync-project-form__fields">
           ${importExisting ? '<p class="sync-project-form__intro">选择本地目录并填写已有远端项目的入口。保存时会验证远端项目标识。</p>' : ""}
-          <div class="sync-project-form__row sync-project-form__identity">
-            <div class="sync-project-form__project-name">
-              <ui-button class="sync-project-form__icon-button" variant="ghost" title="设置项目图标"><span class="project-icon sync-project-form__icon" aria-hidden="true"></span></ui-button>
-              <label>项目名称<ui-input name="name" placeholder="例如 工作资料"></ui-input></label>
-            </div>
-            <label for="project-sync-interval" title="填 0 时仅手动同步。">自动同步间隔（分钟）<ui-stepper name="intervalMinutes" min="0" max="1440" step="10" value="0"></ui-stepper></label>
+          <div class="sync-project-form__project-name">
+            <ui-button class="sync-project-form__icon-button" variant="ghost" title="设置项目图标"><span class="project-icon sync-project-form__icon" aria-hidden="true"></span></ui-button>
+            <label>项目名称<ui-input name="name" placeholder="例如 工作资料"></ui-input></label>
           </div>
           <div class="sync-project-form__local-folder">
             <label>本地目录<ui-input name="localPath" placeholder="选择此电脑上的目录"></ui-input></label>
@@ -68,13 +65,26 @@ export function render({ project, importExisting } = {}) {
           <ui-panel class="sync-project-form__ignore" heading="忽略规则" desc="项目根目录的 .ggsignore 会随项目同步。匹配的文件和目录会被跳过。">
             ${project ? `<ui-button id="edit-project-ignore" variant="secondary"><i slot="icon" class="ri-file-settings-line" aria-hidden="true"></i>编辑忽略规则</ui-button>` : "<small>保存项目后即可编辑忽略规则。</small>"}
           </ui-panel>
-          <section class="sync-project-form__refresh" aria-labelledby="project-refresh-title">
-            <div class="sync-project-form__refresh-copy">
-              <h3 id="project-refresh-title">自动刷新同步状态</h3>
-              <p id="project-refresh-description" aria-live="polite"></p>
-            </div>
-            <ui-segmented-control id="project-refresh-mode" aria-label="自动刷新同步状态"></ui-segmented-control>
-          </section>
+          <div class="sync-project-form__automation">
+            <section aria-labelledby="project-refresh-title">
+              <div class="sync-project-form__automation-copy">
+                <h3 id="project-refresh-title">自动刷新同步状态</h3>
+                <p id="project-refresh-description" aria-live="polite"></p>
+              </div>
+              <ui-segmented-control id="project-refresh-mode" aria-label="自动刷新同步状态"></ui-segmented-control>
+            </section>
+            <section aria-labelledby="project-auto-sync-title">
+              <div class="sync-project-form__automation-copy">
+                <h3 id="project-auto-sync-title">自动同步</h3>
+                <p>按设定的间隔同步本地与远端文件。</p>
+              </div>
+              <div class="sync-project-form__schedule">
+                <label for="project-sync-interval">间隔（分钟）</label>
+                <ui-stepper name="intervalMinutes" min="1" max="1440" step="10" value="${defaultSyncInterval}" disabled></ui-stepper>
+                <ui-switch id="project-auto-sync"></ui-switch>
+              </div>
+            </section>
+          </div>
           <section class="project-endpoints" aria-labelledby="project-endpoints-title">
             <header class="project-endpoints__header">
               <div>
@@ -246,14 +256,21 @@ export function bindEvents({ project, importExisting = false } = {}) {
   const refreshMode = form.querySelector("#project-refresh-mode");
   const refreshDescription = form.querySelector("#project-refresh-description");
   refreshMode.options = refreshModes;
-  refreshMode.value = project?.autoRefreshMode ?? (project?.autoRefreshStatus === false ? "off" : "light");
+  const savedRefreshMode = project?.autoRefreshMode ?? (project?.autoRefreshStatus === false ? "off" : "light");
+  refreshMode.value = savedRefreshMode === "off" ? "off" : "light";
   const updateRefreshDescription = () => {
     refreshDescription.textContent = refreshModes.find(({ value }) => value === refreshMode.value)?.description ?? "";
   };
   refreshMode.addEventListener("change", updateRefreshDescription);
   updateRefreshDescription();
   const field = (name) => form.querySelector(`:is(ui-input, ui-stepper)[name="${name}"]`);
-  field("intervalMinutes").querySelector("input").id = "project-sync-interval";
+  const interval = field("intervalMinutes");
+  interval.querySelector("input").id = "project-sync-interval";
+  const autoSync = form.querySelector("#project-auto-sync");
+  const autoSyncInput = autoSync.querySelector("input");
+  autoSyncInput.setAttribute("role", "switch");
+  autoSyncInput.setAttribute("aria-labelledby", "project-auto-sync-title");
+  autoSyncInput.setAttribute("aria-controls", "project-sync-interval");
   const list = form.querySelector(".project-endpoints__list");
   const addButton = form.querySelector("#add-project-endpoint");
   const saveButton = form.querySelector("#save-sync-project");
@@ -266,6 +283,11 @@ export function bindEvents({ project, importExisting = false } = {}) {
   for (const name of names) {
     if (project?.[name] != null) field(name).value = String(project[name]);
   }
+  autoSync.checked = project?.autoSyncEnabled !== false && Number(project?.intervalMinutes) > 0;
+  if (!(Number(interval.value) > 0)) interval.value = String(defaultSyncInterval);
+  const updateSchedule = () => { interval.disabled = !autoSync.checked; };
+  autoSync.addEventListener("change", (event) => { if (event.target === autoSync) updateSchedule(); });
+  updateSchedule();
 
   function updateOrder() {
     for (const row of list.children) {
@@ -431,6 +453,7 @@ export function bindEvents({ project, importExisting = false } = {}) {
     if (iconChoice) input.icon = { kind: iconChoice.kind, value: iconChoice.value };
     if (iconChoice?.kind === "remix") input.iconColor = iconChoice.color;
     input.autoRefreshMode = refreshMode.value;
+    input.autoSyncEnabled = autoSync.checked;
     input.endpoints = [...list.children].map(readEndpoint);
     return input;
   }
@@ -478,11 +501,13 @@ export function bindEvents({ project, importExisting = false } = {}) {
     const input = readForm();
     const submittedSnapshot = snapshot(input);
     input.intervalMinutes = Number(input.intervalMinutes);
-    if (!Number.isInteger(input.intervalMinutes) || input.intervalMinutes < 0 || input.intervalMinutes > 1440) {
-      showStatus(status, "请输入 0 到 1440 之间的整数分钟。", true);
-      field("intervalMinutes").focus();
+    const validInterval = Number.isInteger(input.intervalMinutes) && input.intervalMinutes >= 1 && input.intervalMinutes <= 1440;
+    if (input.autoSyncEnabled && !validInterval) {
+      showStatus(status, "请输入 1 到 1440 之间的整数分钟。", true);
+      interval.focus();
       return;
     }
+    if (!validInterval) input.intervalMinutes = defaultSyncInterval;
     if (!input.endpoints.length) {
       showStatus(status, "请添加至少一个远端路径。", true);
       addButton.focus();

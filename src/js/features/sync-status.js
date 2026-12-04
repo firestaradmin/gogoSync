@@ -43,10 +43,21 @@ export function initSyncStatusRefresh() {
   void poll("startup");
 }
 
-const pending = { label: "待确认", icon: "ri-question-line", tone: "info", action: "文件状态尚未确认，也可以直接点击「立即同步」。" };
+const pending = { label: "未检查", icon: "ri-question-line", tone: "info", action: "可刷新状态，也可直接点击「立即同步」。" };
 const changed = { label: "发现变更", icon: "ri-arrow-left-right-line", tone: "info" };
 const failed = { label: "操作失败", icon: "ri-error-warning-line", tone: "error" };
+const noDifference = { label: "未发现差异", icon: "ri-search-line", tone: "info", action: "目录检查未发现差异。如需核对文件内容，可使用「完整校验」。" };
 export const missingDirectoryMessage = "找不到本地项目目录";
+const missingRemoteDirectoryMessage = "找不到远端项目目录";
+
+export function isRemotePathError(error) {
+  return error === missingRemoteDirectoryMessage || error?.startsWith(`${missingRemoteDirectoryMessage}\n`);
+}
+
+export function isRemoteDirectoryMissing(project) {
+  return project.fileStatus?.state === "remoteDirectoryMissing"
+    || (!project.fileStatus && isRemotePathError(project.lastError));
+}
 
 export function isLocalDirectoryMissing(project) {
   return project.fileStatus?.state === "localDirectoryMissing"
@@ -55,12 +66,15 @@ export function isLocalDirectoryMissing(project) {
 
 const checks = new Map(Object.entries({
   equal: { label: "两端文件一致", icon: "ri-checkbox-circle-line", tone: "success", action: "目前无需同步。" },
+  unchanged: noDifference,
+  unverified: noDifference,
   localChanged: { ...changed, icon: "ri-arrow-up-line", action: "本地有变更。点击「立即同步」处理。" },
   remoteChanged: { ...changed, icon: "ri-arrow-down-line", action: "远端有变更。点击「立即同步」处理。" },
   bothChanged: { ...changed, action: "两端都有变更。点击「立即同步」处理。" },
   different: { ...changed, action: "两端文件有差异。点击「立即同步」处理。" },
-  needsAttention: { label: "有文件待处理", icon: "ri-alert-line", tone: "warning", action: "发现冲突或缺失文件。可在「更多操作 → 同步预览」查看明细。" },
+  needsAttention: { label: "有文件待处理", icon: "ri-alert-line", tone: "warning", action: "发现冲突或缺失文件。可在「更多操作 → 日志」查看同步记录，或用「完整校验」查看当前差异。" },
   failed: { ...failed, action: "状态检查失败。点击状态重试。" },
+  syncStopped: { label: "同步已停止", icon: "ri-stop-circle-line", tone: "info", action: "点击「立即同步」继续处理剩余文件。" },
   syncFailed: { ...failed, action: "同步失败。查看日志，或点击「立即同步」重试。" },
 }));
 
@@ -76,5 +90,9 @@ export function projectStatusOutcome(project, busyLabel) {
   if (isLocalDirectoryMissing(project)) {
     return { label: "本地目录缺失", icon: "ri-folder-warning-line", tone: "warning", action: "点击选择恢复方式。" };
   }
-  return checks.get(project.fileStatus?.state) ?? pending;
+  if (isRemoteDirectoryMissing(project)) {
+    return { label: "远端路径找不到", icon: "ri-folder-warning-line", tone: "warning", action: "目录已移动或改名时，可以更换远端路径。" };
+  }
+  const state = project.fileStatus?.state ?? (project.lastReport?.cancelled ? "syncStopped" : null);
+  return checks.get(state) ?? pending;
 }
