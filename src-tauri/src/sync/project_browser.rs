@@ -30,7 +30,9 @@ pub enum Preview {
 }
 
 pub(super) fn visible_name(name: &str) -> bool {
-    !engine::is_internal(name) && engine::validate_segment(name).is_ok()
+    !name.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".git")
+        && !engine::is_internal(name)
+        && engine::validate_segment(name).is_ok()
 }
 
 pub(super) fn resolve(root: &folder::Folder, segments: &[String]) -> Result<PathBuf> {
@@ -49,7 +51,7 @@ pub(super) fn resolve(root: &folder::Folder, segments: &[String]) -> Result<Path
     Ok(resolved)
 }
 
-fn list(root: &folder::Folder, segments: &[String]) -> Result<Vec<BrowseEntry>> {
+pub(super) fn list(root: &folder::Folder, segments: &[String]) -> Result<Vec<BrowseEntry>> {
     let directory = resolve(root, segments)?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(directory).context("无法读取目录")? {
@@ -95,7 +97,7 @@ fn image_mime(extension: &str) -> Option<&'static str> {
     })
 }
 
-fn preview(root: &folder::Folder, segments: &[String]) -> Result<Preview> {
+pub(super) fn preview(root: &folder::Folder, segments: &[String]) -> Result<Preview> {
     let path = resolve(root, segments)?;
     if !fs::metadata(&path)?.is_file() {
         bail!("请选择普通文件");

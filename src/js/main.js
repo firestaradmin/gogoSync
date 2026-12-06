@@ -19,6 +19,7 @@ import { initNavigation } from "./core/navigation.js";
 import * as homeView from "./features/home.js";
 import * as projectView from "./features/project.js";
 import * as fileBrowser from "./features/file-browser.js";
+import * as gitProjects from "./features/git-projects.js";
 import * as controlsView from "./features/controls.js";
 import * as cardsView from "./features/cards.js";
 import * as syncSettingsView from "./features/sync-settings.js";
@@ -74,6 +75,25 @@ function registerRoutes() {
     render: () => homeView.render(pinnedProjects),
     titlebarActions: () => homeView.titlebarActions(pinnedProjects),
     bindEvents: () => homeView.bindEvents(pinnedProjects),
+  });
+
+  registerRoute({
+    path: "git-projects",
+    title: "Git 仓库管理",
+    navGroup: "GIT",
+    icon: "ri-git-repository-line",
+    render: gitProjects.render,
+    bindEvents: gitProjects.bindEvents,
+    titlebarActions: gitProjects.titlebarActions,
+  });
+  registerRoute({
+    path: "git-repository",
+    title: "Git 仓库",
+    showInNav: false,
+    navParent: "git-projects",
+    windowTitle: ({ repo }) => repo.name,
+    render: gitProjects.renderRepository,
+    bindEvents: gitProjects.bindRepository,
   });
 
   if (import.meta.env.DEV) {

@@ -97,14 +97,15 @@ function fileSize(size) {
   return `${byteFormat.format(size)} ${units[unit]}`;
 }
 
-export function bindEvents({ project } = {}) {
-  const home = document.getElementById("back-from-file-browser");
-  const explorer = document.getElementById("open-file-browser-directory");
+export function bindEvents({ project, embedded = false, scope = document, invoke = window.__TAURI__?.core?.invoke } = {}) {
+  const home = scope.querySelector("#back-from-file-browser");
+  const explorer = scope.querySelector("#open-file-browser-directory");
   home.querySelector("button").setAttribute("aria-label", "返回项目列表");
   explorer.querySelector("button").setAttribute("aria-label", "在文件资源管理器中打开");
-  home.focus();
+  home.hidden = embedded;
+  if (!embedded) home.focus();
   home.addEventListener("click", () => navigate("home"));
-  const page = document.querySelector(".file-browser");
+  const page = scope.querySelector(".file-browser");
   const stopResize = bindPaneWidths(page);
   const find = (name) => page.querySelector(`[data-${name}]`);
   const crumbs = page.querySelector(".file-browser__crumbs");
@@ -117,7 +118,6 @@ export function bindEvents({ project } = {}) {
   const entries = find("entries");
   const listMessage = find("list-message");
   const preview = find("preview");
-  const invoke = window.__TAURI__?.core?.invoke;
   const location = new Map();
   let path = [];
   let listing = [];

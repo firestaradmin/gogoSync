@@ -114,7 +114,7 @@ fn with_shell_data(
 }
 
 #[cfg(windows)]
-fn drag(window: &tauri::WebviewWindow, paths: &[PathBuf]) -> Result<()> {
+pub(super) fn drag(window: &tauri::WebviewWindow, paths: &[PathBuf]) -> Result<()> {
     use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_MOVE};
     use windows::Win32::UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},

@@ -267,7 +267,7 @@ fn remove(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply(root: &folder::Folder, edit: Edit, mut progress: Option<&mut progress::Progress>) -> Result<()> {
+pub(super) fn apply(root: &folder::Folder, edit: Edit, mut progress: Option<&mut progress::Progress>) -> Result<()> {
     use project_browser::resolve;
     match edit {
         Edit::Create { directory, name } => {

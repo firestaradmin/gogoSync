@@ -1,4 +1,5 @@
 mod sync;
+use sync::git_projects;
 #[cfg(desktop)]
 #[path = "../../my-tauri-ui-kit/templates/window-tray/tray.rs"]
 mod tray;
@@ -235,6 +236,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            git_projects::list_git_projects,
+            git_projects::add_git_project,
+            git_projects::manage_git_project,
+            git_projects::read_git_project,
+            git_projects::git_project_file,
+            git_projects::edit_git_project_files,
+            git_projects::drag_git_project_files,
             is_debug_build,
             config_backup::get_backup_settings,
             config_backup::save_backup_settings,

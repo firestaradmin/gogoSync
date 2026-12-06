@@ -3,6 +3,7 @@ pub(crate) mod browser_drag;
 pub(crate) mod browser_edit;
 mod engine;
 mod folder;
+pub(crate) mod git_projects;
 mod history;
 mod index;
 mod progress;
