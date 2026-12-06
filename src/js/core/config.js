@@ -65,6 +65,7 @@ export const DEFAULT_SETTINGS = {
   syncStatusIntervalMinutes: 10,
   projectCardView: "full",
   windowCloseAction: null,
+  silentStartup: true,
   sidebarLayout: null,
   theme: "dark", // light | dark
   accent: "blue",
@@ -112,6 +113,7 @@ export function normalizeSettings(raw) {
     syncSounds: typeof input.syncSounds === "boolean" ? input.syncSounds : defaults.syncSounds,
     projectCardView: input.projectCardView === "mini" ? "mini" : defaults.projectCardView,
     windowCloseAction: ["background", "quit"].includes(input.windowCloseAction) ? input.windowCloseAction : null,
+    silentStartup: input.silentStartup !== false,
     syncStatusRefreshTriggers: refreshTriggers,
     syncStatusRefreshEnabled: typeof input.syncStatusRefreshEnabled === "boolean" ? input.syncStatusRefreshEnabled : refreshTriggers.length > 0,
     syncStatusIntervalMinutes: Math.round(numberInRange(

@@ -29,16 +29,18 @@ const reportActions = {
   },
 };
 
-export function titlebarActions() {
+export function titlebarActions({ pinnedOnly = false } = {}) {
   return `
     <div class="projects-titlebar">
       <ui-segmented-control id="project-card-view" aria-label="项目卡片显示方式"></ui-segmented-control>
+      ${pinnedOnly ? "" : `
       <ui-button id="project-entry-menu" variant="ghost" size="sm" title="添加或导入项目"><i slot="icon" class="ri-add-line" aria-hidden="true"></i><span class="projects-titlebar__label">添加项目</span><i class="ri-arrow-down-s-line" aria-hidden="true"></i></ui-button>
       <ui-button id="sync-all-projects" variant="ghost" size="sm" title="同步所有项目" disabled><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span class="projects-titlebar__label">同步所有项目</span></ui-button>
+      `}
     </div>`;
 }
 
-export function render() {
+export function render({ pinnedOnly = false } = {}) {
   return `
     <div class="projects-filters">
       <div id="filter-project-tags" class="projects-tag-filters" role="group" aria-label="按项目标签筛选" hidden></div>
@@ -47,7 +49,7 @@ export function render() {
         <ui-button id="select-projects" variant="ghost" size="sm" disabled><i slot="icon" class="ri-checkbox-multiple-line" aria-hidden="true"></i><span data-selection-label>多选</span></ui-button>
       </div>
       <div id="project-selection-actions" class="project-selection-actions" role="group" aria-label="选中项目的批量操作" hidden>
-        <ui-checkbox id="select-all-projects" label="全选" title="全选所有项目（含筛选隐藏的项目）"></ui-checkbox>
+        <ui-checkbox id="select-all-projects" label="全选" title="全选所有${pinnedOnly ? "置顶" : ""}项目（含筛选隐藏的项目）"></ui-checkbox>
         <span class="project-selection-count" data-selection-count role="status">已选 0 项</span>
         <ui-button id="refresh-selected-projects" variant="ghost" size="sm" disabled><i slot="icon" class="ri-file-search-line" aria-hidden="true"></i>刷新状态</ui-button>
         <ui-button id="sync-selected-projects" variant="primary" size="sm" disabled><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>立即同步</ui-button>
@@ -62,6 +64,11 @@ export function render() {
       <details data-batch-details hidden><summary>查看未完成项目</summary><ul></ul></details>
     </div>
     <div id="project-sections" class="projects-sections">
+      ${pinnedOnly ? `
+        <section aria-label="置顶项目">
+          <div id="pinned-projects" class="projects-grid"></div>
+        </section>
+      ` : `
       <section aria-labelledby="attention-projects-heading" hidden>
         <h3 id="attention-projects-heading" class="projects-section-heading"><i class="ri-alert-line" aria-hidden="true"></i>待处理项目</h3>
         <div id="attention-projects" class="projects-grid"></div>
@@ -74,6 +81,7 @@ export function render() {
         <h3 id="recent-projects-heading" class="projects-section-heading">最近同步的项目</h3>
         <div id="recent-projects" class="projects-grid"></div>
       </section>
+      `}
     </div>
     <template id="project-card-template">
       <ui-panel class="project-card">
@@ -128,7 +136,7 @@ function protocols(project) {
   return project.endpoints.length > 1 ? `首选 ${label} · ${project.endpoints.length} 条远端路径` : label;
 }
 
-export function bindEvents() {
+export function bindEvents({ pinnedOnly = false } = {}) {
   const grid = document.getElementById("project-sections");
   const attentionGrid = document.getElementById("attention-projects");
   const pinnedGrid = document.getElementById("pinned-projects");
@@ -227,7 +235,7 @@ export function bindEvents() {
     syncSelected.toggleAttribute("disabled", !count || running);
     const countLabel = `已选 ${count} 项`;
     if (selectionCount.textContent !== countLabel) selectionCount.textContent = countLabel;
-    syncAll.toggleAttribute("disabled", !total || running);
+    syncAll?.toggleAttribute("disabled", !total || running);
     grid.toggleAttribute("data-selecting", selecting);
     for (const card of grid.querySelectorAll("[data-project]")) {
       const checked = selectedProjects.has(card.dataset.project);
@@ -357,7 +365,7 @@ export function bindEvents() {
         const control = button(action);
         control.toggleAttribute("disabled", active);
       }
-      const group = project.fileStatus?.state === "needsAttention" || missingRemote
+      const group = pinnedOnly ? pinnedCards : project.fileStatus?.state === "needsAttention" || missingRemote
         ? attentionCards
         : project.pinned ? pinnedCards : recentCards;
       group.append(card);
@@ -365,11 +373,14 @@ export function bindEvents() {
     if (!visible.length) {
       const empty = document.createElement("ui-panel");
       empty.className = "projects-empty";
-      empty.setAttribute("heading", projects.length ? "没有匹配的项目" : "暂无同步项目");
-      empty.setAttribute("desc", projects.length ? "可以更换搜索词或选择其他标签。" : "添加一个项目，连接此电脑上的文件夹和 NAS。");
-      recentCards.append(empty);
+      empty.setAttribute("heading", projects.length ? "没有匹配的项目" : pinnedOnly ? "暂无置顶项目" : "暂无同步项目");
+      empty.setAttribute("desc", projects.length
+        ? "可以更换搜索词或选择其他标签。"
+        : pinnedOnly ? "在主页的项目卡片中，打开「更多操作」即可置顶。" : "添加一个项目，连接此电脑上的文件夹和 NAS。");
+      (pinnedOnly ? pinnedCards : recentCards).append(empty);
     }
     for (const [sectionGrid, cards] of [[attentionGrid, attentionCards], [pinnedGrid, pinnedCards], [recentGrid, recentCards]]) {
+      if (!sectionGrid) continue;
       sectionGrid.parentElement.hidden = !cards.childElementCount;
       sectionGrid.replaceChildren(cards);
     }
@@ -394,7 +405,7 @@ export function bindEvents() {
     try {
       const updated = await invoke("list_sync_projects");
       if (request === revision && grid.isConnected) {
-        projects = updated;
+        projects = pinnedOnly ? updated.filter(({ pinned }) => pinned) : updated;
         const ids = new Set(projects.map(({ id }) => id));
         for (const id of selectedProjects) if (!ids.has(id)) selectedProjects.delete(id);
         updateTags();
@@ -687,14 +698,14 @@ export function bindEvents() {
   }
 
   if (!tauri()) {
-    entryMenu.setAttribute("disabled", "");
+    entryMenu?.setAttribute("disabled", "");
     message("请打开桌面应用来连接目录并运行同步。", false);
     draw();
     return;
   }
-  entryMenu.querySelector("button").setAttribute("aria-haspopup", "menu");
-  entryMenu.querySelector("button").setAttribute("aria-expanded", "false");
-  entryMenu.addEventListener("click", () => openActionMenu(entryMenu, [
+  entryMenu?.querySelector("button").setAttribute("aria-haspopup", "menu");
+  entryMenu?.querySelector("button").setAttribute("aria-expanded", "false");
+  entryMenu?.addEventListener("click", () => openActionMenu(entryMenu, [
     { label: "新建项目", icon: "ri-add-line", onClick: () => navigate("project") },
     { divider: true },
     { label: "导入远端项目", icon: "ri-download-cloud-line", onClick: () => navigate("project", { importExisting: true }) },
@@ -702,7 +713,7 @@ export function bindEvents() {
       onComplete: () => { if (grid.isConnected) { message("本地项目已恢复。", false); void refresh(); } },
     }) },
   ]));
-  syncAll.addEventListener("click", confirmSyncAll);
+  syncAll?.addEventListener("click", confirmSyncAll);
   selectProjects.addEventListener("click", () => {
     selecting = !selecting;
     if (!selecting) selectedProjects.clear();
@@ -733,11 +744,13 @@ export function bindEvents() {
     updateTagSelection();
     draw();
   });
-  void invoke("list_sync_tags").then((tags) => {
-    if (!grid.isConnected) return;
-    savedTags = tags;
-    updateTags();
-  }).catch((error) => console.error("[sync] 无法读取标签", error));
+  if (!pinnedOnly) {
+    void invoke("list_sync_tags").then((tags) => {
+      if (!grid.isConnected) return;
+      savedTags = tags;
+      updateTags();
+    }).catch((error) => console.error("[sync] 无法读取标签", error));
+  }
   grid.addEventListener("contextmenu", openTitleMenu);
   grid.addEventListener("keydown", (event) => {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openTitleMenu(event);

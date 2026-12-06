@@ -167,7 +167,10 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if cfg!(windows) && args.iter().skip(1).any(|arg| arg == startup::STARTUP_ARGUMENT) {
+                return;
+            }
             if let Err(error) = tray::reveal_main_window(app.clone()) {
                 eprintln!("[single-instance] {error}");
             }
@@ -207,10 +210,27 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             enable_window_snap(app.handle());
             #[cfg(desktop)]
-            if let Err(error) =
-                tray::setup(app.handle(), &[("tray-sync-all-requested", "同步所有项目")], Some("tray-popup.html"))
             {
-                eprintln!("[tray] 无法创建系统托盘：{error}");
+                let tray_ready = match tray::setup(
+                    app.handle(),
+                    &[("tray-sync-all-requested", "同步所有项目")],
+                    Some("tray-popup.html"),
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("[tray] 无法创建系统托盘：{error}");
+                        false
+                    }
+                };
+                if !tray_ready
+                    || !startup::should_start_silently(|| load_settings(app.handle().clone()))
+                {
+                    tray::reveal_main_window(app.handle().clone())?;
+                }
+            }
+            #[cfg(not(desktop))]
+            if let Some(window) = app.get_webview_window("main") {
+                window.show()?;
             }
             Ok(())
         })

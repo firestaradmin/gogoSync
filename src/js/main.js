@@ -40,7 +40,7 @@ const windowTray = createWindowTray({
 });
 
 const generalSettings = createGeneralSettings({
-  startup: true,
+  startup: { silentStartupConfig: config },
   sections: [windowTray.settings],
   description: "保存应用设置、同步项目配置和日志。",
   configBackup: createConfigBackup({
@@ -63,6 +63,17 @@ function registerRoutes() {
     render: homeView.render,
     titlebarActions: homeView.titlebarActions,
     bindEvents: homeView.bindEvents,
+  });
+
+  const pinnedProjects = { pinnedOnly: true };
+  registerRoute({
+    path: "pinned-projects",
+    title: "置顶项目",
+    navGroup: "同步管理",
+    icon: "ri-pushpin-line",
+    render: () => homeView.render(pinnedProjects),
+    titlebarActions: () => homeView.titlebarActions(pinnedProjects),
+    bindEvents: () => homeView.bindEvents(pinnedProjects),
   });
 
   if (import.meta.env.DEV) {

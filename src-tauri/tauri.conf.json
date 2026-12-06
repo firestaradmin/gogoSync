@@ -14,6 +14,7 @@
     "windows": [
       {
         "title": "gogoSync",
+        "visible": false,
         "width": 1300,
         "height": 768,
         "minWidth": 900,
