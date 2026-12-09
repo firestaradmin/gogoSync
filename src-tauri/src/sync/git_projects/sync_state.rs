@@ -1,0 +1,950 @@
+use super::{changes, current_branch, git, remotes, verify_remote, Action, Repository, EVENT};
+use crate::sync::{background, now, SyncStore, PROJECT_OPERATIONS};
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::Path, time::Duration};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Target {
+    remote: String,
+    branch: String,
+}
+
+impl Target {
+    fn reference(&self) -> String {
+        format!("refs/heads/{}", self.branch)
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Settings {
+    targets: BTreeMap<String, Target>,
+    auto_sync: bool,
+    scheduled_branch: Option<String>,
+    sync_minutes: u32,
+    auto_refresh: bool,
+    refresh_minutes: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            targets: BTreeMap::new(),
+            auto_sync: false,
+            scheduled_branch: None,
+            sync_minutes: 30,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProjectState {
+    pub(super) settings: Settings,
+    pinned: bool,
+    updated: u64,
+    status: Option<Status>,
+    running: bool,
+    checking: bool,
+    #[serde(skip)]
+    last_attempt: Option<u64>,
+    #[serde(skip)]
+    last_check: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum Phase {
+    Unchecked,
+    NoTarget,
+    Detached,
+    Unborn,
+    InProgress,
+    Dirty,
+    MissingBranch,
+    Equal,
+    Ahead,
+    Behind,
+    Diverged,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    phase: Phase,
+    branch: String,
+    head: Option<String>,
+    target: Option<Target>,
+    remote_head: Option<String>,
+    ahead: Option<u32>,
+    behind: Option<u32>,
+    changed: usize,
+    staged: usize,
+    checked_at: Option<u64>,
+    verified_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_error: Option<String>,
+    message: Option<String>,
+}
+
+impl Status {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Unchecked,
+            branch: String::new(),
+            head: None,
+            target: None,
+            remote_head: None,
+            ahead: None,
+            behind: None,
+            changed: 0,
+            staged: 0,
+            checked_at: None,
+            verified_at: None,
+            remote_error: None,
+            message: None,
+        }
+    }
+
+    fn fail(&mut self, error: anyhow::Error) {
+        self.phase = Phase::Failed;
+        self.message = Some(format!("{error:#}"));
+    }
+}
+
+fn row_state(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<ProjectState> {
+    let decode_error = |column, error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    };
+    Ok(ProjectState {
+        settings: row
+            .get::<_, Option<String>>(index)?
+            .map(|json| serde_json::from_str(&json).map_err(|error| decode_error(index, error)))
+            .transpose()?
+            .unwrap_or_default(),
+        pinned: row.get::<_, Option<bool>>(index + 1)?.unwrap_or_default(),
+        updated: row.get::<_, Option<u64>>(index + 2)?.unwrap_or_default(),
+        last_attempt: row.get(index + 3)?,
+        status: row
+            .get::<_, Option<String>>(index + 4)?
+            .map(|json| serde_json::from_str(&json).map_err(|error| decode_error(index + 4, error)))
+            .transpose()?,
+        last_check: row.get(index + 5)?,
+        ..ProjectState::default()
+    })
+}
+
+pub(super) fn read_state(db: &Connection, id: &str) -> Result<ProjectState> {
+    Ok(db.query_row(
+        "SELECT settings,pinned,updated,last_attempt,status,last_check FROM repository_state WHERE id=?1",
+        [id],
+        |row| row_state(row, 0),
+    ).optional()?.unwrap_or_default())
+}
+
+pub(super) fn list(app: &AppHandle, db: &Connection) -> Result<Vec<Repository>> {
+    let mut statement = db.prepare(
+        "SELECT r.id,r.name,r.path,s.settings,s.pinned,s.updated,s.last_attempt,s.status,s.last_check
+         FROM repositories r LEFT JOIN repository_state s ON r.id=s.id
+         ORDER BY s.pinned DESC, MAX(COALESCE(s.updated,0), COALESCE(s.last_attempt,0)) DESC, r.name COLLATE NOCASE, r.path",
+    )?;
+    let active = app.state::<SyncStore>();
+    let active = active
+        .active
+        .lock()
+        .map_err(|_| anyhow::anyhow!("项目状态不可用"))?;
+    let rows = statement.query_map([], |row| {
+        let id: String = row.get(0)?;
+        let mut state = row_state(row, 3)?;
+        state.running = active.contains_key(&id);
+        state.checking = matches!(active.get(&id), Some(crate::sync::ActiveRun::Status));
+        state.updated = state.updated.max(state.last_attempt.unwrap_or_default());
+        Ok(Repository {
+            id,
+            name: row.get(1)?,
+            local_path: row.get(2)?,
+            state,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn notify(app: &AppHandle) {
+    let _ = app.emit(EVENT, ());
+}
+
+pub(super) fn touch(db: &Connection, id: &str, status: Option<Status>) -> Result<()> {
+    db.execute(
+        "INSERT INTO repository_state(id,updated,status) VALUES(?1,?2,?3)
+         ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,status=excluded.status",
+        params![
+            id,
+            now(),
+            status
+                .map(|value| serde_json::to_string(&value))
+                .transpose()?
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_check(db: &Connection, id: &str, status: &Status, sync: bool) -> Result<()> {
+    db.execute(
+        "INSERT INTO repository_state(id,last_check,last_attempt,status) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(id) DO UPDATE SET last_check=excluded.last_check,
+         last_attempt=COALESCE(excluded.last_attempt,last_attempt),status=excluded.status",
+        params![id, now(), sync.then(now), serde_json::to_string(status)?],
+    )?;
+    Ok(())
+}
+
+fn configured_target(root: &Path, branch: &str, settings: &Settings) -> Result<Option<Target>> {
+    if let Some(target) = settings.targets.get(branch) {
+        return Ok(Some(target.clone()));
+    }
+    if branch.is_empty() {
+        return Ok(None);
+    }
+    // Read the branch config even when the tracking ref was pruned or has never been fetched.
+    let config = |key: &str| -> Result<String> {
+        Ok(super::run(
+            root,
+            &["config", "--get-all", &format!("branch.{branch}.{key}")],
+            true,
+        )?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+    };
+    let remote = config("remote")?;
+    let merge = config("merge")?;
+    Ok(merge
+        .strip_prefix("refs/heads/")
+        .filter(|name| {
+            !name.is_empty()
+                && !name.contains('\n')
+                && !remote.is_empty()
+                && remote != "."
+                && !remote.contains('\n')
+        })
+        .map(|name| Target {
+            remote,
+            branch: name.into(),
+        }))
+}
+
+pub(super) fn head(root: &Path) -> Option<String> {
+    git(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .ok()
+        .map(|value| value.trim().into())
+}
+
+fn operation_in_progress(root: &Path) -> Result<Option<&'static str>> {
+    let markers = [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase / am"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("sequencer", "cherry-pick / revert"),
+        ("BISECT_START", "bisect"),
+    ];
+    let mut args = vec!["rev-parse"];
+    for (path, _) in markers {
+        args.extend(["--git-path", path]);
+    }
+    let resolved = git(root, &args)?;
+    for (path, (_, operation)) in resolved.lines().zip(markers) {
+        if root.join(path).try_exists()? {
+            return Ok(Some(operation));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
+    let mut status = Status::new();
+    status.branch = current_branch(root)?;
+    status.head = head(root);
+    status.target = configured_target(root, &status.branch, settings)?;
+    let changes = changes(root)?;
+    status.changed = changes.len();
+    status.staged = changes
+        .iter()
+        .filter(|entry| !matches!(entry.index, ' ' | '?'))
+        .count();
+    if let Some(operation) = operation_in_progress(root)? {
+        status.phase = Phase::InProgress;
+        status.message = Some(format!("请在 Git 中完成或取消 {operation}，然后刷新。"));
+    } else if changes.iter().any(|entry| {
+        entry.index == 'U'
+            || entry.worktree == 'U'
+            || matches!((entry.index, entry.worktree), ('A', 'A') | ('D', 'D'))
+    }) {
+        status.phase = Phase::InProgress;
+        status.message = Some("请先在 Git 中解决冲突。".into());
+    } else if status.branch.is_empty() {
+        status.phase = Phase::Detached;
+    } else if status.target.is_none() {
+        status.phase = if status.changed > 0 {
+            Phase::Dirty
+        } else {
+            Phase::NoTarget
+        };
+    } else if status.head.is_none() {
+        status.phase = if status.changed > 0 {
+            Phase::Dirty
+        } else {
+            Phase::Unborn
+        };
+    } else if status.changed > 0 {
+        status.phase = Phase::Dirty;
+    }
+    Ok(status)
+}
+
+fn valid_hash(hash: &str) -> bool {
+    matches!(hash.len(), 40 | 64) && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn verified_tip(root: &Path, target: &Target) -> Result<Option<String>> {
+    verify_remote(root, &target.remote)?;
+    let reference = target.reference();
+    let remote = git(
+        root,
+        &["ls-remote", "--refs", "--", &target.remote, &reference],
+    )
+    .context("无法核对远端分支，请检查网络和 Git 凭据后重试")?;
+    let Some((hash, _)) = remote
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(_, name)| *name == reference)
+    else {
+        return Ok(None);
+    };
+    if !valid_hash(hash) {
+        bail!("远端返回了无效的提交 ID");
+    }
+    if git(root, &["cat-file", "-e", &format!("{hash}^{{commit}}")]).is_ok() {
+        return Ok(Some(hash.into()));
+    }
+    // Use a private, per-check ref so remote.fetch cannot update local branches.
+    let scratch = format!("refs/gogosync/check/{}", uuid::Uuid::new_v4());
+    let result = git(
+        root,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-prune",
+            "--no-prune-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "--",
+            &target.remote,
+            &format!("{reference}:{scratch}"),
+        ],
+    )
+    .and_then(|_| git(root, &["rev-parse", "--verify", &scratch]));
+    let cleanup = git(root, &["update-ref", "-d", &scratch]);
+    let actual = result?;
+    cleanup?;
+    Ok(Some(actual.trim().into()))
+}
+
+pub(super) fn fetch_tracking(root: &Path, remote: &str) -> Result<()> {
+    // Fetch all branches into the conventional tracking namespace, ignoring custom maps.
+    git(
+        root,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-prune",
+            "--no-prune-tags",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "--",
+            remote,
+            &format!("+refs/heads/*:refs/remotes/{remote}/*"),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn history_target(
+    root: &Path,
+    state: &ProjectState,
+) -> Result<Option<(String, String)>> {
+    let branch = current_branch(root)?;
+    let Some(target) = configured_target(root, &branch, &state.settings)? else {
+        return Ok(None);
+    };
+    let name = format!("{}/{}", target.remote, target.branch);
+    if let Some(saved) = state
+        .status
+        .as_ref()
+        .filter(|saved| saved.branch == branch && saved.target.as_ref() == Some(&target))
+    {
+        if let Some(hash) = &saved.remote_head {
+            if git(root, &["cat-file", "-e", &format!("{hash}^{{commit}}")]).is_ok() {
+                return Ok(Some((hash.clone(), name)));
+            }
+        } else if saved.phase == Phase::MissingBranch {
+            return Ok(None);
+        }
+    }
+    let tracking = if state.settings.targets.contains_key(&branch) {
+        format!("refs/remotes/{name}")
+    } else {
+        git(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(upstream)",
+                &format!("refs/heads/{branch}"),
+            ],
+        )?
+        .trim()
+        .to_owned()
+    };
+    Ok(git(
+        root,
+        &["rev-parse", "--verify", &format!("{tracking}^{{commit}}")],
+    )
+    .ok()
+    .map(|value| (value.trim().into(), name)))
+}
+
+fn check(root: &Path, settings: &Settings) -> Status {
+    let mut status = match local_status(root, settings) {
+        Ok(status) => status,
+        Err(error) => {
+            let mut status = Status::new();
+            status.checked_at = Some(now());
+            status.fail(error);
+            return status;
+        }
+    };
+    status.checked_at = Some(now());
+    if matches!(status.phase, Phase::InProgress | Phase::Detached) {
+        return status;
+    }
+    let Some(target) = &status.target else {
+        return status;
+    };
+    let result = (|| {
+        status.remote_head = verified_tip(root, target)?;
+        status.verified_at = Some(now());
+        match (&status.head, &status.remote_head) {
+            (_, None) => {
+                if let Some(head) = &status.head {
+                    status.ahead = Some(git(root, &["rev-list", "--count", head])?.trim().parse()?);
+                    status.behind = Some(0);
+                }
+                if status.phase != Phase::Dirty {
+                    status.phase = Phase::MissingBranch;
+                }
+            }
+            (None, Some(_)) => (),
+            (Some(head), Some(remote)) => {
+                let counts = git(
+                    root,
+                    &[
+                        "rev-list",
+                        "--left-right",
+                        "--count",
+                        &format!("{head}...{remote}"),
+                    ],
+                )?;
+                let (ahead, behind) = counts
+                    .trim_end()
+                    .split_once('\t')
+                    .context("无法读取 Git 提交数量")?;
+                let (ahead, behind) = (ahead.parse()?, behind.parse()?);
+                status.ahead = Some(ahead);
+                status.behind = Some(behind);
+                if status.phase != Phase::Dirty {
+                    status.phase = match (ahead, behind) {
+                        (0, 0) => Phase::Equal,
+                        (_, 0) => Phase::Ahead,
+                        (0, _) => Phase::Behind,
+                        _ => Phase::Diverged,
+                    };
+                    if ahead > 0
+                        && behind > 0
+                        && git(root, &["rev-parse", "--is-shallow-repository"])?.trim() == "true"
+                    {
+                        status.message =
+                            Some("浅克隆可能缺少共同历史。请补齐历史或在 Git 中处理分叉。".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if status.phase == Phase::Dirty {
+            status.remote_error = Some(format!("{error:#}"));
+        } else {
+            status.fail(error);
+        }
+    }
+    status
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    Sync,
+    Pull,
+    Push,
+    Publish,
+}
+
+fn synchronized(
+    root: &Path,
+    settings: &Settings,
+    mode: Mode,
+    expected: Option<&Expected>,
+) -> Status {
+    let mut checked = check(root, settings);
+    if let Some(expected) = expected {
+        if checked.branch != expected.branch
+            || expected
+                .target
+                .as_ref()
+                .is_some_and(|target| checked.target.as_ref() != Some(target))
+        {
+            checked.fail(anyhow::anyhow!("当前分支或同步目标已改变，请刷新后重试。"));
+            return checked;
+        }
+    }
+    let pull = checked.phase == Phase::Behind && matches!(mode, Mode::Sync | Mode::Pull);
+    let push = (checked.phase == Phase::Ahead && matches!(mode, Mode::Sync | Mode::Push))
+        || (checked.phase == Phase::MissingBranch
+            && checked.head.is_some()
+            && matches!(mode, Mode::Publish));
+    if !(pull || push) {
+        return checked;
+    }
+    let work = (|| {
+        let current = local_status(root, settings)?;
+        if current.branch != checked.branch
+            || current.head != checked.head
+            || current.target != checked.target
+            || current.phase == Phase::InProgress
+            || current.changed != 0
+        {
+            bail!("工作区或同步目标已改变，请刷新并重试。");
+        }
+        let target = checked.target.as_ref().context("请先设置同步目标。")?;
+        if pull {
+            let hash = checked.remote_head.as_deref().context("远端分支不可用")?;
+            git(
+                root,
+                &[
+                    "merge",
+                    "--ff-only",
+                    "--no-autostash",
+                    "--no-overwrite-ignore",
+                    "--",
+                    hash,
+                ],
+            )?;
+        } else {
+            let fetch_url = git(root, &["remote", "get-url", "--", &target.remote])?;
+            let push_urls = git(
+                root,
+                &["remote", "get-url", "--push", "--all", "--", &target.remote],
+            )?;
+            if push_urls.trim_end() != fetch_url.trim_end() {
+                bail!("此远端的推送地址与检查地址不同，请统一地址或在 Git 中手动推送。");
+            }
+            let mappings = super::run(
+                root,
+                &[
+                    "config",
+                    "--get-all",
+                    &format!("remote.{}.fetch", target.remote),
+                ],
+                true,
+            )?;
+            if mappings
+                .lines()
+                .filter_map(|mapping| mapping.split_once(':'))
+                .any(|(_, destination)| {
+                    !destination.is_empty() && !destination.starts_with("refs/remotes/")
+                })
+            {
+                bail!("此远端的跟踪规则会写入本地分支或其他引用，请在 Git 中调整 fetch 规则。");
+            }
+            let local = checked.head.as_deref().context("请先创建本地提交")?;
+            git(
+                root,
+                &[
+                    "push",
+                    "--no-mirror",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                    "--",
+                    &target.remote,
+                    &format!("{local}:{}", target.reference()),
+                ],
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = work {
+        checked.fail(error.context(if pull {
+            "快进拉取失败，可以重试"
+        } else {
+            "推送失败，本地提交已保留，可以重试"
+        }));
+        return checked;
+    }
+    check(root, settings)
+}
+
+fn with_previous(mut status: Status, previous: Option<Status>) -> Status {
+    if status.verified_at.is_none() {
+        if let Some(previous) =
+            previous.filter(|value| value.target == status.target && value.branch == status.branch)
+        {
+            status.verified_at = previous.verified_at;
+        }
+    }
+    status
+}
+
+fn due(last: Option<u64>, minutes: u32, time: u64) -> bool {
+    last.is_none_or(|last| time.saturating_sub(last) >= u64::from(minutes) * 60)
+}
+
+fn run_project(
+    app: &AppHandle,
+    id: &str,
+    mode: Option<Mode>,
+    scheduled: bool,
+    expected: Option<Expected>,
+) -> Result<Option<Status>> {
+    let store = app.state::<SyncStore>();
+    let Some(guard) = store.try_claim(id, mode.is_none())? else {
+        if scheduled {
+            return Ok(None);
+        }
+        bail!("项目正在执行，请稍后重试");
+    };
+    let db = super::database(app)?;
+    let state = read_state(&db, id)?;
+    if scheduled
+        && !match mode {
+            Some(_) => {
+                state.settings.auto_sync
+                    && due(state.last_attempt, state.settings.sync_minutes, now())
+            }
+            None => {
+                state.settings.auto_refresh
+                    && due(state.last_check, state.settings.refresh_minutes, now())
+            }
+        }
+    {
+        return Ok(None);
+    }
+    notify(app);
+    let result = (|| {
+        let status = match super::checked_root(app, id) {
+            Ok((_, root)) => {
+                let common = super::git_metadata(&root.0)?.lock_key();
+                let Some(_repository_guard) = store.try_claim(&common, mode.is_none())? else {
+                    if scheduled {
+                        return Ok(None);
+                    }
+                    bail!("同一 Git 仓库的另一工作区正在执行，请稍后重试。");
+                };
+                match mode {
+                    Some(mode) => {
+                        let expected = if scheduled {
+                            let branch = current_branch(&root.0)?;
+                            if state.settings.scheduled_branch.as_deref() != Some(&branch) {
+                                let status =
+                                    with_previous(check(&root.0, &state.settings), state.status);
+                                save_check(&db, id, &status, true)?;
+                                return Ok(Some(status));
+                            }
+                            Some(Expected {
+                                target: configured_target(&root.0, &branch, &state.settings)?,
+                                branch,
+                            })
+                        } else {
+                            expected
+                        };
+                        synchronized(&root.0, &state.settings, mode, expected.as_ref())
+                    }
+                    None => check(&root.0, &state.settings),
+                }
+            }
+            Err(error) => {
+                let mut status = Status::new();
+                status.checked_at = Some(now());
+                status.fail(error);
+                status
+            }
+        };
+        let status = with_previous(status, state.status);
+        save_check(&db, id, &status, mode.is_some())?;
+        Ok(Some(status))
+    })();
+    drop(guard);
+    notify(app);
+    result
+}
+
+#[tauri::command]
+pub async fn refresh_git_project(app: AppHandle, id: String) -> Result<Status, String> {
+    background(move || run_project(&app, &id, None, false, None)?.context("没有检查结果")).await
+}
+
+#[derive(Deserialize)]
+pub struct Expected {
+    branch: String,
+    target: Option<Target>,
+}
+
+#[tauri::command]
+pub async fn run_git_project_sync(
+    app: AppHandle,
+    id: String,
+    mode: Mode,
+    expected: Option<Expected>,
+) -> Result<Status, String> {
+    if matches!(mode, Mode::Publish) && expected.as_ref().is_none_or(|value| value.target.is_none())
+    {
+        return Err("请先确认要发布的分支。".into());
+    }
+    background(move || run_project(&app, &id, Some(mode), false, expected)?.context("没有同步结果"))
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Edit {
+    name: String,
+    branch: String,
+    target: Option<Target>,
+    auto_sync: bool,
+    scheduled_branch: Option<String>,
+    sync_minutes: u32,
+    auto_refresh: bool,
+    refresh_minutes: u32,
+}
+
+#[tauri::command]
+pub async fn edit_git_project(app: AppHandle, id: String, edit: Edit) -> Result<(), String> {
+    background(move || {
+        let store = app.state::<SyncStore>();
+        let guard = store.claim(&id)?;
+        let (_, root) = super::checked_root(&app, &id)?;
+        let name = edit.name.trim();
+        if name.is_empty() || !(1..=1440).contains(&edit.sync_minutes) || !(1..=1440).contains(&edit.refresh_minutes) {
+            bail!("请填写项目名称，间隔应在 1 到 1440 分钟之间。");
+        }
+        if current_branch(&root.0)? != edit.branch {
+            bail!("当前分支已改变，请重新打开编辑项目。");
+        }
+        let mut db = super::database(&app)?;
+        let tx = db.transaction()?;
+        let mut state = read_state(&tx, &id)?;
+        if let Some(target) = edit.target {
+            if edit.branch.is_empty() { bail!("请先检出本地分支。"); }
+            verify_remote(&root.0, &target.remote)?;
+            git(&root.0, &["check-ref-format", &target.reference()]).context("请输入有效的远端分支名称")?;
+            state.settings.targets.insert(edit.branch.clone(), target);
+        } else {
+            state.settings.targets.remove(&edit.branch);
+        }
+        state.settings.auto_sync = edit.auto_sync;
+        if edit.auto_sync {
+            let branch = edit.scheduled_branch.or_else(|| state.settings.scheduled_branch.clone())
+                .unwrap_or_else(|| edit.branch.clone());
+            if branch.is_empty() || (branch != edit.branch && state.settings.scheduled_branch.as_deref() != Some(&branch)) {
+                bail!("请先检出要定时同步的本地分支。");
+            }
+            state.settings.scheduled_branch = Some(branch);
+        }
+        state.settings.sync_minutes = edit.sync_minutes;
+        state.settings.auto_refresh = edit.auto_refresh;
+        state.settings.refresh_minutes = edit.refresh_minutes;
+        let status = local_status(&root.0, &state.settings)?;
+        tx.execute("UPDATE repositories SET name=?2 WHERE id=?1", params![id, name])?;
+        tx.execute(
+            "INSERT INTO repository_state(id,updated,settings,status) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,settings=excluded.settings,status=excluded.status",
+            params![id, now(), serde_json::to_string(&state.settings)?, serde_json::to_string(&status)?],
+        )?;
+        tx.commit()?;
+        drop(guard);
+        notify(&app);
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+pub async fn set_git_project_pinned(
+    app: AppHandle,
+    id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    background(move || {
+        super::database(&app)?.execute(
+            "INSERT INTO repository_state(id,pinned) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET pinned=excluded.pinned",
+            params![id, pinned],
+        )?;
+        notify(&app);
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) fn start_scheduler(app: AppHandle) -> Result<()> {
+    std::thread::Builder::new()
+        .name("gogosync-git-scheduler".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            let Ok(db) = super::database(&app) else {
+                continue;
+            };
+            let Ok(projects) = list(&app, &db) else {
+                continue;
+            };
+            for repo in projects {
+                if repo.state.running {
+                    continue;
+                }
+                let state = repo.state;
+                let mode = if state.settings.auto_sync
+                    && due(state.last_attempt, state.settings.sync_minutes, now())
+                {
+                    Some(Mode::Sync)
+                } else if state.settings.auto_refresh
+                    && due(state.last_check, state.settings.refresh_minutes, now())
+                {
+                    None
+                } else {
+                    continue;
+                };
+                let Ok(_operation) = PROJECT_OPERATIONS.try_read() else {
+                    break;
+                };
+                if let Err(error) = run_project(&app, &repo.id, mode, true, None) {
+                    eprintln!("[git] 定时任务失败：{error:#}");
+                }
+            }
+        })?;
+    Ok(())
+}
+
+pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::Value> {
+    let mut local = local_status(root, &state.settings)?;
+    if let Some(saved) = state.status.as_ref().filter(|saved| {
+        local.branch == saved.branch
+            && local.head == saved.head
+            && local.target == saved.target
+            && local.changed == saved.changed
+            && local.staged == saved.staged
+            && local.phase != Phase::InProgress
+    }) {
+        local = saved.clone();
+    }
+    Ok(serde_json::json!({
+        "branch": local.branch, "branches": super::branches(root)?, "remotes": remotes(root)?,
+        "status": local, "settings": state.settings,
+    }))
+}
+
+pub(super) fn after_mutation(root: &Path, db: &Connection, id: &str) -> Result<()> {
+    touch(
+        db,
+        id,
+        local_status(root, &read_state(db, id)?.settings).ok(),
+    )
+}
+
+pub(super) fn commit_and_sync(
+    root: &Path,
+    db: &Connection,
+    id: &str,
+    message: String,
+    expected_branch: String,
+    expected_head: Option<String>,
+    expected_index: String,
+) -> Result<Status> {
+    let state = read_state(db, id)?;
+    verify_commit(
+        root,
+        &state.settings,
+        &expected_branch,
+        expected_head.as_deref(),
+        &expected_index,
+    )?;
+    let expected = Expected {
+        target: configured_target(root, &expected_branch, &state.settings)?,
+        branch: expected_branch,
+    };
+    super::operation(root, Action::Commit { message })?;
+    let mut status = synchronized(root, &state.settings, Mode::Sync, Some(&expected));
+    let message = status.message.take();
+    status.message = Some(match message {
+        Some(message) => format!("提交成功。{message}"),
+        None => "提交成功。".into(),
+    });
+    let status = with_previous(status, state.status);
+    save_check(db, id, &status, true)
+        .context("提交成功，但无法保存本轮同步状态。可以刷新后核对。")?;
+    Ok(status)
+}
+
+pub(super) fn index_tree(root: &Path) -> Result<String> {
+    // No write-tree here: this fingerprint reads index entries without updating the index.
+    use sha2::{Digest, Sha256};
+    let staged = git(root, &["ls-files", "--stage", "-z"])?;
+    Ok(format!("{:x}", Sha256::digest(staged.as_bytes())))
+}
+
+pub(super) fn verify_commit(
+    root: &Path,
+    settings: &Settings,
+    branch: &str,
+    expected_head: Option<&str>,
+    index: &str,
+) -> Result<()> {
+    let current = local_status(root, settings)?;
+    if matches!(current.phase, Phase::InProgress | Phase::Detached) {
+        bail!("请先处理当前 Git 操作并检出分支。");
+    }
+    if current.branch != branch
+        || current.head.as_deref() != expected_head
+        || index_tree(root)? != index
+    {
+        bail!("分支、HEAD 或暂存区已改变，请重新核对改动。");
+    }
+    if current.staged == 0 {
+        bail!("请先暂存本次要提交的文件。");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

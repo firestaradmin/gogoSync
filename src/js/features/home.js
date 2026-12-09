@@ -11,6 +11,8 @@ import { isLocalDirectoryMissing, isRemoteDirectoryMissing, isRemotePathError, m
 import { drawSyncProgress, watchProjectProgress, watchSyncProgress } from "./sync-progress.js";
 import { confirmSyncAll } from "./project-batch-dialog.js";
 import { isBatchPending, projectBatch, projectBatchEvents, runProjectBatch, stopProjectBatch, summarizeProjectBatch } from "./project-batch.js";
+import { cardMatches, renderCard as renderGitCard, restoreCardFocus } from "./git-projects.js";
+import { gitProjectsChanged } from "./git-status.js";
 
 const tauri = () => window.__TAURI__;
 const invoke = (command, args) => tauri().core.invoke(command, args);
@@ -171,9 +173,12 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   const selectedProjects = new Set();
   let selecting = false;
   let projects = [];
+  let gitProjects = [];
   let savedTags = [];
   let revision = 0;
   let unlisten;
+  let unlistenGit;
+  let gitRevision = 0;
   let projectMenu;
   let deleteDialog;
   let repairDialog;
@@ -237,6 +242,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     if (selectionCount.textContent !== countLabel) selectionCount.textContent = countLabel;
     syncAll?.toggleAttribute("disabled", !total || running);
     grid.toggleAttribute("data-selecting", selecting);
+    for (const card of grid.querySelectorAll("[data-git-card]")) card.inert = selecting;
     for (const card of grid.querySelectorAll("[data-project]")) {
       const checked = selectedProjects.has(card.dataset.project);
       card.toggleAttribute("data-selected", selecting && checked);
@@ -279,9 +285,11 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   }
 
   function draw() {
-    if (projectMenu && UiContextMenu.current === projectMenu) UiContextMenu.close();
+    if ((projectMenu && UiContextMenu.current === projectMenu) || UiContextMenu.current?.classList.contains("git-card-menu")) UiContextMenu.close();
     const focused = document.activeElement?.closest("[data-action], [data-select-project]");
     const focusProject = focused?.closest("[data-project]")?.dataset.project;
+    const gitFocused = document.activeElement?.closest("[data-git-action]");
+    const gitFocusId = gitFocused?.closest("[data-git-card]")?.dataset.gitCard;
     const attentionCards = document.createDocumentFragment();
     const pinnedCards = document.createDocumentFragment();
     const recentCards = document.createDocumentFragment();
@@ -296,6 +304,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
       const field = (name) => card.querySelector(`[data-field="${name}"]`);
       const button = (action) => card.querySelector(`[data-action="${action}"]`);
       card.dataset.project = project.id;
+      card.dataset.updated = project.updated;
       drawSyncProgress(card.querySelector("[data-file-progress]"), project.id);
       paintProjectIcon(card.querySelector(".project-card__icon"), savedProjectIcon(project), project.id, imageCache);
       card.classList.toggle("is-pinned", project.pinned);
@@ -370,11 +379,16 @@ export function bindEvents({ pinnedOnly = false } = {}) {
         : project.pinned ? pinnedCards : recentCards;
       group.append(card);
     }
-    if (!visible.length) {
+    const visibleGit = !selectedTags.size ? gitProjects.filter(repo => cardMatches(repo, query)) : [];
+    for (const repo of visibleGit) {
+      const group = repo.pinned ? pinnedCards : recentCards;
+      group.append(renderGitCard(repo, pinnedOnly ? "pinned-projects" : "home", message, refreshGit));
+    }
+    if (!visible.length && !visibleGit.length) {
       const empty = document.createElement("ui-panel");
       empty.className = "projects-empty";
-      empty.setAttribute("heading", projects.length ? "没有匹配的项目" : pinnedOnly ? "暂无置顶项目" : "暂无同步项目");
-      empty.setAttribute("desc", projects.length
+      empty.setAttribute("heading", projects.length || gitProjects.length ? "没有匹配的项目" : pinnedOnly ? "暂无置顶项目" : "暂无同步项目");
+      empty.setAttribute("desc", projects.length || gitProjects.length
         ? "可以更换搜索词或选择其他标签。"
         : pinnedOnly ? "在主页的项目卡片中，打开「更多操作」即可置顶。" : "添加一个项目，连接此电脑上的文件夹和 NAS。");
       (pinnedOnly ? pinnedCards : recentCards).append(empty);
@@ -382,7 +396,8 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     for (const [sectionGrid, cards] of [[attentionGrid, attentionCards], [pinnedGrid, pinnedCards], [recentGrid, recentCards]]) {
       if (!sectionGrid) continue;
       sectionGrid.parentElement.hidden = !cards.childElementCount;
-      sectionGrid.replaceChildren(cards);
+      sectionGrid.replaceChildren(...[...cards.children].sort((a, b) =>
+        (Number(b.dataset.updated) || 0) - (Number(a.dataset.updated) || 0)));
     }
     for (const split of grid.querySelectorAll("[data-sync-hint]")) {
       split.querySelector(".ui-split-button__main button").title = split.dataset.syncHint;
@@ -393,10 +408,23 @@ export function bindEvents({ pinnedOnly = false } = {}) {
       trigger.setAttribute("aria-expanded", "false");
     }
     updateSelection();
+    if (gitFocusId) restoreCardFocus(grid, gitFocusId, gitFocused.dataset.gitAction);
     if (focusProject) {
       const card = grid.querySelector(`[data-project="${CSS.escape(focusProject)}"]`);
       if (focused.hasAttribute("data-select-project")) card?.querySelector("[data-select-project] input")?.focus();
       else card?.querySelector(`[data-action="${CSS.escape(focused.dataset.action)}"]`)?.focus();
+    }
+  }
+
+  async function refreshGit() {
+    const request = ++gitRevision;
+    try {
+      const loaded = await invoke("list_git_projects");
+      if (request !== gitRevision || !grid.isConnected) return;
+      gitProjects = pinnedOnly ? loaded.filter(repo => repo.pinned) : loaded;
+      draw();
+    } catch (error) {
+      if (request === gitRevision && grid.isConnected) message(String(error));
     }
   }
 
@@ -707,6 +735,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   entryMenu?.querySelector("button").setAttribute("aria-expanded", "false");
   entryMenu?.addEventListener("click", () => openActionMenu(entryMenu, [
     { label: "新建项目", icon: "ri-add-line", onClick: () => navigate("project") },
+    { label: "添加 Git 仓库", icon: "ri-git-repository-line", onClick: () => navigate("git-projects", { add: true }) },
     { divider: true },
     { label: "导入远端项目", icon: "ri-download-cloud-line", onClick: () => navigate("project", { importExisting: true }) },
     { label: "恢复本地项目", icon: "ri-folder-history-line", onClick: () => selectProjectDirectory({
@@ -785,10 +814,16 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     if (!grid.isConnected) stop();
     else { unlisten = stop; refresh(); }
   }).catch((err) => { message(String(err)); refresh(); });
+  void tauri().event.listen(gitProjectsChanged, refreshGit).then(stop => {
+    if (!grid.isConnected) stop();
+    else { unlistenGit = stop; void refreshGit(); }
+  }).catch(() => void refreshGit());
   return () => {
     stopProgress();
     revision++;
     unlisten?.();
+    unlistenGit?.();
+    gitRevision++;
     projectBatchEvents.removeEventListener("start", onBatchStart);
     projectBatchEvents.removeEventListener("progress", updateBatchFeedback);
     projectBatchEvents.removeEventListener("finish", onBatchFinish);

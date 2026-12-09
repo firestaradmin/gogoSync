@@ -15,10 +15,12 @@ const IMAGE_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowseEntry {
-    name: String,
-    directory: bool,
+    pub(super) name: String,
+    pub(super) directory: bool,
     size: Option<u64>,
     modified: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) git_status: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +81,7 @@ pub(super) fn list(root: &folder::Folder, segments: &[String]) -> Result<Vec<Bro
                 .ok()
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map(|time| time.as_secs()),
+            git_status: None,
         });
     }
     Ok(entries)

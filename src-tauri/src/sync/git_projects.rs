@@ -12,7 +12,11 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+pub(crate) mod sync_state;
+
 static REGISTERING: Mutex<()> = Mutex::new(());
+
+const EVENT: &str = "git-projects-changed";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +24,8 @@ pub struct Repository {
     id: String,
     name: String,
     local_path: String,
+    #[serde(flatten)]
+    state: sync_state::ProjectState,
 }
 
 #[derive(Deserialize)]
@@ -54,40 +60,210 @@ struct Change {
 #[derive(Serialize)]
 struct Commit {
     hash: String,
+    parents: Vec<String>,
     date: String,
     author: String,
     subject: String,
+    refs: Vec<CommitRef>,
+}
+
+#[derive(Clone, Serialize)]
+struct CommitRef {
+    name: String,
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct CommitFile {
+    path: String,
+    status: String,
+}
+
+fn validate_hash(hash: &str) -> Result<()> {
+    if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("无效的提交 ID");
+    }
+    Ok(())
+}
+
+fn commit_files(root: &Path, hash: &str) -> Result<Vec<CommitFile>> {
+    validate_hash(hash)?;
+    let output = git(
+        root,
+        &[
+            "show",
+            "--format=",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--diff-merges=first-parent",
+            "--no-ext-diff",
+            "--no-textconv",
+            hash,
+            "--",
+        ],
+    )?;
+    let mut fields = output.split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(status) = fields.next() {
+        files.push(CommitFile {
+            status: status.into(),
+            path: fields.next().context("无法读取提交文件路径")?.into(),
+        });
+    }
+    Ok(files)
+}
+
+fn history(
+    root: &Path,
+    state: &sync_state::ProjectState,
+    reference: &str,
+    offset: u32,
+) -> Result<Vec<Commit>> {
+    use std::collections::HashMap;
+    let mut refs: HashMap<String, Vec<CommitRef>> = HashMap::new();
+    let tips = run(root, &["show-ref", "--dereference"], true)?;
+    let mut tags = HashMap::new();
+    for (hash, name) in tips.lines().filter_map(|line| line.split_once(' ')) {
+        if let Some(name) = name.strip_prefix("refs/tags/") {
+            let name = name.strip_suffix("^{}").unwrap_or(name);
+            tags.insert(name, hash);
+        } else if let Some(name) = name.strip_prefix("refs/heads/") {
+            refs.entry(hash.into()).or_default().push(CommitRef {
+                name: name.into(),
+                kind: "local",
+            });
+        } else if let Some(name) = name.strip_prefix("refs/remotes/") {
+            if !name.ends_with("/HEAD") {
+                refs.entry(hash.into()).or_default().push(CommitRef {
+                    name: name.into(),
+                    kind: "remote",
+                });
+            }
+        }
+    }
+    for (name, hash) in tags {
+        refs.entry(hash.into()).or_default().push(CommitRef {
+            name: name.into(),
+            kind: "tag",
+        });
+    }
+    let mut revisions = Vec::new();
+    if let Some(head) = sync_state::head(root) {
+        refs.entry(head.clone()).or_default().insert(
+            0,
+            CommitRef {
+                name: "HEAD".into(),
+                kind: "head",
+            },
+        );
+        if reference.is_empty() {
+            revisions.push(head);
+        }
+    }
+    if let Some((hash, name)) = sync_state::history_target(root, state)? {
+        let entries = refs.entry(hash.clone()).or_default();
+        let badge = format!("{name} ↑");
+        entries.retain(|entry| entry.kind != "remote" || entry.name != name);
+        entries.insert(
+            0,
+            CommitRef {
+                name: badge,
+                kind: "remote",
+            },
+        );
+        if reference.is_empty() && !revisions.contains(&hash) {
+            revisions.push(hash);
+        }
+    }
+    if !reference.is_empty() {
+        if !branches(root)?
+            .iter()
+            .any(|branch| branch.reference == reference)
+        {
+            bail!("该分支已不存在");
+        }
+        revisions.push(
+            git(
+                root,
+                &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+            )?
+            .trim()
+            .into(),
+        );
+    }
+    if revisions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let skip = format!("--skip={offset}");
+    let mut args = vec![
+        "log",
+        "-z",
+        "--topo-order",
+        "-n",
+        "40",
+        &skip,
+        "--format=%H%x00%P%x00%aI%x00%an%x00%s",
+    ];
+    args.extend(revisions.iter().map(String::as_str));
+    args.push("--");
+    let log = git(root, &args)?;
+    let fields: Vec<_> = log.split_terminator('\0').collect();
+    Ok(fields
+        .chunks_exact(5)
+        .map(|fields| Commit {
+            hash: fields[0].into(),
+            parents: fields[1].split_whitespace().map(str::to_owned).collect(),
+            date: fields[2].into(),
+            author: fields[3].into(),
+            subject: fields[4].into(),
+            refs: refs.remove(fields[0]).unwrap_or_default(),
+        })
+        .collect())
 }
 
 fn database(app: &AppHandle) -> Result<Connection> {
     let directory = app.path().app_data_dir()?;
     fs::create_dir_all(&directory)?;
     let db = Connection::open(directory.join("git-projects.sqlite3"))?;
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS repositories (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, root TEXT NOT NULL UNIQUE
-    )",
-    )?;
+    initialize(&db)?;
     Ok(db)
 }
 
+fn initialize(db: &Connection) -> Result<()> {
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS repositories (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, root TEXT NOT NULL UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS repository_state (
+        id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
+        settings TEXT NOT NULL DEFAULT '{}', pinned INTEGER NOT NULL DEFAULT 0,
+        updated INTEGER NOT NULL DEFAULT 0, last_attempt INTEGER, status TEXT, last_check INTEGER
+    )",
+    )?;
+    Ok(())
+}
+
 fn repository(app: &AppHandle, id: &str) -> Result<(Repository, String)> {
-    database(app)?
+    let db = database(app)?;
+    let (name, local_path, root) = db
         .query_row(
             "SELECT name, path, root FROM repositories WHERE id = ?1",
             [id],
-            |row| {
-                Ok((
-                    Repository {
-                        id: id.into(),
-                        name: row.get(0)?,
-                        local_path: row.get(1)?,
-                    },
-                    row.get(2)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .context("找不到此 Git 项目")
+        .context("找不到此 Git 项目")?;
+    Ok((
+        Repository {
+            id: id.into(),
+            name,
+            local_path,
+            state: sync_state::read_state(&db, id)?,
+        },
+        root,
+    ))
 }
 
 fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
@@ -101,6 +277,14 @@ fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
             "protocol.ext.allow=never",
             "-c",
             "color.ui=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            "http.lowSpeedTime=30",
         ])
         .args(args)
         .stdin(Stdio::null())
@@ -227,6 +411,7 @@ fn changes_for(root: &Path, path: Option<&str>) -> Result<Vec<Change>> {
         "-z",
         "--no-renames",
         "--untracked-files=all",
+        "--ignore-submodules=none",
     ];
     if let Some(path) = path {
         args.extend(["--", path]);
@@ -246,7 +431,7 @@ fn changes_for(root: &Path, path: Option<&str>) -> Result<Vec<Change>> {
 
 fn current_branch(root: &Path) -> Result<String> {
     Ok(run(root, &["symbolic-ref", "-q", "HEAD"], true)?
-        .trim()
+        .trim_end_matches(['\r', '\n'])
         .strip_prefix("refs/heads/")
         .unwrap_or_default()
         .to_owned())
@@ -267,21 +452,7 @@ fn remotes(root: &Path) -> Result<Vec<Remote>> {
 
 #[tauri::command]
 pub async fn list_git_projects(app: AppHandle) -> Result<Vec<Repository>, String> {
-    background(move || {
-        let db = database(&app)?;
-        let mut statement = db.prepare(
-            "SELECT id, name, path FROM repositories ORDER BY name COLLATE NOCASE, path",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(Repository {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                local_path: row.get(2)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    })
-    .await
+    background(move || sync_state::list(&app, &database(&app)?)).await
 }
 
 #[tauri::command]
@@ -341,10 +512,11 @@ pub async fn add_git_project(
             id: format!("git-{}", uuid::Uuid::new_v4()),
             name: name.into(),
             local_path: path.to_str().context("目录路径需要使用 Unicode")?.into(),
+            state: sync_state::ProjectState::default(),
         };
         let db = database(&app)?;
         if db.execute(
-            "INSERT OR IGNORE INTO repositories VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO repositories(id,name,path,root) VALUES (?1, ?2, ?3, ?4)",
             params![
                 repo.id,
                 repo.name,
@@ -355,6 +527,12 @@ pub async fn add_git_project(
         {
             bail!("此工作区已添加");
         }
+        sync_state::touch(
+            &db,
+            &repo.id,
+            sync_state::local_status(&root, &repo.state.settings).ok(),
+        )?;
+        sync_state::notify(&app);
         Ok(repo)
     })
     .await
@@ -367,7 +545,8 @@ pub enum Read {
     History { reference: String, offset: u32 },
     Changes,
     Diff { path: String, staged: bool },
-    CommitDiff { hash: String },
+    CommitFiles { hash: String },
+    CommitDiff { hash: String, path: Option<String> },
 }
 
 fn checked_diff(root: &Path, path: &str, staged: bool) -> Result<String> {
@@ -411,56 +590,97 @@ pub async fn read_git_project(
     request: Read,
 ) -> Result<serde_json::Value, String> {
     background(move || {
-        let (_, root) = checked_root(&app, &id)?;
+        let (repo, root) = checked_root(&app, &id)?;
         let root = root.0.as_path();
         Ok(match request {
-            Read::Overview => serde_json::json!({
-                "branch": current_branch(root)?, "branches": branches(root)?, "remotes": remotes(root)?,
-            }),
+            Read::Overview => sync_state::overview(root, &repo.state)?,
             Read::History { reference, offset } => {
-                let reference = if reference.is_empty() {
-                    if git(root, &["rev-parse", "--verify", "HEAD"]).is_err() { return Ok(serde_json::json!([])); }
-                    "HEAD".into()
-                } else {
-                    if !branches(root)?.iter().any(|branch| branch.reference == reference) { bail!("该分支已不存在"); }
-                    reference
-                };
-                let log = git(root, &["log", "-z", "-n", "40", &format!("--skip={offset}"),
-                    "--format=%H%x00%aI%x00%an%x00%s", &reference, "--"])?;
-                let fields: Vec<_> = log.split_terminator('\0').collect();
-                serde_json::to_value(fields.chunks_exact(4).map(|fields| Commit {
-                    hash: fields[0].into(), date: fields[1].into(), author: fields[2].into(), subject: fields[3].into(),
-                }).collect::<Vec<_>>())?
+                serde_json::to_value(history(root, &repo.state, &reference, offset)?)?
             }
-            Read::Changes => serde_json::to_value(changes(root)?)?,
-            Read::Diff { path, staged } => diff_preview(checked_diff(root, &path, staged)?),
-            Read::CommitDiff { hash } => {
-                if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    bail!("无效的提交 ID");
+            Read::Changes => {
+                let index = sync_state::index_tree(root)?;
+                let status = sync_state::local_status(root, &repo.state.settings)?;
+                let changes = changes(root)?;
+                if index != sync_state::index_tree(root)? {
+                    bail!("暂存区正在变化，请刷新后核对改动。");
                 }
-                diff_preview(git(root, &["show", "--no-ext-diff", "--no-textconv", "--format=fuller", &hash, "--"])?)
+                serde_json::json!({
+                    "changes": changes, "status": status, "index": index,
+                })
+            }
+            Read::Diff { path, staged } => diff_preview(checked_diff(root, &path, staged)?),
+            Read::CommitFiles { hash } => serde_json::to_value(commit_files(root, &hash)?)?,
+            Read::CommitDiff { hash, path } => {
+                validate_hash(&hash)?;
+                let mut args = vec![
+                    "show",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--diff-merges=first-parent",
+                    "--format=fuller",
+                    &hash,
+                    "--",
+                ];
+                if let Some(path) = path.as_deref() {
+                    if !commit_files(root, &hash)?
+                        .iter()
+                        .any(|entry| entry.path == path)
+                    {
+                        bail!("该文件不在此提交中");
+                    }
+                    args.push(path);
+                }
+                diff_preview(git(root, &args)?)
             }
         })
-    }).await
+    })
+    .await
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Action {
     Remove,
-    AddRemote { name: String, url: String },
-    Fetch { remote: String },
-    Pull { remote: String, branch: String },
-    Push { remote: String, branch: String },
-    Switch { reference: String },
-    Stage { path: String },
-    Unstage { path: String },
-    Commit { message: String },
+    AddRemote {
+        name: String,
+        url: String,
+    },
+    Fetch {
+        remote: String,
+    },
+    Pull {
+        remote: String,
+        branch: String,
+    },
+    Push {
+        remote: String,
+        branch: String,
+    },
+    Switch {
+        reference: String,
+    },
+    Stage {
+        path: String,
+    },
+    Unstage {
+        path: String,
+    },
+    Commit {
+        message: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CommitReviewed {
+        message: String,
+        expected_branch: String,
+        expected_head: Option<String>,
+        expected_index: String,
+        sync: bool,
+    },
 }
 
 fn operation(root: &Path, action: Action) -> Result<()> {
     match action {
-        Action::Remove => unreachable!(),
+        Action::Remove | Action::CommitReviewed { .. } => unreachable!(),
         Action::AddRemote { name, url } => {
             git(
                 root,
@@ -469,7 +689,7 @@ fn operation(root: &Path, action: Action) -> Result<()> {
         }
         Action::Fetch { remote } => {
             verify_remote(root, &remote)?;
-            git(root, &["fetch", "--", &remote])?;
+            sync_state::fetch_tracking(root, &remote)?;
         }
         Action::Pull {
             ref remote,
@@ -552,23 +772,78 @@ fn operation(root: &Path, action: Action) -> Result<()> {
 }
 
 fn verify_remote(root: &Path, remote: &str) -> Result<()> {
-    if !remotes(root)?.iter().any(|entry| entry.name == remote) {
+    if !git(root, &["remote"])?.lines().any(|name| name == remote) {
         bail!("请选择已配置的远端");
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn manage_git_project(app: AppHandle, id: String, action: Action) -> Result<(), String> {
+pub async fn manage_git_project(
+    app: AppHandle,
+    id: String,
+    action: Action,
+) -> Result<Option<sync_state::Status>, String> {
     background(move || {
         let store = app.state::<SyncStore>();
-        let _guard = store.claim(&id)?;
-        if matches!(action, Action::Remove) {
-            database(&app)?.execute("DELETE FROM repositories WHERE id = ?1", [&id])?;
-            return Ok(());
-        }
-        let (_, root) = checked_root(&app, &id)?;
-        operation(&root.0, action)
+        let guard = store.claim(&id)?;
+        sync_state::notify(&app);
+        let result = (|| {
+            let db = database(&app)?;
+            if matches!(action, Action::Remove) {
+                db.execute("DELETE FROM repositories WHERE id = ?1", [&id])?;
+                return Ok(None);
+            }
+            let (repo, root) = checked_root(&app, &id)?;
+            let root = &root.0;
+            let common = git_metadata(root)?.lock_key();
+            let _repository_guard = store.claim(&common)?;
+            match action {
+                Action::CommitReviewed {
+                    message,
+                    expected_branch,
+                    expected_head,
+                    expected_index,
+                    sync: true,
+                } => {
+                    return sync_state::commit_and_sync(
+                        root,
+                        &db,
+                        &id,
+                        message,
+                        expected_branch,
+                        expected_head,
+                        expected_index,
+                    )
+                    .map(Some)
+                }
+                Action::CommitReviewed {
+                    message,
+                    expected_branch,
+                    expected_head,
+                    expected_index,
+                    sync: false,
+                } => {
+                    sync_state::verify_commit(
+                        root,
+                        &repo.state.settings,
+                        &expected_branch,
+                        expected_head.as_deref(),
+                        &expected_index,
+                    )?;
+                    operation(root, Action::Commit { message })?;
+                }
+                Action::Commit { .. } | Action::Pull { .. } | Action::Push { .. } => {
+                    bail!("请从同步或提交界面选择操作。")
+                }
+                action => operation(root, action)?,
+            }
+            sync_state::after_mutation(root, &db, &id)?;
+            Ok(None)
+        })();
+        drop(guard);
+        sync_state::notify(&app);
+        result
     })
     .await
 }
@@ -591,11 +866,19 @@ pub async fn git_project_file(
 ) -> Result<serde_json::Value, String> {
     background(move || {
         let (repo, root) = checked_root(&app, &id)?;
+        let metadata = git_metadata(&root.0)?;
+        let resolved = project_browser::resolve(&root, &path)?;
+        metadata.check(&resolved, false)?;
         Ok(match action {
-            FileAction::List => serde_json::to_value(project_browser::list(&root, &path)?)?,
+            FileAction::List => {
+                let mut entries = project_browser::list(&root, &path)?;
+                entries.retain(|entry| metadata.check(&resolved.join(&entry.name), false).is_ok());
+                annotate_files(&root.0, &path, &mut entries)?;
+                serde_json::to_value(entries)?
+            }
             FileAction::Preview => serde_json::to_value(project_browser::preview(&root, &path)?)?,
             FileAction::Open => {
-                if !project_browser::resolve(&root, &path)?.is_dir() {
+                if !resolved.is_dir() {
                     bail!("请选择文件夹");
                 }
                 super::open_directory(
@@ -604,16 +887,120 @@ pub async fn git_project_file(
                 serde_json::Value::Null
             }
             FileAction::Reveal => {
-                let file = project_browser::resolve(&root, &path)?;
-                if !file.is_file() {
+                if !resolved.is_file() {
                     bail!("请选择普通文件");
                 }
-                tauri_plugin_opener::reveal_item_in_dir(file)?;
+                tauri_plugin_opener::reveal_item_in_dir(resolved)?;
                 serde_json::Value::Null
             }
         })
     })
     .await
+}
+
+struct GitMetadata(Vec<PathBuf>);
+
+impl GitMetadata {
+    fn lock_key(&self) -> String {
+        format!("git-common:{}", self.0[1].display())
+    }
+
+    fn check(&self, path: &Path, subtree: bool) -> Result<()> {
+        if self
+            .0
+            .iter()
+            .any(|dir| path.starts_with(dir) || (subtree && dir.starts_with(path)))
+        {
+            bail!("无法在文件整理中操作 Git 元数据。");
+        }
+        Ok(())
+    }
+
+    fn check_edit(&self, root: &Folder, edit: &browser_edit::Edit) -> Result<()> {
+        use browser_edit::Edit::*;
+        let check =
+            |path: &[String], subtree| self.check(&project_browser::resolve(root, path)?, subtree);
+        match edit {
+            Create { directory, .. } => check(directory, false)?,
+            Rename { path, .. } => check(path, true)?,
+            Transfer {
+                sources, directory, ..
+            } => {
+                check(directory, false)?;
+                for path in sources {
+                    check(path, true)?;
+                }
+            }
+            Delete { sources } => {
+                for path in sources {
+                    check(path, true)?;
+                }
+            }
+            Import {
+                paths, directory, ..
+            } => {
+                check(directory, false)?;
+                for path in paths {
+                    self.check(&fs::canonicalize(path)?, true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn git_metadata(root: &Path) -> Result<GitMetadata> {
+    let paths = git(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    let paths = paths
+        .lines()
+        .map(fs::canonicalize)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    anyhow::ensure!(paths.len() == 2, "无法定位 Git 元数据。");
+    Ok(GitMetadata(paths))
+}
+
+fn annotate_files(
+    root: &Path,
+    path: &[String],
+    entries: &mut [project_browser::BrowseEntry],
+) -> Result<()> {
+    use std::collections::HashMap;
+    let directory = path.join("/");
+    let changes = changes_for(root, (!directory.is_empty()).then_some(&directory))?;
+    let prefix = if directory.is_empty() {
+        String::new()
+    } else {
+        format!("{directory}/")
+    };
+    let mut by_name = HashMap::new();
+    for change in &changes {
+        let Some(relative) = change.path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Some((name, _)) = relative.split_once('/') {
+            by_name.insert(name, "含改动");
+        } else {
+            let status = match (change.index, change.worktree) {
+                ('?', _) => "未跟踪",
+                (' ', _) => "有改动",
+                (_, ' ') => "已暂存",
+                _ => "暂存及改动",
+            };
+            by_name.insert(relative, status);
+        }
+    }
+    for entry in entries {
+        entry.git_status = by_name.get(entry.name.as_str()).copied();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -624,11 +1011,20 @@ pub async fn edit_git_project_files(
 ) -> Result<(), String> {
     background(move || {
         let store = app.state::<SyncStore>();
-        let _guard = store.claim(&id)?;
+        let guard = store.claim(&id)?;
         let (_, root) = checked_root(&app, &id)?;
-        super::operation_progress(&app, &id, "preparing", None, |progress| {
+        let metadata = git_metadata(&root.0)?;
+        let common = metadata.lock_key();
+        let repository_guard = store.claim(&common)?;
+        metadata.check_edit(&root, &edit)?;
+        let result = super::operation_progress(&app, &id, "preparing", None, |progress| {
             browser_edit::apply(&root, edit, Some(progress))
-        })
+        });
+        let updated = database(&app).and_then(|db| sync_state::after_mutation(&root.0, &db, &id));
+        drop(repository_guard);
+        drop(guard);
+        sync_state::notify(&app);
+        result.and(updated)
     })
     .await
 }
@@ -647,7 +1043,11 @@ pub async fn drag_git_project_files(
             let _guard = store.claim(&id)?;
             let (_, root) = checked_root(&app, &id)?;
             let paths = browser_edit::sources(&root, &paths)?;
+            let metadata = git_metadata(&root.0)?;
+            let common = metadata.lock_key();
+            let _repository_guard = store.claim(&common)?;
             for path in &paths {
+                metadata.check(path, true)?;
                 browser_edit::check_contents(path)?;
             }
             let (send, receive) = std::sync::mpsc::sync_channel(1);

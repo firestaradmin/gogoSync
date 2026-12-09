@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>gogoSync · 同步项目</title>
+    <title>gogoSync · 迷你窗口</title>
     <link rel="stylesheet" href="./styles.css">
     <link rel="stylesheet" href="./css/features/tray-popup.css">
     <script type="module" src="./js/features/tray-popup.js"></script>
@@ -12,12 +12,13 @@
     <ui-tray-popup aria-label="gogoSync 托盘迷你窗口">
       <header slot="header" class="tray-popup-header">
         <img src="./assets/icons/appIcon.png" width="24" height="24" alt="">
-        <h1>同步项目</h1>
+        <h1>gogoSync</h1>
         <ui-button size="sm" variant="ghost" data-refresh-all disabled>
           <i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>刷新状态
         </ui-button>
         <ui-button size="sm" variant="primary" data-sync-all disabled>同步所有</ui-button>
         <div class="tray-popup-filters">
+          <ui-segmented-control data-project-type aria-label="项目类型"></ui-segmented-control>
           <ui-input size="sm" type="search" placeholder="搜索项目名称、路径或标签" data-project-search></ui-input>
           <div class="tray-popup-tags" role="group" aria-label="按项目标签筛选" data-project-tags hidden></div>
         </div>

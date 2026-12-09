@@ -203,6 +203,8 @@ pub fn run() {
             config_backup::start(app.handle().clone())?;
             sync::start_scheduler(app.handle().clone())
                 .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+            git_projects::sync_state::start_scheduler(app.handle().clone())
+                .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             // 所有平台均使用自定义标题栏（tauri.conf.json 中 decorations: false）。
             // Linux 下由组件自研拖拽（startDragging）移动窗口，与 clash-verge-rev 方案一致，
             // 避免 Tauri 在 Wayland 上原生标题栏的兼容问题。
@@ -237,6 +239,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             git_projects::list_git_projects,
+            git_projects::sync_state::edit_git_project,
+            git_projects::sync_state::refresh_git_project,
+            git_projects::sync_state::run_git_project_sync,
+            git_projects::sync_state::set_git_project_pinned,
             git_projects::add_git_project,
             git_projects::manage_git_project,
             git_projects::read_git_project,

@@ -13,7 +13,7 @@ function confirmRemoval(count, submit) {
   footerEl.querySelector("[data-confirm]").addEventListener("click", () => { close(); void submit(); });
 }
 
-export function bindFileActions({ page, project, entries, pane, getPath, openDirectory, openInExplorer, openPreview, refresh, feedback, invoke }) {
+export function bindFileActions({ page, project, entries, pane, getPath, openDirectory, openInExplorer, openPreview, refresh, feedback, invoke, entryMenu }) {
   const names = new Set();
   const windows = /^Win/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const overlay = page.querySelector("[data-drop-hint]");
@@ -158,7 +158,7 @@ export function bindFileActions({ page, project, entries, pane, getPath, openDir
     if (sources.length) confirmRemoval(sources.length, () => run({ kind: "delete", sources }));
   }
 
-  pane.addEventListener("contextmenu", (event) => {
+  function openMenu(event, useAnchor = false) {
     if (event.target.closest(".file-browser__inline-editor")) return;
     event.preventDefault();
     const row = entryAt(event.target);
@@ -166,6 +166,7 @@ export function bindFileActions({ page, project, entries, pane, getPath, openDir
     const canPaste = clipboard?.id === project.id;
     if (row && !names.has(row.dataset.entry)) select(row, {});
     const items = row ? [
+      ...(entryMenu?.(row.dataset.entry) ?? []),
       ...(row.dataset.directory === "true" ? [{ label: "打开", icon: "ri-folder-open-line", onClick: () => openDirectory([...directory, row.dataset.entry]) },
         { label: "粘贴到此文件夹", icon: "ri-clipboard-line", disabled: !canPaste, onClick: () => paste([...directory, row.dataset.entry]) }] : [{
         label: "在文件资源管理器中显示", icon: "ri-external-link-line",
@@ -183,13 +184,19 @@ export function bindFileActions({ page, project, entries, pane, getPath, openDir
       { label: "刷新", icon: "ri-refresh-line", onClick: refresh },
       { label: "在文件资源管理器中打开", icon: "ri-external-link-line", onClick: () => openInExplorer(directory) },
     ];
-    menu = UiContextMenu.open({ x: event.clientX, y: event.clientY, keyboardNavigation: true, items, onClose: () => { menu = undefined; } });
-  });
+    const anchor = row ?? pane;
+    menu = UiContextMenu.open({
+      ...(useAnchor ? { anchor, placement: "auto" } : { x: event.clientX, y: event.clientY }),
+      keyboardNavigation: true, items, onClose: () => { menu = undefined; if (useAnchor && anchor.isConnected) anchor.focus(); },
+    });
+  }
+  pane.addEventListener("contextmenu", event => openMenu(event));
 
   function selectAll() { rows().forEach(row => names.add(row.dataset.entry)); update(); }
   pane.tabIndex = 0;
   pane.addEventListener("keydown", (event) => {
     const key = event.key.toLowerCase();
+    if (key === "contextmenu" || (event.shiftKey && key === "f10")) { openMenu(event, true); return; }
     const shortcuts = { a: selectAll, c: () => putClipboard(true), x: () => putClipboard(false), v: () => paste() };
     if ((event.ctrlKey || event.metaKey) && shortcuts[key]) { event.preventDefault(); shortcuts[key](); }
     else if (key === "delete") { event.preventDefault(); remove(); }

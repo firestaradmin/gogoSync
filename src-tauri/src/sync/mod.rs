@@ -396,6 +396,7 @@ pub struct ProjectCard {
     #[serde(flatten)]
     project: Project,
     pinned: bool,
+    updated: u64,
     last_attempt: Option<u64>,
     last_report: Option<serde_json::Value>,
     last_error: Option<String>,
@@ -502,7 +503,8 @@ impl SyncStore {
     fn cards(&self) -> Result<Vec<ProjectCard>> {
         let db = self.connect()?;
         let mut statement = db.prepare(
-            "SELECT config, pinned, last_attempt, last_report, last_error FROM projects
+            "SELECT config, pinned, last_attempt, last_report, last_error,
+             MAX(updated, COALESCE(last_attempt, 0)) FROM projects
              ORDER BY pinned DESC, MAX(updated, COALESCE(last_attempt, 0)) DESC, rowid DESC",
         )?;
         let mut rows = statement.query([])?;
@@ -526,6 +528,7 @@ impl SyncStore {
                     .and_then(|check| check.summary.clone()),
                 project,
                 pinned: row.get(1)?,
+                updated: row.get(5)?,
                 last_attempt: row.get(2)?,
                 last_report,
                 last_error: row.get(4)?,

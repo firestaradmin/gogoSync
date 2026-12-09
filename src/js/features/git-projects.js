@@ -1,6 +1,10 @@
 import { openModal } from "../components/modal.js";
-import { navigate } from "../core/router.js";
+import { guardNavigation, navigate } from "../core/router.js";
+import { UiContextMenu } from "my-tauri-ui-kit";
+import { createCommitGraph } from "../components/commit-graph.js";
+import "../../css/features/git-commit-graph.css";
 import * as files from "./file-browser.js";
+import { gitChecked, gitCountSummary, gitOutcome, gitProjectsChanged, gitResultText, gitTarget, gitWorking } from "./git-status.js";
 
 const core = () => window.__TAURI__?.core;
 const invoke = (command, args) => core().invoke(command, args);
@@ -64,45 +68,170 @@ export function render() {
   </section>`;
 }
 
-export function bindEvents() {
+export function openRepository(repo, from = "git-projects", view = "sync", path) {
+  return navigate("git-repository", { repo, from, view, path });
+}
+
+export function cardMatches(repo, query) {
+  return [repo.name, repo.localPath, repo.status?.branch, repo.status?.target?.remote, repo.status?.target?.branch, "git"].some(value => value?.toLowerCase().includes(query));
+}
+
+export function renderCard(repo, from, feedback, refresh) {
+  const card = node("ui-panel", "", "project-card git-card");
+  card.dataset.gitCard = repo.id;
+  card.dataset.updated = repo.updated;
+  card.classList.toggle("is-pinned", repo.pinned);
+  card.innerHTML = `<div class="project-card__body">
+    <header class="project-card__header">
+      <h3 class="project-card__title"><ui-button class="project-card__name" variant="ghost" size="lg" data-git-action="open">
+        <span slot="icon" class="project-icon project-card__icon git-card__icon" aria-hidden="true"><i class="ri-git-repository-line"></i></span>
+        <span class="project-card__name-label"><span class="project-card__name-row" data-name></span><span data-target></span></span>
+        <i class="ri-arrow-right-s-line project-card__chevron" aria-hidden="true"></i>
+      </ui-button></h3>
+    </header>
+    <div class="project-card__location">
+      <ui-button class="project-card__path" variant="ghost" size="sm" data-git-action="folder"><i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i><span data-path></span></ui-button>
+    </div>
+    <div class="project-card__status">
+      <ui-button class="project-card__sync-info" variant="ghost" size="sm" data-git-action="refresh">
+        <i slot="icon" data-icon aria-hidden="true"></i>
+        <span class="project-card__sync-info-text"><span data-state></span><span data-checked class="project-card__time"></span></span>
+      </ui-button>
+      <p data-counts class="git-card__counts"></p>
+    </div>
+    <footer class="project-card__actions">
+      <div class="project-card__primary-actions"><ui-button variant="primary" size="sm" data-git-action="sync"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>立即同步</ui-button></div>
+      <div class="project-card__secondary-actions"><ui-button variant="ghost" size="sm" data-git-action="more"><i slot="icon" class="ri-more-2-line" aria-hidden="true"></i><span>更多操作</span></ui-button></div>
+    </footer>
+  </div>`;
+  const get = name => field(card, name);
+  const control = action => card.querySelector(`[data-git-action="${action}"]`);
+  const title = get("name");
+  const { status, settings } = repo;
+  title.textContent = title.title = repo.name;
+  get("target").textContent = status?.branch ? `Git · ${status.branch} → ${gitTarget(status)}` : "Git 仓库";
+  get("target").title = get("target").textContent;
+  get("path").textContent = repo.localPath;
+  control("folder").title = repo.localPath;
+  get("counts").textContent = gitCountSummary(status);
+  const outcome = gitOutcome(status, gitWorking(repo), settings?.refreshMinutes);
+  get("state").textContent = outcome.label;
+  get("icon").className = outcome.icon;
+  get("icon").dataset.tone = outcome.tone;
+  get("checked").textContent = gitChecked(status);
+  control("refresh").title = `刷新状态 · ${outcome.action}`;
+  control("open").addEventListener("click", () => openRepository(repo, from));
+  control("folder").addEventListener("click", () => {
+    void invoke("git_project_file", { id: repo.id, action: "open", path: [] }).catch(error => feedback(String(error), true));
+  });
+  const run = async preview => {
+    if (control("sync").disabled || !card.isConnected) return;
+    control("sync").disabled = control("refresh").disabled = true;
+    try {
+      const result = await invoke(preview ? "refresh_git_project" : "run_git_project_sync",
+        { id: repo.id, ...(preview ? {} : { mode: "sync" }) });
+      if (!card.closest("body") && !document.querySelector(`[data-git-card="${CSS.escape(repo.id)}"]`)) return;
+      feedback(`${repo.name} · ${gitResultText(result)}`, result.phase === "failed");
+      if (!preview && result.phase === "dirty") openRepository(repo, from, "changes");
+      else if (!preview && result.phase === "noTarget") openEdit(repo, from);
+      else if (!preview && ["detached", "unborn", "diverged", "inProgress", "missingBranch"].includes(result.phase)) {
+        openRepository(repo, from);
+      }
+    } catch (error) {
+      feedback(String(error), true);
+    } finally {
+      if (card.isConnected) control("sync").disabled = control("refresh").disabled = false;
+      refresh();
+    }
+  };
+  control("sync").disabled = control("refresh").disabled = repo.running;
+  control("sync").addEventListener("click", () => void run(false));
+  control("refresh").addEventListener("click", () => void run(true));
+
+  queueMicrotask(() => {
+    const menuTrigger = control("more").querySelector("button");
+    menuTrigger?.setAttribute("aria-haspopup", "menu");
+    menuTrigger?.setAttribute("aria-label", "更多操作");
+    menuTrigger?.setAttribute("aria-expanded", "false");
+  });
+  let menu;
+  function openMenu(position) {
+    const menuTrigger = control("more").querySelector("button");
+    menu = UiContextMenu.open({
+      ...(position ?? { anchor: menuTrigger, placement: "auto" }),
+      className: "git-card-menu",
+      keyboardNavigation: true,
+      items: [
+        { label: "编辑项目", icon: "ri-pencil-line", onClick: () => openEdit(repo, from) },
+        { label: repo.pinned ? "取消置顶" : "置顶", icon: "ri-pushpin-line", onClick: () => {
+          void invoke("set_git_project_pinned", { id: repo.id, pinned: !repo.pinned })
+            .then(refresh).catch(error => feedback(String(error), true));
+        } },
+        { label: "提交与历史", icon: "ri-git-commit-line", onClick: () => openRepository(repo, from, "history") },
+        { label: "文件整理", icon: "ri-file-search-line", onClick: () => openRepository(repo, from, "files") },
+        { divider: true },
+        { label: "移除项目", icon: "ri-delete-bin-line", danger: true, disabled: repo.running, onClick: () => {
+          form(`移除「${repo.name}」？`, "移除",
+            "<p>移除项目记录，保留本地文件和提交历史。</p>", async () => {
+              await invoke("manage_git_project", { id: repo.id, action: { kind: "remove" } });
+              refresh();
+            });
+        } },
+      ],
+      onClose() {
+        menuTrigger.setAttribute("aria-expanded", "false");
+        menuTrigger.removeAttribute("aria-controls");
+        if (menuTrigger.isConnected && menu?.contains(document.activeElement)) menuTrigger.focus();
+      },
+    });
+    menuTrigger.setAttribute("aria-expanded", "true");
+    menuTrigger.setAttribute("aria-controls", menu.id);
+  }
+  control("more").addEventListener("click", () => openMenu());
+  control("open").addEventListener("contextmenu", event => {
+    event.preventDefault();
+    openMenu({ x: event.clientX, y: event.clientY });
+  });
+  control("open").addEventListener("keydown", event => {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      openMenu();
+    }
+  });
+  return card;
+}
+
+export function bindEvents({ add: beginAdd = false } = {}) {
   const page = document.querySelector(".git-projects");
   const list = field(page, "repositories");
   const search = field(page, "search");
   const status = page.querySelector("[role=status]");
   const add = document.getElementById("add-git-project");
   let repos = [];
+  let revision = 0;
+  let stop;
+  const feedback = text => { if (page.isConnected) status.textContent = text; };
   function draw() {
+    if (UiContextMenu.current?.classList.contains("git-card-menu")) UiContextMenu.close();
     const query = search.value.trim().toLowerCase();
-    const cards = repos.filter(repo => [repo.name, repo.localPath].some(value => value.toLowerCase().includes(query))).map(repo => {
-      const card = node("ui-panel", "", "project-card");
-      const body = node("div", "", "project-card__body");
-      const title = node("h3", repo.name, "git-card-title");
-      const icon = node("i", "", "ri-git-repository-line");
-      icon.setAttribute("aria-hidden", "true");
-      title.prepend(icon);
-      const path = node("p", repo.localPath, "git-path");
-      const actions = node("div", "", "git-toolbar");
-      actions.append(button("打开仓库", () => navigate("git-repository", { repo }), "primary"),
-        button("移除", () => form("移除「" + repo.name + "」？", "移除",
-          "<p>从列表移除仓库，保留本地文件和提交历史。</p>", async () => {
-            await invoke("manage_git_project", { id: repo.id, action: { kind: "remove" } });
-            await refresh();
-          })));
-      body.append(title, path, actions);
-      card.append(body);
-      return card;
-    });
+    const focused = document.activeElement?.closest("[data-git-action]");
+    const focusId = focused?.closest("[data-git-card]")?.dataset.gitCard;
+    const cards = repos.filter(repo => cardMatches(repo, query))
+      .map(repo => renderCard(repo, "git-projects", feedback, refresh));
     list.replaceChildren(...cards);
+    if (focusId) restoreCardFocus(list, focusId, focused.dataset.gitAction);
     if (!cards.length) list.append(node("p", repos.length ? "没有匹配的仓库。" : "暂无 Git 仓库。", "git-path"));
   }
   async function refresh() {
-    status.textContent = "正在读取仓库…";
+    if (!page.isConnected) return;
+    const request = ++revision;
     try {
-      repos = await invoke("list_git_projects");
+      const loaded = await invoke("list_git_projects");
+      if (request !== revision || !page.isConnected) return;
+      repos = loaded;
       draw();
-      status.textContent = "";
     } catch (error) {
-      status.textContent = String(error);
+      if (request === revision) feedback(String(error));
     }
   }
   search.addEventListener("input", draw);
@@ -126,7 +255,7 @@ export function bindEvents() {
     if (mode === "clone" && (!name || !url)) throw new Error("请填写文件夹名称和远端地址。");
     const repo = await invoke("add_git_project", { mode, name, directory, url: url || null });
     await refresh();
-    return () => { if (page.isConnected) navigate("git-repository", { repo }); };
+    return () => { if (page.isConnected) openRepository(repo); };
   }, (body, feedback) => {
     const mode = field(body, "mode");
     const directory = field(body, "directory");
@@ -153,37 +282,189 @@ export function bindEvents() {
     });
   }));
   void refresh();
+  if (beginAdd) add.click();
+  void window.__TAURI__.event.listen(gitProjectsChanged, refresh).then(unlisten => {
+    if (page.isConnected) stop = unlisten;
+    else unlisten();
+  }).catch(error => feedback(String(error)));
+  return () => { stop?.(); };
+}
+
+export function restoreCardFocus(scope, id, action) {
+  const card = scope.querySelector(`[data-git-card="${CSS.escape(id)}"]`);
+  const target = card?.querySelector(`[data-git-action="${CSS.escape(action)}"]`);
+  if (target?.disabled) card?.querySelector('[data-git-action="open"]')?.focus();
+  else target?.focus();
+}
+
+function repoRead(repo, request) {
+  return invoke("read_git_project", { id: repo.id, request });
+}
+
+function openEdit(repo, from, returnTo = "list") {
+  navigate("git-project-edit", { repo, from, returnTo });
+}
+
+export function renderEdit() {
+  return `<section class="git-edit git-form">
+    <div class="git-toolbar"><ui-button data-back variant="ghost" size="sm"><i slot="icon" class="ri-arrow-left-line" aria-hidden="true"></i>返回</ui-button></div>
+    <ui-panel heading="项目">
+      <div class="git-form git-edit__fields">
+        <label>项目名称<ui-input data-name aria-label="项目名称"></ui-input></label>
+        <p class="git-path" data-path></p>
+      </div>
+    </ui-panel>
+    <ui-panel heading="同步目标">
+      <div class="git-form git-edit__fields">
+        <p class="git-path" data-current></p>
+        <label>目标来源<ui-select data-source aria-label="目标来源"></ui-select></label>
+        <div class="git-edit__target" data-override hidden>
+          <label>远端<ui-select data-remote aria-label="远端"></ui-select></label>
+          <label>远端分支<ui-input data-branch aria-label="远端分支" placeholder="例如 main 或 release/stable"></ui-input></label>
+        </div>
+      </div>
+    </ui-panel>
+    <ui-panel heading="自动任务">
+      <div class="git-form git-edit__fields">
+        <div class="git-edit__schedule"><ui-switch data-auto-sync label="定时同步"></ui-switch><label>间隔 <ui-stepper data-sync-min aria-label="同步间隔（分钟）" min="1" max="1440" step="1"></ui-stepper> 分钟</label></div>
+        <label data-schedule-field hidden>定时分支<ui-select data-scheduled-branch aria-label="定时分支"></ui-select></label>
+        <p class="git-path" data-schedule-help></p>
+        <div class="git-edit__schedule"><ui-switch data-auto-refresh label="自动刷新"></ui-switch><label>间隔 <ui-stepper data-refresh-min aria-label="刷新间隔（分钟）" min="1" max="1440" step="1"></ui-stepper> 分钟</label></div>
+        <p class="git-path">刷新只检查改动和远端分支。</p>
+      </div>
+    </ui-panel>
+    <p class="git-feedback" role="status"></p>
+    <div class="git-toolbar git-edit__save"><ui-button data-cancel variant="ghost">取消</ui-button><ui-button data-save variant="primary" disabled>保存</ui-button></div>
+  </section>`;
+}
+
+function setOptions(select, options, value = select.value) {
+  const current = select.options;
+  if (current.length === options.length && current.every((item, index) => item.value === options[index][0] && item.label === options[index][1])) {
+    if (value !== select.value && options.some(([option]) => option === value)) select.value = value;
+    return;
+  }
+  select.options = options.map(([value, label]) => ({ value, label }));
+  if (options.some(([option]) => option === value)) select.value = value;
+  else if (options.length) select.value = options[0][0];
+}
+
+export function bindEdit({ repo, from = "git-projects", returnTo = "list" }) {
+  const page = document.querySelector(".git-edit");
+  const get = name => field(page, name);
+  const feedback = page.querySelector("[role=status]");
+  const back = project => returnTo !== "list" ? openRepository(project, from, returnTo) : navigate(from);
+  const source = get("source");
+  const remote = get("remote");
+  const branch = get("branch");
+  const autoSync = get("auto-sync");
+  const autoRefresh = get("auto-refresh");
+  const save = get("save");
+  const exit = () => back(repo);
+  get("path").textContent = repo.localPath;
+  get("back").addEventListener("click", exit);
+  get("cancel").addEventListener("click", exit);
+  let overview;
+  let baseline;
+  let saving = false;
+  let confirmed = false;
+
+  function values() {
+    return {
+      name: get("name").value.trim(),
+      branch: overview?.branch ?? "",
+      target: source.value === "custom" ? { remote: remote.value, branch: branch.value.trim() } : null,
+      autoSync: autoSync.checked,
+      scheduledBranch: get("scheduled-branch").value || null,
+      syncMinutes: Number(get("sync-min").value),
+      autoRefresh: autoRefresh.checked,
+      refreshMinutes: Number(get("refresh-min").value),
+    };
+  }
+  function changed() { return overview && !confirmed && JSON.stringify(values()) !== baseline; }
+  function state() {
+    const selected = values();
+    get("override").hidden = source.value !== "custom";
+    get("sync-min").disabled = !autoSync.checked || saving;
+    get("schedule-field").hidden = !autoSync.checked;
+    get("scheduled-branch").disabled = !autoSync.checked || saving || get("scheduled-branch").options.length < 2;
+    get("refresh-min").disabled = !autoRefresh.checked || saving;
+    get("schedule-help").textContent = get("scheduled-branch").value ? "只在定时分支已检出且工作区干净时写入。"
+      : "请先检出本地分支。";
+    save.disabled = !overview || saving || !selected.name || Boolean(selected.target && (!selected.target.remote || !selected.target.branch));
+  }
+
+  guardNavigation(proceed => {
+    if (saving) return false;
+    if (!changed()) return true;
+    form("放弃编辑？", "放弃修改", "<p>项目设置尚未保存。</p>", async () => () => {
+      confirmed = true;
+      proceed();
+    });
+    return false;
+  }, () => saving || changed());
+  page.addEventListener("input", state);
+  page.addEventListener("change", state);
+  save.addEventListener("click", async () => {
+    if (save.disabled) return;
+    saving = true;
+    state();
+    feedback.textContent = "正在保存…";
+    const edit = values();
+    try {
+      await invoke("edit_git_project", { id: repo.id, edit });
+      confirmed = true;
+      saving = false;
+      back({ ...repo, name: edit.name });
+    } catch (error) {
+      feedback.textContent = String(error);
+    } finally {
+      saving = false;
+      state();
+    }
+  });
+
+  void (async () => {
+    try {
+      overview = await repoRead(repo, { kind: "overview" });
+      if (!page.isConnected) return;
+      const settings = overview.settings;
+      const explicit = Object.hasOwn(settings.targets, overview.branch) ? settings.targets[overview.branch] : null;
+      get("name").value = repo.name;
+      get("current").textContent = overview.branch
+        ? `当前分支 · ${overview.branch} · 同步至 ${gitTarget(overview.status)}` : "当前为分离 HEAD";
+      setOptions(source, [["upstream", "使用 Git 上游"], ["custom", "指定远端分支"]], explicit ? "custom" : "upstream");
+      const remotes = overview.remotes.map(item => [item.name, item.name]);
+      if (explicit?.remote && !remotes.some(([name]) => name === explicit.remote)) remotes.push([explicit.remote, `${explicit.remote}（不可用）`]);
+      setOptions(remote, [["", "选择远端"], ...remotes], explicit?.remote ?? overview.status.target?.remote ?? "");
+      branch.value = explicit?.branch ?? overview.status.target?.branch ?? overview.branch;
+      source.disabled = !overview.branch;
+      const scheduledBranches = [...new Set([settings.scheduledBranch, overview.branch].filter(Boolean))];
+      setOptions(get("scheduled-branch"), scheduledBranches.map(branch => [branch, branch]), settings.scheduledBranch || overview.branch);
+      autoSync.disabled = !scheduledBranches.length;
+      autoSync.checked = settings.autoSync;
+      autoRefresh.checked = settings.autoRefresh;
+      get("sync-min").value = settings.syncMinutes;
+      get("refresh-min").value = settings.refreshMinutes;
+      baseline = JSON.stringify(values());
+      state();
+    } catch (error) {
+      feedback.textContent = String(error);
+    }
+  })();
 }
 
 export function renderRepository() {
   return `<section class="git-workspace">
-    <div class="git-toolbar git-workspace__toolbar">
+    <div class="git-toolbar git-workspace__header">
       <ui-button data-back variant="ghost" size="sm"><i slot="icon" class="ri-arrow-left-line" aria-hidden="true"></i>返回</ui-button>
-      <label>远端<ui-select data-remote aria-label="选择远端" disabled></ui-select></label>
-      <label>浏览分支<ui-select data-branch aria-label="浏览分支" disabled></ui-select></label>
-      <ui-checkbox data-show-remote label="显示远端分支"></ui-checkbox>
-      <ui-button data-switch variant="ghost" size="sm" disabled>检出分支</ui-button>
-      <div class="git-toolbar git-workspace__actions">
-        <ui-button data-add-remote variant="ghost" size="sm" disabled>添加远端</ui-button>
-        <ui-button data-fetch variant="ghost" size="sm" disabled>获取</ui-button>
-        <ui-button data-pull size="sm" disabled><i slot="icon" class="ri-download-line" aria-hidden="true"></i>拉取</ui-button>
-        <ui-button data-push variant="primary" size="sm" disabled><i slot="icon" class="ri-upload-line" aria-hidden="true"></i>推送</ui-button>
-      </div>
+      <p class="git-path" data-location></p>
+      <ui-button data-edit variant="ghost" size="sm"><i slot="icon" class="ri-pencil-line" aria-hidden="true"></i>编辑项目</ui-button>
     </div>
-    <p class="git-path" data-location></p>
-    <div class="git-toolbar">
-      <ui-segmented-control data-view value="history" aria-label="仓库内容"></ui-segmented-control>
-      <ui-button data-refresh variant="ghost" size="sm"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>刷新</ui-button>
-    </div>
+    <ui-segmented-control data-view value="sync" aria-label="Git 项目页面"></ui-segmented-control>
     <p class="git-feedback" role="status"></p>
     <div data-content></div>
   </section>`;
-}
-
-function setOptions(select, options) {
-  const previous = select.value;
-  select.options = options.map(([value, label]) => ({ value, label, selected: value === previous }));
-  select.disabled = options.length <= 1;
 }
 
 const fileActions = {
@@ -200,237 +481,447 @@ function invokeFile(command, args) {
   return invoke(command, args);
 }
 
-export function bindRepository({ repo }) {
+export function bindRepository({ repo, from = "git-projects", view: initial = "sync", path }) {
   const page = document.querySelector(".git-workspace");
   const get = name => field(page, name);
   const content = get("content");
-  const remote = get("remote");
-  const branch = get("branch");
   const view = get("view");
-  const status = page.querySelector("[role=status]");
-  const read = request => invoke("read_git_project", { id: repo.id, request });
+  const feedback = page.querySelector("[role=status]");
+  const read = request => repoRead(repo, request);
   let overview;
-  let working = false;
-  let revision = 0;
-  let disposeFiles;
+  let working = "";
+  let mountedView;
+  let generation = 0;
+  let refreshRevision = 0;
+  let cleanup;
+  let stop;
+  let selectedPath = path;
+  let showChanges = initial === "changes";
+  let branchFilter = "";
+  let showRemote = false;
+  let graphSelection;
+
   view.options = [
-    { value: "history", label: "提交记录" },
-    { value: "changes", label: "变更" },
-    { value: "files", label: "本地文件" },
+    { value: "sync", label: "同步" },
+    { value: "history", label: "提交与历史" },
+    { value: "files", label: "文件整理" },
   ];
+  view.value = showChanges ? "history" : initial;
+  get("location").textContent = get("location").title = repo.localPath;
+  get("back").addEventListener("click", () => navigate(from));
+  get("edit").addEventListener("click", () => openEdit(repo, from, showChanges && view.value === "history" ? "changes" : view.value));
+  view.addEventListener("change", () => { if (overview) draw(); });
+  function say(text) { if (page.isConnected) feedback.textContent = text; }
+
+  function openChanges(file) {
+    selectedPath = file;
+    showChanges = true;
+    view.value = "history";
+    draw(true);
+    content.querySelector("[data-current-changes]")?.focus();
+  }
 
   function updateControls() {
-    const selected = overview?.branches.find(item => item.reference === branch.value);
-    get("add-remote").disabled = working || !overview;
-    get("fetch").disabled = working || !overview || !remote.value;
-    get("pull").disabled = working || !remote.value || !overview?.branch;
-    get("push").disabled = get("pull").disabled || !overview?.branches.some(item => item.reference === "refs/heads/" + overview.branch);
-    get("switch").disabled = working || !selected || selected.remote;
-    get("refresh").disabled = working || !core();
-    content.inert = working;
-  }
-
-  function updateBranches() {
-    const current = overview.branch ? "当前分支 · " + overview.branch : "当前提交 · 分离 HEAD";
-    const branches = overview.branches.filter(item => item.remote
-      ? get("show-remote").checked && item.name.startsWith(remote.value + "/")
-      : item.name !== overview.branch);
-    setOptions(branch, [["", current], ...branches.map(item => [item.reference, item.name])]);
-    const address = overview.remotes.find(item => item.name === remote.value)?.url;
-    get("location").textContent = [repo.localPath, current, address].filter(Boolean).join(" · ");
-    updateControls();
-  }
-
-  async function refresh(message = "") {
-    if (!page.isConnected) return;
-    working = true;
-    updateControls();
-    status.textContent = message || "正在读取仓库…";
-    try {
-      overview = await read({ kind: "overview" });
-      if (!page.isConnected) return;
-      const remotes = overview.remotes.map(item => [item.name, item.name]);
-      setOptions(remote, remotes.length ? remotes : [["", "未配置远端"]]);
-      updateBranches();
-      await drawView();
-      status.textContent = message;
-    } catch (error) {
-      overview = undefined;
-      status.textContent = String(error);
-    } finally {
-      working = false;
-      updateControls();
+    get("edit").disabled = Boolean(working);
+    for (const control of content.querySelectorAll("[data-git-write]")) {
+      control.disabled = Boolean(working) || control.hasAttribute("data-unavailable");
     }
   }
 
-  async function mutate(action, label) {
-    if (working || !overview) throw new Error("请等待当前操作完成。");
-    working = true;
-    updateControls();
-    status.textContent = "正在" + label + "…";
-    let message = label + "完成。";
+  async function refresh(force = false) {
+    if (!page.isConnected) return;
+    const revision = ++refreshRevision;
     try {
-      await invoke("manage_git_project", { id: repo.id, action });
-      if (action.kind === "switch") branch.value = "";
+      const loaded = await read({ kind: "overview" });
+      if (!page.isConnected || revision !== refreshRevision) return;
+      const changedTip = overview?.status?.remoteHead !== loaded.status.remoteHead || overview?.status?.head !== loaded.status.head;
+      overview = loaded;
+      draw(force || (changedTip && view.value === "history" && !showChanges));
     } catch (error) {
-      message = String(error);
+      if (revision === refreshRevision) say(String(error));
+    }
+  }
+
+  async function run(label, action, after) {
+    if (working) throw new Error("请等待当前操作完成。");
+    working = label;
+    updateControls();
+    say(label);
+    let result;
+    try {
+      result = await action();
+    } catch (error) {
+      say(String(error));
       throw error;
     } finally {
-      await refresh(message);
-      working = false;
+      working = "";
+      await refresh(Boolean(after));
       updateControls();
     }
-  }
-
-  function resetFiles() {
-    disposeFiles?.();
-    disposeFiles = undefined;
-  }
-
-  async function drawView() {
-    const token = ++revision;
-    const live = () => page.isConnected && token === revision;
-    if (view.value === "files" && disposeFiles) return;
-    resetFiles();
-    if (view.value === "files") {
-      content.innerHTML = files.render();
-      disposeFiles = files.bindEvents({ project: repo, embedded: true, scope: content, invoke: invokeFile });
-      return;
+    if (page.isConnected) {
+      say(result?.phase ? (view.value === "sync" ? "" : gitResultText(result)) : "操作完成");
+      after?.(result);
     }
+    return result;
+  }
 
-    const split = node("div", "", "git-split");
-    const list = node("div", "正在读取…", "git-split__list");
-    const preview = node("div", "请选择一项查看差异。", "git-split__preview");
-    split.append(list, preview);
-    content.replaceChildren(split);
-    let diffRevision = 0;
-    function diffRow(title, request) {
-      const row = node("button", title, "git-row");
-      row.type = "button";
-      row.setAttribute("aria-pressed", "false");
-      row.addEventListener("click", async () => {
-        const requestId = ++diffRevision;
-        const current = () => live() && requestId === diffRevision;
-        for (const item of list.querySelectorAll(".git-row")) item.setAttribute("aria-pressed", String(item === row));
-        preview.textContent = "正在读取差异…";
-        try {
-          const result = await read(request);
-          if (!current()) return;
-          const diff = node("pre", result.text || "没有可显示的文本差异。", "git-diff");
-          diff.tabIndex = 0;
-          preview.replaceChildren(diff);
-          if (result.truncated) preview.append(node("p", "差异较长，仅显示开头。", "git-path"));
-        } catch (error) {
-          if (current()) preview.textContent = String(error);
-        }
+  function doRun(label, action, after) {
+    void run(label, action, after).catch(() => {});
+  }
+
+  const mutation = action => invoke("manage_git_project", { id: repo.id, action });
+  const synchronize = (mode, expected) => invoke("run_git_project_sync", { id: repo.id, mode, expected });
+  const refreshStatus = () => invoke("refresh_git_project", { id: repo.id });
+  function writeControl(control, unavailable = false) {
+    control.dataset.gitWrite = "";
+    control.toggleAttribute("data-unavailable", unavailable);
+    return control;
+  }
+
+  function drawSync() {
+    if (mountedView !== "sync") {
+      content.innerHTML = `<ui-panel class="git-overview">
+        <header class="git-overview__header"><div><p class="git-path" data-target></p><h3 data-status><i aria-hidden="true"></i><span></span></h3></div>
+          <div class="git-toolbar"><ui-button data-refresh size="sm" variant="ghost"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>刷新状态</ui-button>
+          <ui-button data-sync size="sm" variant="primary">立即同步</ui-button></div>
+        </header>
+        <dl class="git-overview__counts"><div><dt>待提交文件</dt><dd data-changed></dd></div><div><dt>待推送提交</dt><dd data-ahead></dd></div><div><dt>待拉取提交</dt><dd data-behind></dd></div></dl>
+        <p class="git-path" data-checked></p><p class="git-path" data-verified></p><p class="git-path" data-scheduled></p><p class="git-feedback" data-action></p>
+        <div class="git-toolbar" data-next></div>
+      </ui-panel>
+      <details class="git-operations"><summary>分支与远端操作</summary>
+        <div class="git-toolbar"><ui-select data-local aria-label="本地分支"></ui-select><ui-button data-switch size="sm">检出分支</ui-button>
+          <ui-select data-remote aria-label="获取的远端"></ui-select><ui-button data-fetch size="sm">获取</ui-button><ui-button data-add size="sm" variant="ghost">添加远端</ui-button>
+          <ui-button data-pull size="sm">拉取</ui-button><ui-button data-push size="sm">推送</ui-button>
+        </div>
+      </details>`;
+      const control = name => field(content, name);
+      control("refresh").addEventListener("click", () => doRun("正在检查…", refreshStatus));
+      control("sync").addEventListener("click", () => doRun("正在同步…", () => synchronize("sync", null), result => {
+        if (result.phase === "dirty") openChanges();
+      }));
+      control("fetch").addEventListener("click", () => {
+        const remote = control("remote").value;
+        doRun("正在获取…", async () => {
+          await mutation({ kind: "fetch", remote });
+          return refreshStatus();
+        }, () => {});
       });
-      return row;
+      control("switch").addEventListener("click", () => {
+        const reference = control("local").value;
+        form("检出分支", "检出", "<p data-target></p>", async () => {
+          await run("正在检出…", () => mutation({ kind: "switch", reference }), () => {});
+        }, body => { field(body, "target").textContent = control("local").options.find(item => item.value === reference)?.label ?? reference; });
+      });
+      control("add").addEventListener("click", () => form("添加远端", "添加",
+        '<label>远端名称<ui-input data-name value="origin" aria-label="远端名称"></ui-input></label><label>远端地址<ui-input data-url aria-label="远端地址"></ui-input></label>',
+        body => run("正在添加…", () => mutation({ kind: "addRemote", name: field(body, "name").value.trim(), url: field(body, "url").value.trim() }), () => {}).then(() => undefined)));
+      for (const [mode, label] of [["pull", "拉取"], ["push", "推送"]]) {
+        control(mode).addEventListener("click", () => confirmTransfer(mode, label));
+      }
     }
-    try {
-      if (view.value === "history") {
-        const reference = branch.value;
-        let offset = 0;
-        const more = button("加载更多", loadHistory);
-        async function loadHistory() {
-          more.disabled = true;
-          try {
-            const commits = await read({ kind: "history", reference, offset });
-            if (!live()) return;
-            if (!offset) list.replaceChildren();
-            more.remove();
-            for (const commit of commits) {
-              const row = diffRow(commit.subject || "（无提交说明）", { kind: "commitDiff", hash: commit.hash });
-              row.append(node("small", [commit.hash.slice(0, 8), commit.author, new Date(commit.date).toLocaleString()].join(" · ")));
-              list.append(row);
-            }
-            if (!offset && !commits.length) list.textContent = "此分支暂无提交。";
-            offset += commits.length;
-            if (commits.length === 40) list.append(more);
-          } catch (error) {
-            if (!live()) return;
-            if (offset) status.textContent = String(error);
-            else list.textContent = String(error);
-          } finally {
-            more.disabled = false;
-          }
+    const control = name => field(content, name);
+    const { status, settings } = overview;
+    const outcome = gitOutcome(status, working, settings.refreshMinutes);
+    control("target").textContent = `${status.branch || "分离 HEAD"} → ${gitTarget(status)}`;
+    control("target").title = overview.remotes.find(remote => remote.name === status.target?.remote)?.url ?? "";
+    control("status").querySelector("i").className = outcome.icon;
+    control("status").querySelector("i").dataset.tone = outcome.tone;
+    control("status").querySelector("span").textContent = outcome.label;
+    for (const key of ["changed", "ahead", "behind"]) control(key).textContent = status[key] ?? "—";
+    control("checked").textContent = gitChecked(status);
+    control("verified").textContent = status.verifiedAt && (status.phase === "failed" || status.remoteError)
+      ? `上次核对远端 · ${new Date(status.verifiedAt * 1000).toLocaleString()}` : "";
+    control("scheduled").textContent = settings.autoSync
+      ? settings.scheduledBranch === status.branch
+        ? `定时同步 · 每 ${settings.syncMinutes} 分钟`
+        : `定时同步等候分支 · ${settings.scheduledBranch}`
+      : "";
+    control("action").textContent = outcome.action;
+    const next = [];
+    if (status.changed) next.push(button("核对待提交文件", () => openChanges(), "secondary"));
+    if (!status.target && status.branch) next.push(button("设置同步目标", () => openEdit(repo, from, "sync"), "secondary"));
+    if (status.phase === "missingBranch" && status.head) next.push(writeControl(button("发布分支…", () => confirmTransfer("publish", "发布分支"), "secondary")));
+    if (control("next").dataset.phase !== `${status.phase}:${status.changed}:${Boolean(status.target)}`) {
+      control("next").dataset.phase = `${status.phase}:${status.changed}:${Boolean(status.target)}`;
+      control("next").replaceChildren(...next);
+    }
+    const local = overview.branches.filter(item => !item.remote && item.name !== status.branch);
+    setOptions(control("local"), local.length ? local.map(item => [item.reference, item.name]) : [["", "没有其他本地分支"]]);
+    const remotes = overview.remotes.map(item => [item.name, item.name]);
+    setOptions(control("remote"), remotes.length ? remotes : [["", "未配置远端"]], control("remote").value || status.target?.remote);
+    writeControl(control("switch"), !local.length);
+    writeControl(control("fetch"), !remotes.length);
+    for (const action of ["refresh", "sync", "add"]) writeControl(control(action));
+    for (const mode of ["pull", "push"]) writeControl(control(mode), !status.target || !status.head || !status.branch);
+    updateControls();
+  }
+
+  function confirmTransfer(mode, label) {
+    const { branch, target } = overview.status;
+    if (!target) return;
+    form(`确认${label}`, label, '<p data-target></p><p data-effect></p>',
+      async () => {
+        await run(`正在${label}…`, () => synchronize(mode, { branch, target }), result => {
+          if (result.phase === "dirty") openChanges();
+        });
+      }, body => {
+        field(body, "target").textContent = `${branch} → ${target.remote}/${target.branch}`;
+        field(body, "effect").textContent = mode === "pull" ? "工作区干净且仅落后时快进拉取。"
+          : mode === "publish" ? "在远端创建这个分支并推送当前提交。"
+          : "工作区干净且仅领先时推送现有提交。";
+      });
+  }
+
+  function draw(force = false) {
+    if (!overview) return;
+    const current = view.value;
+    if (!force && current === mountedView && current !== "sync") return;
+    const revision = ++generation;
+    const live = () => page.isConnected && revision === generation;
+    if (current !== mountedView || current !== "sync") {
+      cleanup?.();
+      cleanup = undefined;
+      content.replaceChildren();
+    }
+    if (current === "sync") drawSync();
+    else if (current === "files") {
+      const toolbar = node("div", "", "git-toolbar git-file-toolbar");
+      toolbar.append(button("查看待提交改动", () => openChanges(), "secondary"));
+      const browser = node("div");
+      browser.innerHTML = files.render();
+      content.append(toolbar, browser);
+      cleanup = files.bindEvents({ project: repo, embedded: true, scope: browser, invoke: invokeFile,
+        entryAction: (entry, directory) => {
+          if (!entry.gitStatus || entry.directory) return;
+          openChanges([...directory, entry.name].join("/"));
+        } });
+    } else {
+      const toolbar = node("div", "", "git-toolbar git-history-toolbar");
+      const tabs = node("ui-segmented-control");
+      tabs.setAttribute("aria-label", "提交记录与工作区改动");
+      tabs.dataset.currentChanges = "";
+      tabs.options = [{ value: "log", label: "提交图" }, { value: "changes", label: "待提交改动" }];
+      tabs.value = showChanges ? "changes" : "log";
+      tabs.addEventListener("change", () => {
+        showChanges = tabs.value === "changes";
+        draw(true);
+        content.querySelector("[data-current-changes]")?.focus();
+      });
+      toolbar.append(tabs);
+      const body = node("div");
+      content.append(toolbar, body);
+      if (showChanges) drawChanges(body, live);
+      else drawHistory(toolbar, body, live);
+    }
+    mountedView = current;
+    updateControls();
+  }
+
+  function splitView(body, label) {
+    const split = node("div", "", "git-split");
+    const list = node("div", "", "git-split__list");
+    const preview = node("div", label, "git-split__preview");
+    split.append(list, preview);
+    body.append(split);
+    return { list, preview };
+  }
+
+  function diffs(preview, live) {
+    let revision = 0;
+    return async (request, title) => {
+      const selected = ++revision;
+      preview.textContent = "正在读取差异…";
+      try {
+        const diff = await read(request);
+        if (!live() || selected !== revision) return;
+        const text = node("pre", diff.text || "没有可显示的文本差异。", "git-diff");
+        text.tabIndex = 0;
+        preview.replaceChildren(node("h3", title), text);
+        if (diff.truncated) preview.append(node("p", "差异较长，仅显示开头。", "git-path"));
+      } catch (error) {
+        if (live() && selected === revision) preview.textContent = String(error);
+      }
+    };
+  }
+
+  function drawHistory(toolbar, body, live) {
+    const branches = node("ui-select");
+    branches.setAttribute("aria-label", "筛选历史分支");
+    const remote = node("ui-checkbox");
+    remote.setAttribute("label", "其他远端分支");
+    remote.checked = showRemote;
+    const target = gitTarget(overview.status);
+    const available = overview.branches.filter(item => (!item.remote && item.name !== overview.branch) || (item.remote && showRemote && item.name !== target));
+    const rootLabel = overview.status.target ? "当前分支及上游" : "当前分支";
+    toolbar.append(branches, remote, writeControl(button("刷新", () => doRun("正在检查…", refreshStatus, () => {}))));
+    setOptions(branches, [["", rootLabel], ...available.map(item => [item.reference, item.name])], branchFilter);
+    branchFilter = branches.value;
+    branches.addEventListener("change", () => {
+      branchFilter = branches.value;
+      graphSelection = undefined;
+      draw(true);
+      content.querySelector('[aria-label="筛选历史分支"]')?.focus();
+    });
+    remote.addEventListener("change", () => {
+      showRemote = remote.checked;
+      draw(true);
+      content.querySelector('ui-checkbox[label="其他远端分支"]')?.focus();
+    });
+    const { list, preview } = splitView(body, "选择提交以查看文件与差异。");
+    list.parentElement.classList.add("git-split--history");
+    list.classList.add("git-history-list");
+    const viewport = node("div", "", "git-history-list__graph");
+    const selected = node("div", "", "git-commit-detail");
+    const patch = node("div");
+    preview.replaceChildren(selected, patch);
+    list.append(viewport);
+    let commits = [];
+    let selectionRevision = 0;
+    let graph;
+    const more = button("加载更多", () => void load());
+    const showDiff = diffs(patch, live);
+    async function selectCommit(commit) {
+      graphSelection = commit.hash;
+      const revision = ++selectionRevision;
+      selected.replaceChildren(node("h3", commit.subject || "（无提交说明）"), node("p", commit.hash, "git-path"), node("p", "正在读取文件…", "git-path"));
+      patch.replaceChildren();
+      try {
+        const entries = await read({ kind: "commitFiles", hash: commit.hash });
+        if (!live() || revision !== selectionRevision) return;
+        selected.lastElementChild.remove();
+        const paths = node("div", "", "git-commit-detail__files");
+        const showFile = (entry, row) => {
+          for (const button of paths.querySelectorAll("button")) button.setAttribute("aria-pressed", String(button === row));
+          void showDiff({ kind: "commitDiff", hash: commit.hash, path: entry?.path ?? null }, entry?.path || "完整差异");
+        };
+        const all = node("button", `变更文件 · ${entries.length} · 完整差异`, "git-row");
+        all.type = "button";
+        all.addEventListener("click", () => showFile(null, all));
+        paths.append(all);
+        for (const entry of entries) {
+          const row = node("button", `${entry.status} · ${entry.path}`, "git-row");
+          row.type = "button";
+          row.addEventListener("click", () => showFile(entry, row));
+          paths.append(row);
         }
-        await loadHistory();
-      } else {
-        const changes = await read({ kind: "changes" });
+        selected.append(paths);
+        showFile(entries[0], paths.children[1] ?? all);
+      } catch (error) {
+        if (live() && revision === selectionRevision) selected.append(node("p", String(error), "git-feedback"));
+      }
+    }
+
+    async function load() {
+      more.disabled = true;
+      if (!commits.length) viewport.textContent = "正在载入提交…";
+      try {
+        const batch = await read({ kind: "history", reference: branchFilter, offset: commits.length });
+        if (!live()) return;
+        const existing = new Set(commits.map(({ hash }) => hash));
+        commits = [...commits, ...batch.filter(({ hash }) => !existing.has(hash))];
+        if (!commits.length) {
+          viewport.textContent = "此分支暂无提交。";
+          return;
+        }
+        if (graph) graph.update({ commits, selectedHash: graphSelection });
+        else {
+          const selection = commits.find(commit => commit.hash === graphSelection) ?? commits[0];
+          graph = createCommitGraph(viewport, { commits, selectedHash: selection.hash, onSelect: selectCommit });
+          void selectCommit(selection);
+        }
+        if (batch.length === 40) list.append(more);
+        else {
+          if (more.contains(document.activeElement)) viewport.querySelector("[role=listbox]")?.focus();
+          more.remove();
+        }
+      } catch (error) {
+        if (live()) {
+          if (graph) say(String(error));
+          else viewport.textContent = String(error);
+        }
+      } finally {
+        more.disabled = false;
+      }
+    }
+    cleanup = () => graph?.destroy();
+    void load();
+  }
+
+  function drawChanges(body, live) {
+    const footer = node("div", "", "git-toolbar git-commit-actions");
+    body.append(footer);
+    const { list, preview } = splitView(body, "选择文件以核对差异。");
+    const showDiff = diffs(preview, live);
+    list.textContent = "正在读取改动…";
+    void (async () => {
+      try {
+        const { changes, status, index } = await read({ kind: "changes" });
         if (!live()) return;
         const staged = changes.filter(item => ![" ", "?"].includes(item.index));
         const unstaged = changes.filter(item => item.worktree !== " ");
-        const commit = button("提交暂存内容", () => form("提交变更", "提交",
-          '<label>提交说明<ui-input data-message></ui-input></label>', body =>
-            mutate({ kind: "commit", message: field(body, "message").value }, "提交")), "primary");
-        commit.disabled = !staged.length;
-        list.replaceChildren(commit);
-        for (const [label, items, isStaged] of [["已暂存", staged, true], ["工作区变更", unstaged, false]]) {
-          list.append(node("h3", label + " · " + items.length));
-          for (const item of items) {
+        const canEdit = !["inProgress", "detached"].includes(status.phase);
+        footer.append(node("span", `已暂存 ${staged.length} · 工作区 ${unstaged.length}`, "git-path"));
+        for (const [sync, label, variant] of [[false, "仅提交", "secondary"], [true, "提交并同步", "primary"]]) {
+          footer.append(writeControl(button(label, () => form(label, label,
+            '<p data-scope></p><label>提交说明<ui-textarea data-message aria-label="提交说明"></ui-textarea></label>',
+            async dialog => {
+              const message = field(dialog, "message").value.trim();
+              if (!message) throw new Error("请输入提交说明。");
+              await run("正在提交…", () => mutation({
+                kind: "commitReviewed", message, expectedBranch: status.branch, expectedHead: status.head, expectedIndex: index, sync,
+              }), () => {});
+            }, dialog => {
+              field(dialog, "scope").textContent = `提交暂存区中的 ${staged.length} 个文件到「${status.branch}」。${sync ? ` 随后尝试同步至 ${gitTarget(status)}。` : ""}`;
+            }), variant), !canEdit || !staged.length));
+        }
+        list.replaceChildren();
+        let restore;
+        for (const [heading, entries, isStaged] of [["已暂存", staged, true], ["工作区改动", unstaged, false]]) {
+          list.append(node("h3", `${heading} · ${entries.length}`));
+          for (const entry of entries) {
             const line = node("div", "", "git-change");
-            const row = diffRow(item.path, { kind: "diff", path: item.path, staged: isStaged });
-            row.title = item.path;
-            row.prepend(node("span", isStaged ? item.index : item.worktree, "git-change__code"));
+            const row = node("button", entry.path, "git-row");
+            row.type = "button";
+            row.title = entry.path;
+            row.setAttribute("aria-pressed", "false");
+            row.prepend(node("span", isStaged ? entry.index : entry.worktree, "git-change__code"));
+            const choose = () => {
+              for (const item of list.querySelectorAll(".git-row")) item.setAttribute("aria-pressed", String(item === row));
+              selectedPath = entry.path;
+              void showDiff({ kind: "diff", path: entry.path, staged: isStaged }, `${heading} · ${entry.path}`);
+            };
+            row.addEventListener("click", choose);
+            if (entry.path === selectedPath) restore = { row, choose };
             const label = isStaged ? "取消暂存" : "暂存";
-            line.append(row, button(label, () => {
-              void mutate({ kind: isStaged ? "unstage" : "stage", path: item.path }, label).catch(error => {
-                status.textContent = String(error);
-              });
-            }));
+            const stage = writeControl(button(label, () => {
+              selectedPath = entry.path;
+              doRun(`正在${label}…`, () => mutation({ kind: isStaged ? "unstage" : "stage", path: entry.path }), () => {});
+            }), !canEdit);
+            stage.setAttribute("title", `${label} ${entry.path}`);
+            line.append(row, stage);
             list.append(line);
           }
         }
+        if (restore) restore.choose();
         if (!changes.length) preview.textContent = "工作区干净。";
+        else if (status.phase === "inProgress") preview.prepend(node("p", status.message, "git-feedback"));
+        updateControls();
+      } catch (error) {
+        if (live()) list.textContent = String(error);
       }
-    } catch (error) {
-      if (live()) list.textContent = String(error);
-    }
+    })();
   }
 
-  function run(action, label) {
-    void mutate(action, label).catch(error => { status.textContent = String(error); });
-  }
-  get("back").addEventListener("click", () => navigate("git-projects"));
-  get("refresh").addEventListener("click", () => { resetFiles(); void refresh(); });
-  view.addEventListener("change", () => { if (overview) void drawView(); });
-  branch.addEventListener("change", () => {
-    updateControls();
-    if (view.value === "history") void drawView();
-  });
-  for (const control of [remote, get("show-remote")]) {
-    control.addEventListener("change", () => {
-      if (!overview) return;
-      updateBranches();
-      if (view.value === "history") void drawView();
-    });
-  }
-  get("switch").addEventListener("click", () => {
-    resetFiles();
-    run({ kind: "switch", reference: branch.value }, "检出分支");
-  });
-  get("fetch").addEventListener("click", () => run({ kind: "fetch", remote: remote.value }, "获取"));
-  for (const [kind, label] of [["pull", "拉取"], ["push", "推送"]]) {
-    get(kind).addEventListener("click", () => {
-      const action = { kind, remote: remote.value, branch: overview.branch };
-      form("确认" + label, label, '<p data-target></p><p>' +
-        (kind === "pull" ? "仅快进更新。分支有分叉时会停止。" : "推送当前分支已提交的内容。") + "</p>", () => {
-        if (kind === "pull") resetFiles();
-        return mutate(action, label);
-      }, body => {
-        field(body, "target").textContent = label + "当前分支 " + action.branch + " · 远端 " + action.remote;
-      });
-    });
-  }
-  get("add-remote").addEventListener("click", () => form("添加远端", "添加",
-    '<label>远端名称<ui-input data-name value="origin"></ui-input></label><label>远端地址<ui-input data-url></ui-input></label>', async body => {
-      const name = field(body, "name").value.trim();
-      const url = field(body, "url").value.trim();
-      await mutate({ kind: "addRemote", name, url }, "添加远端");
-      remote.value = name;
-      if (overview) updateBranches();
-    }));
-  if (core()) void refresh();
-  else status.textContent = "请在桌面应用中打开 Git 仓库。";
-  return () => { revision++; resetFiles(); };
+  if (core()) {
+    say("正在读取仓库…");
+    void refresh().then(() => { if (overview && feedback.textContent === "正在读取仓库…") say(""); });
+    void window.__TAURI__.event.listen(gitProjectsChanged, () => {
+      if (!working) void refresh();
+    }).then(unlisten => {
+      if (page.isConnected) stop = unlisten;
+      else unlisten();
+    }).catch(error => say(String(error)));
+  } else say("请在桌面应用中打开 Git 仓库。");
+  return () => { generation++; cleanup?.(); stop?.(); };
 }

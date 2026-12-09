@@ -23,6 +23,7 @@
   padding: 3px;
 }
 .tray-popup-tags[hidden] { display: none; }
+.tray-popup-page ui-button[hidden] { display: none; }
 .tray-popup-tags > ui-tag { flex: none; max-inline-size: 85%; }
 .tray-popup-tags .ui-tag__filter { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tray-popup-footer p {
@@ -49,9 +50,11 @@
   block-size: 28px;
 }
 .tray-project__icon img { max-inline-size: 100%; max-block-size: 100%; object-fit: contain; }
+.tray-project__icon > .ri-git-repository-line { color: var(--accent-base); font-size: var(--project-glyph-size); }
 .tray-project__text { display: grid; min-inline-size: 0; line-height: 1.4; }
 .tray-project__text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tray-project__status { display: flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: var(--font-size-sm); }
+.tray-project__status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tray-project__status [data-tone="success"] { color: #188053; }
 .tray-project__status [data-tone="warning"] { color: #a66513; }
 .tray-project__status [data-tone="error"] { color: var(--danger); }

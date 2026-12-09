@@ -20,6 +20,7 @@ import * as homeView from "./features/home.js";
 import * as projectView from "./features/project.js";
 import * as fileBrowser from "./features/file-browser.js";
 import * as gitProjects from "./features/git-projects.js";
+import { gitOpenFromTray } from "./features/git-status.js";
 import * as controlsView from "./features/controls.js";
 import * as cardsView from "./features/cards.js";
 import * as syncSettingsView from "./features/sync-settings.js";
@@ -94,6 +95,14 @@ function registerRoutes() {
     windowTitle: ({ repo }) => repo.name,
     render: gitProjects.renderRepository,
     bindEvents: gitProjects.bindRepository,
+  });
+  registerRoute({
+    path: "git-project-edit",
+    title: "编辑 Git 项目",
+    showInNav: false,
+    navParent: "git-projects",
+    render: gitProjects.renderEdit,
+    bindEvents: gitProjects.bindEdit,
   });
 
   if (import.meta.env.DEV) {
@@ -209,6 +218,15 @@ async function init() {
 
   // 默认导航到主页
   navigate("home");
+  void window.__TAURI__?.event.listen(gitOpenFromTray, async ({ payload }) => {
+    try {
+      const repos = await window.__TAURI__.core.invoke("list_git_projects");
+      const repo = repos.find(project => project.id === payload?.id);
+      if (repo) gitProjects.openRepository(repo, "git-projects", payload.view === "changes" ? "changes" : "sync");
+    } catch (error) {
+      console.error("[tray] 无法打开 Git 项目", error);
+    }
+  });
   initSyncStatusRefresh();
   void updatesView.initUpdates();
 }

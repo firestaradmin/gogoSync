@@ -97,7 +97,7 @@ function fileSize(size) {
   return `${byteFormat.format(size)} ${units[unit]}`;
 }
 
-export function bindEvents({ project, embedded = false, scope = document, invoke = window.__TAURI__?.core?.invoke } = {}) {
+export function bindEvents({ project, embedded = false, scope = document, invoke = window.__TAURI__?.core?.invoke, entryAction } = {}) {
   const home = scope.querySelector("#back-from-file-browser");
   const explorer = scope.querySelector("#open-file-browser-directory");
   home.querySelector("button").setAttribute("aria-label", "返回项目列表");
@@ -212,6 +212,10 @@ export function bindEvents({ project, embedded = false, scope = document, invoke
       item.dataset.directory = String(entry.directory);
       const name = node("span", "file-browser__filename");
       name.append(glyph(entry.directory ? "ri-folder-3-fill" : "ri-file-line"), node("span", "", entry.name));
+      if (entry.gitStatus) {
+        name.append(node("span", "file-browser__git-status", entry.gitStatus));
+        item.title += ` · ${entry.gitStatus}`;
+      }
       item.append(name,
         node("span", "file-browser__column", entry.directory ? "文件夹" : extension(entry) || "文件"),
         node("span", "file-browser__column", fileSize(entry.size)),
@@ -318,6 +322,13 @@ export function bindEvents({ project, embedded = false, scope = document, invoke
   actions = bindFileActions({
     page, project, entries, pane: page.querySelector(".file-browser__list"), getPath: () => path,
     openDirectory, openInExplorer, openPreview, refresh, invoke, feedback,
+    ...(entryAction ? { entryMenu(name) {
+      const entry = listing.find(item => item.name === name);
+      if (entry?.gitStatus && !entry.directory) {
+        return [{ label: "查看 Git 改动", icon: "ri-git-commit-line", onClick: () => entryAction(entry, path.slice()) }];
+      }
+      return [];
+    } } : {}),
   });
   function resetTree() {
     tree.replaceChildren(makeTreeItem(project.name, [], true));
