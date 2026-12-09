@@ -95,7 +95,7 @@ function updateTagFilters() {
   tagChoices = choices;
   for (const tag of selectedTags) if (!tags.has(tag)) selectedTags.delete(tag);
   tagFilters.hidden = !options.length;
-  tagFilters.replaceChildren(...[["", "全部标签"], ...options].map(([key, label]) => {
+  tagFilters.replaceChildren(...(options.length ? [["", "全部标签"], ...options] : []).map(([key, label]) => {
     const chip = document.createElement("ui-tag");
     chip.dataset.tag = key;
     chip.setAttribute("variant", "filter");

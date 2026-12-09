@@ -674,6 +674,7 @@ pub enum Action {
         expected_branch: String,
         expected_head: Option<String>,
         expected_index: String,
+        expected: Option<sync_state::Expected>,
         sync: bool,
     },
 }
@@ -804,6 +805,7 @@ pub async fn manage_git_project(
                     expected_branch,
                     expected_head,
                     expected_index,
+                    expected,
                     sync: true,
                 } => {
                     return sync_state::commit_and_sync(
@@ -814,6 +816,7 @@ pub async fn manage_git_project(
                         expected_branch,
                         expected_head,
                         expected_index,
+                        expected.context("请重新打开提交确认框核对同步目标。")?,
                     )
                     .map(Some)
                 }
@@ -823,6 +826,7 @@ pub async fn manage_git_project(
                     expected_head,
                     expected_index,
                     sync: false,
+                    ..
                 } => {
                     sync_state::verify_commit(
                         root,

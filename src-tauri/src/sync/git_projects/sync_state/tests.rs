@@ -179,10 +179,12 @@ fn sync_fast_forwards_pushes_and_stops_on_divergence() -> Result<()> {
     let repos = Repositories::new()?;
     let local = &repos.local;
     let settings = Settings::default();
+    git(local, &["config", "branch.topic.mergeOptions", "--squash"])?;
     repos.publish_other("remote.txt")?;
     let pulled = synchronized(local, &settings, Mode::Sync, None);
     assert_eq!(pulled.phase, Phase::Equal, "{pulled:?}");
     assert_eq!(head(local), repos.remote_tip());
+    assert!(changes(local)?.is_empty());
     assert_eq!(fs::read_to_string(local.join("remote.txt"))?, "remote.txt");
     commit_file(local, "local.txt", "local")?;
     let pending = check(local, &settings);
@@ -202,6 +204,209 @@ fn sync_fast_forwards_pushes_and_stops_on_divergence() -> Result<()> {
         (before_local, before_remote)
     );
     assert!(!local.join("divergent-b.txt").exists());
+    Ok(())
+}
+
+fn confirmed(root: &Path) -> Result<Expected> {
+    let status = local_status(root, &Settings::default())?;
+    Ok(Expected {
+        branch: status.branch,
+        target: status.target,
+        target_identity: status.target_identity,
+    })
+}
+
+#[test]
+fn confirmation_blocks_target_and_url_changes_including_absent_target() -> Result<()> {
+    for change in ["branch", "url", "pushurl", "absent"] {
+        let repos = Repositories::new()?;
+        let local = &repos.local;
+        let db = Connection::open_in_memory()?;
+        super::super::initialize(&db)?;
+        db.execute(
+            "INSERT INTO repositories VALUES('test','Test','path','root')",
+            [],
+        )?;
+        fs::write(local.join("staged.txt"), "reviewed")?;
+        git(local, &["add", "staged.txt"])?;
+        if change == "absent" {
+            git(local, &["config", "--unset", "branch.topic.merge"])?;
+        }
+        let expected = confirmed(local)?;
+        let before = head(local);
+        let index = index_tree(local)?;
+        match change {
+            "branch" => {
+                git(local, &["config", "branch.topic.merge", "refs/heads/other"])?;
+            }
+            "url" => {
+                git(
+                    local,
+                    &[
+                        "remote",
+                        "set-url",
+                        "upstream",
+                        repos.other.to_str().unwrap(),
+                    ],
+                )?;
+            }
+            "pushurl" => {
+                git(
+                    local,
+                    &[
+                        "config",
+                        "remote.upstream.pushurl",
+                        repos.other.to_str().unwrap(),
+                    ],
+                )?;
+            }
+            _ => {
+                git(
+                    local,
+                    &["config", "branch.topic.merge", "refs/heads/release"],
+                )?;
+            }
+        }
+        let error = commit_and_sync(
+            local,
+            &db,
+            "test",
+            "reviewed".into(),
+            "topic".into(),
+            before.clone(),
+            index.clone(),
+            expected,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("同步目标已改变"),
+            "{change}: {error}"
+        );
+        assert_eq!(head(local), before);
+        assert_eq!(index_tree(local)?, index);
+        assert_eq!(repos.remote_tip(), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn removed_remote_does_not_hide_staged_changes_or_block_local_commit_review() -> Result<()> {
+    let repos = Repositories::new()?;
+    fs::write(repos.local.join("reviewed.txt"), "reviewed")?;
+    git(&repos.local, &["add", "reviewed.txt"])?;
+    // Leave the upstream configuration pointing at a remote that no longer exists.
+    git(
+        &repos.local,
+        &["config", "--remove-section", "remote.upstream"],
+    )?;
+    let status = local_status(&repos.local, &Settings::default())?;
+    assert_eq!(status.phase, Phase::Dirty);
+    assert_eq!(status.staged, 1);
+    assert!(status.target_identity.is_none() && status.remote_error.is_some());
+    verify_commit(
+        &repos.local,
+        &Settings::default(),
+        "topic",
+        status.head.as_deref(),
+        &index_tree(&repos.local)?,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn commit_hook_target_change_preserves_commit_and_refuses_sync() -> Result<()> {
+    let repos = Repositories::new()?;
+    let local = &repos.local;
+    let db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('test','Test','path','root')",
+        [],
+    )?;
+    fs::write(local.join("staged.txt"), "reviewed")?;
+    git(local, &["add", "staged.txt"])?;
+    let before = head(local);
+    let expected = confirmed(local)?;
+    let hook = local.join(".git/hooks/post-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ngit config branch.topic.merge refs/heads/other\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    }
+    let status = commit_and_sync(
+        local,
+        &db,
+        "test",
+        "reviewed".into(),
+        "topic".into(),
+        before.clone(),
+        index_tree(local)?,
+        expected,
+    )?;
+    assert_eq!(status.phase, Phase::Failed);
+    assert!(status
+        .message
+        .unwrap()
+        .contains("提交成功。当前分支或同步目标已改变"));
+    assert_ne!(head(local), before);
+    assert_eq!(repos.remote_tip(), before);
+    assert!(git(&repos.remote, &["show-ref", "--verify", "refs/heads/other"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn exact_push_lease_rejects_deleted_recreated_and_changed_tips() -> Result<()> {
+    for race in [
+        "deleted",
+        "recreated",
+        "advanced",
+        "non-fast-forward",
+        "publish-race",
+    ] {
+        let repos = Repositories::new()?;
+        let local = &repos.local;
+        let checked = check(local, &Settings::default());
+        let target = checked.target.unwrap();
+        let identity = checked.target_identity.unwrap();
+        let original = checked.remote_head.unwrap();
+        commit_file(local, "local.txt", "local")?;
+        let next = head(local).unwrap();
+        match race {
+            "deleted" => {
+                git(&repos.remote, &["update-ref", "-d", "refs/heads/release"])?;
+            }
+            "recreated" | "advanced" => {
+                if race == "recreated" {
+                    git(&repos.remote, &["update-ref", "-d", "refs/heads/release"])?;
+                }
+                repos.publish_other("other.txt")?;
+            }
+            "non-fast-forward" => {
+                repos.publish_other("other.txt")?;
+            }
+            _ => {}
+        }
+        let remote_before = repos.remote_tip();
+        let observed = if race == "publish-race" {
+            None
+        } else if race == "non-fast-forward" {
+            // Have the object locally: the explicit ancestor guard must reject it.
+            verified_tip(local, &target)?;
+            remote_before.as_deref()
+        } else {
+            Some(original.as_str())
+        };
+        assert!(
+            conditional_push(local, &target, &identity, &next, observed).is_err(),
+            "{race}"
+        );
+        assert_eq!(repos.remote_tip(), remote_before, "{race}");
+        assert_eq!(head(local).as_deref(), Some(next.as_str()));
+    }
     Ok(())
 }
 
@@ -234,6 +439,7 @@ fn offline_and_deleted_branch_never_use_cached_tip_to_write() -> Result<()> {
     let expected = Expected {
         branch: "topic".into(),
         target: removed.target,
+        target_identity: removed.target_identity,
     };
     let published = synchronized(&repos.local, &settings, Mode::Publish, Some(&expected));
     assert_eq!(published.phase, Phase::Equal, "{published:?}");
@@ -275,6 +481,11 @@ fn rejected_push_preserves_reviewed_commit_for_retry() -> Result<()> {
         "topic".into(),
         before.clone(),
         index,
+        Expected {
+            branch: "topic".into(),
+            target: configured_target(local, "topic", &Settings::default())?,
+            target_identity: local_status(local, &Settings::default())?.target_identity,
+        },
     )?;
     assert_eq!(status.phase, Phase::Failed, "{status:?}");
     assert!(status.message.unwrap().contains("提交成功。推送失败"));

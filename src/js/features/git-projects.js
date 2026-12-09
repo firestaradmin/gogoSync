@@ -658,15 +658,15 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
   }
 
   function confirmTransfer(mode, label) {
-    const { branch, target } = overview.status;
+    const { branch, target, targetIdentity } = overview.status;
     if (!target) return;
     form(`确认${label}`, label, '<p data-target></p><p data-effect></p>',
       async () => {
-        await run(`正在${label}…`, () => synchronize(mode, { branch, target }), result => {
+        await run(`正在${label}…`, () => synchronize(mode, { branch, target, targetIdentity }), result => {
           if (result.phase === "dirty") openChanges();
         });
       }, body => {
-        field(body, "target").textContent = `${branch} → ${target.remote}/${target.branch}`;
+        field(body, "target").textContent = `${branch} → ${target.remote}/${target.branch} · ${targetIdentity?.fetchUrl ?? "地址不可用"}`;
         field(body, "effect").textContent = mode === "pull" ? "工作区干净且仅落后时快进拉取。"
           : mode === "publish" ? "在远端创建这个分支并推送当前提交。"
           : "工作区干净且仅领先时推送现有提交。";
@@ -870,9 +870,10 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
               if (!message) throw new Error("请输入提交说明。");
               await run("正在提交…", () => mutation({
                 kind: "commitReviewed", message, expectedBranch: status.branch, expectedHead: status.head, expectedIndex: index, sync,
+                expected: { branch: status.branch, target: status.target, targetIdentity: status.targetIdentity },
               }), () => {});
             }, dialog => {
-              field(dialog, "scope").textContent = `提交暂存区中的 ${staged.length} 个文件到「${status.branch}」。${sync ? ` 随后尝试同步至 ${gitTarget(status)}。` : ""}`;
+              field(dialog, "scope").textContent = `提交暂存区中的 ${staged.length} 个文件到「${status.branch}」。${sync ? ` 随后尝试同步至 ${gitTarget(status)} · ${status.targetIdentity?.fetchUrl ?? "未设置地址"}。` : ""}`;
             }), variant), !canEdit || !staged.length));
         }
         list.replaceChildren();
