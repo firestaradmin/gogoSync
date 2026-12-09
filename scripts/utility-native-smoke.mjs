@@ -1,0 +1,236 @@
+// Native WebView2 smoke: real Tauri IPC and filesystem, injected picker responses.
+// Start an isolated smoke-identifier build with WebView2 debugging on port 9227.
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { deflateSync } from 'node:zlib';
+
+const root = mkdtempSync(join(tmpdir(), 'gogosync-native-smoke-'));
+const put = (path, bytes) => { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, bytes); return path; };
+const directory = name => { const path = join(root, name); mkdirSync(path, { recursive: true }); return path; };
+const pages = await (await fetch('http://127.0.0.1:9227/json/list')).json();
+const page = pages.find(page => page.url === 'http://127.0.0.1:1420/');
+assert(page, 'Isolated native app must be running');
+const socket = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+let sequence = 0;
+const pending = new Map();
+socket.onmessage = ({ data }) => {
+  const message = JSON.parse(data);
+  if (message.id) { pending.get(message.id)?.(message); pending.delete(message.id); }
+};
+async function evaluate(fn, args = []) {
+  const id = ++sequence;
+  const response = new Promise(resolve => pending.set(id, resolve));
+  socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: {
+    expression: `(${fn.toString()})(...${JSON.stringify(args)})`, awaitPromise: true, returnByValue: true,
+  } }));
+  const result = await response;
+  assert(!result.error, JSON.stringify(result.error));
+  assert(!result.result.exceptionDetails, JSON.stringify(result.result.exceptionDetails));
+  return result.result.result.value;
+}
+await evaluate(async root => {
+  const native = window.__TAURI__.core.invoke;
+  const settings = await native('load_settings');
+  const data = await window.__TAURI__.path.appDataDir();
+  if (!data.includes('utilitysmoke')) throw new Error('Refusing nonisolated app data: ' + data);
+  window.__smokeRoot = root;
+  window.__smokeChoose = null;
+  const invoke = (command, args) => {
+    if (command === 'plugin:dialog|open' || command === 'plugin:dialog|save') return Promise.resolve(window.__smokeChoose);
+    return native(command, args);
+  };
+  window.__TAURI__ = { ...window.__TAURI__, core: { ...window.__TAURI__.core, invoke } };
+  if (window.__TAURI__.core.invoke !== invoke) throw new Error('Cannot install isolated picker shim');
+  window.__smokeWait = async predicate => {
+    const deadline = performance.now() + 30000;
+    while (!predicate()) {
+      if (performance.now() > deadline) throw new Error('UI timeout: ' + document.querySelector('#content-body').innerText);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  window.__smokeNavigate = async path => {
+    (await import('/js/core/router.js')).navigate(path);
+    await window.__smokeWait(() => document.querySelector('.utility-route > section, .utility-route > .file-toolbox'));
+  };
+  return { data, settings };
+}, [root]);
+
+const renameCases = [
+  ['insert', { start: '7', step: '2', digits: '2', position: '1' }, ['中07文.txt', '中09稿.txt']],
+  ['number', { start: '2', step: '-1', digits: '1' }, ['2.txt', '1.txt']],
+  ['prefix', { text: '前_' }, ['前_中文.txt', '前_中稿.txt']],
+  ['suffix', { text: '_后' }, ['中文_后.txt', '中稿_后.txt']],
+  ['replace', { find: '中', replacement: '新' }, ['新文.txt', '新稿.txt']],
+  ['remove', { count: '1', side: 'tail' }, ['中.txt', '中.txt']],
+];
+for (const [mode, values, expected] of renameCases) {
+  const folder = directory('rename-' + mode);
+  const paths = [put(join(folder, '中文.txt'), 'one'), put(join(folder, '中稿.txt'), 'two')];
+  const result = await evaluate(async (paths, mode, values) => {
+    await __smokeNavigate('batch-rename');
+    const field = key => document.querySelector(`[data-field="${key}"]`);
+    window.__smokeChoose = paths;
+    document.querySelector('[data-pick="paths"]').click();
+    await __smokeWait(() => !document.querySelector('[data-pick="paths"]').disabled);
+    for (const [key, value] of Object.entries({ mode, ...values })) {
+      field(key).value = value;
+      field(key).dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    document.querySelector('[data-preview]').click();
+    await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('预览就绪')
+      && !document.querySelector('[data-preview]').disabled
+      && [...document.querySelectorAll('[data-rows] li > span')].some(node => node.title === paths[0]));
+    const preview = document.querySelector('[data-rows]').innerText;
+    if (mode !== 'remove') {
+      document.querySelector('[data-execute]').click();
+      await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('处理结束'));
+    }
+    return { mode, preview, status: document.querySelector('[data-status]').textContent };
+  }, [paths, mode, values]);
+  if (mode === 'remove') assert(result.preview.includes('多个文件生成了相同名称'));
+  else for (const name of expected) assert(existsSync(join(folder, name)), name);
+  console.log(JSON.stringify(result));
+}
+
+for (const action of ['copy', 'move']) {
+  const source = directory('organize-' + action + '-in');
+  const target = directory('organize-' + action + '-out');
+  put(join(source, 'one', 'same.txt'), 'hello\n');
+  put(join(source, 'two', 'same.txt'), 'world\n');
+  put(join(source, 'skip.bin'), 'binary');
+  const result = await evaluate(async (source, target, action) => {
+    await __smokeNavigate('batch-organize');
+    for (const [key, value] of [['source', source], ['target', target]]) {
+      window.__smokeChoose = value;
+      document.querySelector(`[data-pick="${key}"]`).click();
+      await __smokeWait(() => !document.querySelector(`[data-pick="${key}"]`).disabled);
+    }
+    for (const [key, value] of Object.entries({ action, extensions: 'txt', unit: '1', minimum: '6', maximum: '6' })) {
+      const control = document.querySelector(`[data-field="${key}"]`);
+      control.value = value; control.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    document.querySelector('[data-preview]').click();
+    await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('预览就绪')
+      && !document.querySelector('[data-preview]').disabled && document.querySelector('[data-rows]').innerText.includes(source));
+    document.querySelector('[data-execute]').click();
+    await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('处理结束'));
+    return { action, status: document.querySelector('[data-status]').textContent, rows: document.querySelector('[data-rows]').innerText };
+  }, [source, target, action]);
+  assert.equal(readFileSync(join(target, 'one', 'same.txt'), 'utf8'), 'hello\n');
+  assert.equal(readFileSync(join(target, 'two', 'same.txt'), 'utf8'), 'world\n');
+  assert.equal(existsSync(join(source, 'one', 'same.txt')), action === 'copy');
+  assert(existsSync(join(source, 'skip.bin')));
+  console.log(JSON.stringify(result));
+}
+
+const hello = put(join(directory('inspection'), 'hello.txt'), 'hello\n');
+console.log(JSON.stringify(await evaluate(async path => {
+  await __smokeNavigate('file-verification');
+  window.__smokeChoose = [path];
+  const button = label => [...document.querySelectorAll('.inspection-page ui-button')].find(node => node.textContent.trim() === label);
+  button('选择文件').click();
+  await __smokeWait(() => !button('计算哈希').disabled);
+  button('计算哈希').click();
+  await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('哈希计算完成'));
+  const hash = document.querySelector('[data-hash-rows]').innerText;
+  if (!hash.includes('5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03')) throw new Error(hash);
+  const mode = document.querySelector('[data-mode]'); mode.value = 'base64'; mode.dispatchEvent(new Event('change'));
+  const input = document.querySelector('[data-text]'); input.value = 'hello\n'; input.dispatchEvent(new Event('input'));
+  document.querySelector('[data-convert] ui-button').click();
+  await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('转换完成'));
+  const encoded = document.querySelector('[data-result-text]').value;
+  if (encoded !== 'aGVsbG8K') throw new Error(encoded);
+  return { hash, encoded };
+}, [hello])));
+
+// A valid 16x12 RGB PNG without external image dependencies.
+function crc32(bytes) { let crc = -1; for (const b of bytes) { crc ^= b; for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0); } return (crc ^ -1) >>> 0; }
+function chunk(type, data) { const name = Buffer.from(type); const length = Buffer.alloc(4); length.writeUInt32BE(data.length); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([name, data]))); return Buffer.concat([length, name, data, crc]); }
+const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(16, 0); ihdr.writeUInt32BE(12, 4); ihdr[8] = 8; ihdr[9] = 2;
+const pixels = Buffer.alloc(12 * 49); for (let y = 0; y < 12; y++) for (let x = 0; x < 16; x++) pixels[y * 49 + 1 + x * 3] = 220;
+const image = put(join(directory('images-in'), 'sample.png'), Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))]));
+const output = directory('images-out');
+console.log(JSON.stringify(await evaluate(async (image, output) => {
+  await __smokeNavigate('tool-images');
+  __smokeChoose = [image]; document.querySelector('[data-add]').click();
+  await __smokeWait(() => document.querySelector('[data-count]').textContent.includes('1'));
+  __smokeChoose = output; document.querySelector('[data-browse]').click();
+  await __smokeWait(() => !document.querySelector('[data-start]').disabled);
+  const results = [];
+  for (const mode of ['compress', 'resize', 'crop', 'ico']) {
+    const control = document.querySelector('[data-mode]'); control.value = mode; control.dispatchEvent(new Event('change'));
+    for (const [key, value] of Object.entries({ resizeWidth: '8', resizeHeight: '8', x: '1', y: '2', cropWidth: '4', cropHeight: '5' })) document.querySelector(`[data-number="${key}"]`).value = value;
+    document.querySelector('[data-start]').click();
+    await __smokeWait(() => !document.querySelector('[data-start]').disabled);
+    const status = document.querySelector('[data-status]').textContent;
+    if (!status.includes('成功 1 张，失败 0 张')) throw new Error(mode + ': ' + status);
+    results.push({ mode, status, rows: document.querySelector('[data-files]').innerText });
+  }
+  return results;
+}, [image, output])));
+assert.equal(readdirSync(output).length, 4);
+
+console.log(JSON.stringify(await evaluate(async path => {
+  await __smokeNavigate('disk-usage');
+  __smokeChoose = path;
+  document.querySelector('[data-toolbar] ui-button').click();
+  await __smokeWait(() => !document.querySelector('[data-result]').hidden);
+  return { total: document.querySelector('[data-total]').textContent, counts: document.querySelector('[data-counts]').textContent };
+}, [join(root, 'inspection')])));
+
+const stressSource = directory('stress-in');
+const stressTarget = directory('stress-out');
+for (let i = 0; i < 10000; i++) put(join(stressSource, String(i % 10), `file-${i}.txt`), 'a');
+console.log(JSON.stringify(await evaluate(async (source, target) => {
+  await __smokeNavigate('batch-organize');
+  for (const [key, value] of [['source', source], ['target', target]]) {
+    __smokeChoose = value; document.querySelector(`[data-pick="${key}"]`).click();
+    await __smokeWait(() => !document.querySelector(`[data-pick="${key}"]`).disabled);
+  }
+  for (const [key, value] of Object.entries({ action: 'copy', minimum: '', maximum: '', extensions: '' })) {
+    const field = document.querySelector(`[data-field="${key}"]`); field.value = value; field.dispatchEvent(new Event('change'));
+  }
+  let ticks = 0;
+  const heartbeat = setInterval(() => ticks++, 16);
+  const start = performance.now();
+  document.querySelector('[data-preview]').click();
+  await __smokeWait(() => document.querySelector('[data-rows]').children.length > 0
+    && document.querySelector('[data-rows]').innerText.includes(source));
+  const firstRowsMs = performance.now() - start;
+  await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('预览就绪'));
+  clearInterval(heartbeat);
+  const rows = document.querySelector('[data-rows]').children.length;
+  const summary = document.querySelector('[data-status]').textContent;
+  if (rows !== 80 || !summary.includes('10,000')) throw new Error(summary + ': rows ' + rows);
+  document.querySelector('[data-next]').click();
+  await __smokeWait(() => document.querySelector('[data-range]').textContent.includes('81–160'));
+  await __smokeNavigate('batch-rename');
+  await __smokeNavigate('batch-organize');
+  await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('10,000'));
+  return { firstRowsMs: Math.round(firstRowsMs), totalMs: Math.round(performance.now() - start), heartbeatTicks: ticks, rows, summary, retainedPage: document.querySelector('[data-range]').textContent };
+}, [stressSource, stressTarget])));
+
+const batchImages = directory('image-pagination');
+const imagePaths = Array.from({ length: 45 }, (_, i) => put(join(batchImages, `image-${i}.png`), readFileSync(image)));
+console.log(JSON.stringify(await evaluate(async (paths, output) => {
+  await __smokeNavigate('tool-images');
+  document.querySelector('[data-clear]').click();
+  __smokeChoose = paths; document.querySelector('[data-add]').click();
+  await __smokeWait(() => document.querySelector('[data-count]').textContent.includes('45'));
+  const mode = document.querySelector('[data-mode]'); mode.value = 'compress'; mode.dispatchEvent(new Event('change'));
+  __smokeChoose = output; document.querySelector('[data-browse]').click();
+  await __smokeWait(() => !document.querySelector('[data-start]').disabled);
+  document.querySelector('[data-start]').click();
+  await __smokeWait(() => !document.querySelector('[data-start]').disabled);
+  const status = document.querySelector('[data-status]').textContent;
+  if (!status.includes('成功 45 张，失败 0 张')) throw new Error(status);
+  if (document.querySelector('[data-files]').children.length !== 40) throw new Error('Unbounded image rows');
+  document.querySelector('[data-next]').click();
+  if (document.querySelector('[data-files]').children.length !== 5 || !document.querySelector('[data-files]').innerText.includes('已压缩')) throw new Error('Page results lost');
+  return { status, secondPageRows: document.querySelector('[data-files]').children.length };
+}, [imagePaths, directory('image-pagination-out')])));
+console.log(JSON.stringify({ root, result: 'Native UI + real IPC passed; picker responses injected, system dialogs untested' }));
+socket.close();

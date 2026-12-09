@@ -30,6 +30,7 @@ import * as updatesView from "./features/app-updates.js";
 import { initSyncNotifications } from "./features/sync-outcome.js";
 import { initSyncStatusRefresh } from "./features/sync-status.js";
 import { initTrayProjectActions, projectBatch, runTraySync } from "./features/project-batch.js";
+import { registerToolboxRoutes } from "./features/toolbox-routes.js";
 
 const windowTray = createWindowTray({
   config,
@@ -95,6 +96,8 @@ function registerRoutes() {
     render: gitProjects.renderRepository,
     bindEvents: gitProjects.bindRepository,
   });
+
+  registerToolboxRoutes();
 
   if (import.meta.env.DEV) {
     registerRoute({

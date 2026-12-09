@@ -17,6 +17,7 @@
     "core:window:allow-is-fullscreen",
     "opener:default",
     "window-state:default",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "dialog:allow-save"
   ]
 }

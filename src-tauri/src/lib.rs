@@ -1,4 +1,7 @@
+mod file_inspection;
+mod file_toolbox;
 mod sync;
+mod tool_images;
 use sync::git_projects;
 #[cfg(desktop)]
 #[path = "../../my-tauri-ui-kit/templates/window-tray/tray.rs"]
@@ -185,6 +188,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(file_inspection::DiskUsageState::default())
         // 仅恢复/保存窗口位置，不保存尺寸与装饰状态：
         // - 尺寸：由下方 setup 每次强制为默认值，避免历史尺寸越变越大
         // - 装饰：始终跟随 tauri.conf.json 的 decorations:false（自定义标题栏），
@@ -236,6 +240,21 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            file_inspection::inspect_hash_files,
+            file_inspection::inspect_base64_text,
+            file_inspection::inspect_base64_file,
+            file_inspection::inspect_disk_scan,
+            file_inspection::inspect_disk_page,
+            file_inspection::inspect_cancel,
+            file_toolbox::file_toolbox_rename,
+            file_toolbox::file_toolbox_organize,
+            file_toolbox::file_toolbox_execute,
+            file_toolbox::file_toolbox_page,
+            file_toolbox::file_toolbox_cancel,
+            file_toolbox::recovery::file_toolbox_recovery,
+            tool_images::tool_images_run,
+            tool_images::tool_images_cancel,
+            tool_images::tool_images_preview,
             git_projects::list_git_projects,
             git_projects::add_git_project,
             git_projects::manage_git_project,
