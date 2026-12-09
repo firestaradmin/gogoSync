@@ -14,19 +14,18 @@ function command(...args) {
 }
 const expression = async () => {
   const { navigate } = await import('/js/core/router.js');
+  async function waitFor(selector) {
+    const deadline = performance.now() + 5000;
+    while (!document.querySelector(selector)) {
+      if (performance.now() > deadline) throw new Error('Route did not mount: ' + document.title);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
   const result = [];
   for (const path of ['batch-rename', 'batch-organize', 'tool-images', 'file-verification', 'disk-usage']) {
     const started = performance.now();
     navigate(path);
-    await new Promise((resolve, reject) => {
-      const deadline = performance.now() + 5000;
-      const check = () => {
-        if (document.querySelector('.utility-route > section, .utility-route > .file-toolbox')) return resolve();
-        if (performance.now() > deadline) return reject(new Error('Route did not mount: ' + path));
-        requestAnimationFrame(check);
-      };
-      check();
-    });
+    await waitFor('.utility-route > section, .utility-route > .file-toolbox');
     result.push({ path, mountMs: Math.round(performance.now() - started),
       focused: document.activeElement?.className, title: document.title,
       width: innerWidth, contentWidth: document.querySelector('#content-body').clientWidth,
@@ -46,7 +45,7 @@ const expression = async () => {
     ['file-verification', '[data-expected]', 'retained-value'],
   ]) {
     navigate(path);
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await waitFor(selector);
     if (document.querySelector(selector)?.value !== value) throw new Error('State lost: ' + path);
   }
   navigate('home');
