@@ -243,6 +243,14 @@ fn initialize(db: &Connection) -> Result<()> {
         updated INTEGER NOT NULL DEFAULT 0, last_attempt INTEGER, status TEXT, last_check INTEGER
     )",
     )?;
+    // Old status JSON included raw remote URLs. Invalidate disposable caches and
+    // erase freed SQLite pages before any rows can reach IPC (also on upgrade).
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 1 {
+        db.pragma_update(None, "secure_delete", true)?;
+        db.execute_batch("BEGIN IMMEDIATE; UPDATE repository_state SET status=NULL; PRAGMA user_version=1; COMMIT;")?;
+        db.execute_batch("VACUUM;")?;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
     Ok(())
 }
 
@@ -290,6 +298,8 @@ fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", if cfg!(windows) { "NUL" } else { "/dev/null" })
         .env("LC_ALL", "C");
     for key in [
         "GIT_DIR",
@@ -315,11 +325,9 @@ fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
         }
     })?;
     if !output.status.success() && !(allow_differences && output.status.code() == Some(1)) {
-        let message = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "Git 操作失败\n{}",
-            message.trim().chars().take(4000).collect::<String>()
-        );
+        // Git, helpers and hooks may echo credential-bearing URLs verbatim.
+        // Keep raw diagnostics inside this process; never send them over IPC.
+        bail!("Git 操作失败，请在 Git 中核对配置、凭据和仓库状态后重试。");
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -348,8 +356,8 @@ fn remote_url(value: &str) -> Result<&str> {
         bail!("请输入有效的 Git 远端地址");
     }
     if let Ok(parsed) = reqwest::Url::parse(url) {
-        if parsed.password().is_some()
-            || matches!(parsed.scheme(), "http" | "https") && !parsed.username().is_empty()
+        if parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
         {
             bail!("请通过 Git 凭据管理器登录，远端地址中不可填写密码或访问令牌");
         }
@@ -359,14 +367,15 @@ fn remote_url(value: &str) -> Result<&str> {
 
 fn clean_remote_url(url: &str) -> String {
     if let Ok(mut parsed) = reqwest::Url::parse(url) {
-        if matches!(parsed.scheme(), "http" | "https") {
-            let _ = parsed.set_username("");
-        }
+        let _ = parsed.set_username("");
         let _ = parsed.set_password(None);
         parsed.set_query(None);
+        parsed.set_fragment(None);
         return parsed.into();
     }
-    url.to_owned()
+    // SCP-like addresses and malformed URLs must not expose userinfo either.
+    let value = url.split(['?', '#']).next().unwrap_or_default();
+    value.rsplit_once('@').map_or(value, |(_, host_path)| host_path).to_owned()
 }
 
 fn branches(root: &Path) -> Result<Vec<Branch>> {

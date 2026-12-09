@@ -217,6 +217,157 @@ fn confirmed(root: &Path) -> Result<Expected> {
 }
 
 #[test]
+fn credential_identity_is_redacted_and_changes_invalidate_history() -> Result<()> {
+    let repos = Repositories::new()?;
+    let initial = check(&repos.local, &Settings::default());
+    let state = ProjectState {
+        status: Some(initial),
+        ..Default::default()
+    };
+    assert!(history_target(&repos.local, &state)?.is_some());
+    let fake = "https://fixture-user:fixture-password@example.invalid/repo.git?access_token=fixture-token#fixture-fragment";
+    git(&repos.local, &["remote", "set-url", "upstream", fake])?;
+    let identity = target_identity(
+        &repos.local,
+        &Target {
+            remote: "upstream".into(),
+            branch: "release".into(),
+        },
+    )?;
+    let status = local_status(&repos.local, &Settings::default())?;
+    let json = serde_json::to_string(&status)?;
+    for secret in [
+        "fixture-user",
+        "fixture-password",
+        "fixture-token",
+        "fixture-fragment",
+    ] {
+        assert!(!json.contains(secret));
+    }
+    assert_eq!(identity.fetch_url, "https://example.invalid/repo.git");
+    assert!(history_target(&repos.local, &state)?.is_none());
+    assert!(history_target(&repos.local, &ProjectState::default())?.is_none());
+    let db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('test','Test','path','root')",
+        [],
+    )?;
+    save_check(&db, "test", &status, false)?;
+    let persisted: String =
+        db.query_row("SELECT status FROM repository_state", [], |row| row.get(0))?;
+    assert_eq!(json, persisted);
+    git(&repos.local, &["remote", "set-url", "upstream", "https://fixture-user:changed-password@example.invalid/repo.git?access_token=changed-token"])?;
+    assert_ne!(
+        local_status(&repos.local, &Settings::default())?.target_identity,
+        Some(identity)
+    );
+    // A local failing hook simulates diagnostics with fictional credentials;
+    // no credential-bearing transport is contacted.
+    let hook = repos.local.join(".git/hooks/pre-commit");
+    fs::write(&hook, format!("#!/bin/sh\necho '{fake}' >&2\nexit 1\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    }
+    let error = git(&repos.local, &["commit", "--allow-empty", "-m", "fixture"]).unwrap_err();
+    let rendered = format!("{error:#}");
+    for secret in ["fixture-user", "fixture-password", "fixture-token"] {
+        assert!(!rendered.contains(secret));
+    }
+    Ok(())
+}
+
+#[test]
+fn upgrade_erases_legacy_credential_status_from_sqlite() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("legacy.sqlite3");
+    let db = Connection::open(&file)?;
+    super::super::initialize(&db)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.execute(
+        "INSERT INTO repositories VALUES('test','Test','path','root')",
+        [],
+    )?;
+    db.execute("INSERT INTO repository_state(id,status) VALUES('test',?1)", [r#"{"targetIdentity":{"fetchUrl":"https://fake-user:fake-password@example.invalid/repo?token=fake-token"},"message":"fake-password"}"#])?;
+    db.pragma_update(None, "user_version", 0)?;
+    super::super::initialize(&db)?;
+    assert!(read_state(&db, "test")?.status.is_none());
+    let wal = directory.path().join("legacy.sqlite3-wal");
+    if wal.exists() {
+        let bytes = fs::read(wal)?;
+        assert!(!bytes
+            .windows("fake-token".len())
+            .any(|window| window == b"fake-token"));
+    }
+    super::super::initialize(&db)?;
+    drop(db);
+    let bytes = fs::read(file)?;
+    for secret in ["fake-user", "fake-password", "fake-token"] {
+        assert!(!bytes
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes()));
+    }
+    Ok(())
+}
+
+#[test]
+fn git_children_enforce_original_graph_policy() -> Result<()> {
+    let repos = Repositories::new()?;
+    let hook = repos.local.join(".git/hooks/pre-commit");
+    let null_file = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    // A benign hook checks the actual environment of the production Git child.
+    // No replacement graph or rewrite payload is constructed.
+    fs::write(&hook, format!("#!/bin/sh\ntest \"$GIT_NO_REPLACE_OBJECTS\" = 1 && test \"$GIT_GRAFT_FILE\" = '{null_file}'\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    }
+    git(
+        &repos.local,
+        &["commit", "--allow-empty", "-m", "original graph policy"],
+    )?;
+    assert_eq!(
+        synchronized(&repos.local, &Settings::default(), Mode::Sync, None).phase,
+        Phase::Equal
+    );
+    Ok(())
+}
+
+#[test]
+fn configured_rewrites_are_refused_before_conditional_push() -> Result<()> {
+    let repos = Repositories::new()?;
+    let initial = check(&repos.local, &Settings::default());
+    commit_file(&repos.local, "safe.txt", "safe")?;
+    // An unused fictional rewrite is enough to exercise the fail-closed policy.
+    // Both real fixture bare repositories must remain unchanged.
+    git(
+        &repos.local,
+        &[
+            "config",
+            "url.fixture-unused.pushInsteadOf",
+            "fixture-unused:",
+        ],
+    )?;
+    let result = synchronized(&repos.local, &Settings::default(), Mode::Sync, None);
+    assert_eq!(result.phase, Phase::Failed);
+    assert!(result.message.unwrap().contains("重写规则"));
+    assert_eq!(repos.remote_tip(), initial.remote_head);
+    assert_eq!(head(&repos.other), initial.remote_head);
+    git(
+        &repos.local,
+        &["config", "--remove-section", "url.fixture-unused"],
+    )?;
+    assert_eq!(
+        synchronized(&repos.local, &Settings::default(), Mode::Sync, None).phase,
+        Phase::Equal
+    );
+    Ok(())
+}
+
+#[test]
 fn confirmation_blocks_target_and_url_changes_including_absent_target() -> Result<()> {
     for change in ["branch", "url", "pushurl", "absent"] {
         let repos = Repositories::new()?;

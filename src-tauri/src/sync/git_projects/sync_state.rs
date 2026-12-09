@@ -17,21 +17,23 @@ pub(super) struct Target {
 #[serde(rename_all = "camelCase")]
 struct TargetIdentity {
     fetch_url: String,
-    push_urls: Vec<String>,
+    fingerprint: String,
 }
 
 fn target_identity(root: &Path, target: &Target) -> Result<TargetIdentity> {
+    use sha2::{Digest, Sha256};
+    let fetch = git(root, &["remote", "get-url", "--", &target.remote])?;
+    let push = git(
+        root,
+        &["remote", "get-url", "--push", "--all", "--", &target.remote],
+    )?;
+    let mut digest = Sha256::new();
+    digest.update(fetch.as_bytes());
+    digest.update([0]);
+    digest.update(push.as_bytes());
     Ok(TargetIdentity {
-        fetch_url: git(root, &["remote", "get-url", "--", &target.remote])?
-            .trim_end()
-            .into(),
-        push_urls: git(
-            root,
-            &["remote", "get-url", "--push", "--all", "--", &target.remote],
-        )?
-        .lines()
-        .map(str::to_owned)
-        .collect(),
+        fetch_url: super::clean_remote_url(fetch.trim_end()),
+        fingerprint: format!("{:x}", digest.finalize()),
     })
 }
 
@@ -423,6 +425,14 @@ pub(super) fn history_target(
         return Ok(None);
     };
     let name = format!("{}/{}", target.remote, target.branch);
+    let Ok(identity) = target_identity(root, &target) else {
+        return Ok(None);
+    };
+    if state.status.as_ref().is_some_and(|saved| {
+        saved.target.as_ref() != Some(&target) || saved.target_identity.as_ref() != Some(&identity)
+    }) {
+        return Ok(None);
+    }
     if let Some(saved) = state
         .status
         .as_ref()
@@ -436,26 +446,9 @@ pub(super) fn history_target(
             return Ok(None);
         }
     }
-    let tracking = if state.settings.targets.contains_key(&branch) {
-        format!("refs/remotes/{name}")
-    } else {
-        git(
-            root,
-            &[
-                "for-each-ref",
-                "--format=%(upstream)",
-                &format!("refs/heads/{branch}"),
-            ],
-        )?
-        .trim()
-        .to_owned()
-    };
-    Ok(git(
-        root,
-        &["rev-parse", "--verify", &format!("{tracking}^{{commit}}")],
-    )
-    .ok()
-    .map(|value| (value.trim().into(), name)))
+    // Tracking refs do not identify the URL they came from. Only a verified
+    // status with the current identity may supply the upstream badge.
+    Ok(None)
 }
 
 fn check(root: &Path, settings: &Settings) -> Status {
@@ -672,6 +665,29 @@ fn conditional_push(
     if target_identity(root, target)? != *identity {
         bail!("远端地址已改变，请重新核对同步目标。");
     }
+    let fetch = git(root, &["remote", "get-url", "--", &target.remote])?;
+    let push = git(
+        root,
+        &["remote", "get-url", "--push", "--all", "--", &target.remote],
+    )?;
+    if fetch.trim_end() != push.trim_end() {
+        bail!("此远端的推送地址与检查地址不同，请在 Git 中统一配置。");
+    }
+    // Reject rewrite configurations rather than resolve a confirmed URL twice.
+    // Named-remote push also preserves explicit pushurl semantics.
+    if !super::run(
+        root,
+        &[
+            "config",
+            "--get-regexp",
+            "^url\\..*\\.(insteadof|pushinsteadof)$",
+        ],
+        true,
+    )?
+    .is_empty()
+    {
+        bail!("远端地址存在重写规则，请在 Git 中处理后重试。");
+    }
     git(
         root,
         &[
@@ -685,7 +701,7 @@ fn conditional_push(
                 observed.unwrap_or("")
             ),
             "--",
-            &identity.fetch_url,
+            &target.remote,
             &format!("{local}:{}", target.reference()),
         ],
     )?;

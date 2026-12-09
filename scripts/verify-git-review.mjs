@@ -91,7 +91,7 @@ try {
   await waitFor(() => main.eval(`[...document.querySelectorAll('ui-button')].some(el=>el.textContent.trim()==='提交并同步')`), 'changes');
   await main.eval(`[...document.querySelectorAll('ui-button')].find(el=>el.textContent.trim()==='提交并同步').click()`);
   const scope = await waitFor(() => main.eval(`document.querySelector('[data-scope]')?.textContent`), 'confirmation');
-  assert(scope.includes('origin/release') && scope.includes(review.remote), scope);
+  assert(scope.includes('origin/release') && scope.toLowerCase().includes(review.remote.toLowerCase()), scope);
   git(review.local, 'config', 'branch.topic.merge', 'refs/heads/other');
   await main.eval(`{const el=document.querySelector('[data-message]'); el.value='reviewed'; document.querySelector('[data-save]').click();}`);
   await waitFor(() => main.eval(`document.body.textContent.includes('同步目标已改变')`), 'confirmation rejects changed target');
@@ -101,6 +101,16 @@ try {
   results.push({ test: 'real confirmation target change', passed: true, scope });
 
   git(review.local, 'config', 'branch.topic.merge', 'refs/heads/release');
+  const fictionalUrl = 'https://fictional-user:fictional-pass@example.invalid/repo.git?token=fictional-token';
+  git(review.local, 'remote', 'set-url', 'origin', fictionalUrl);
+  const redacted = await main.invoke('read_git_project', { id: pr.id, request: { kind: 'changes' } });
+  const redactedOverview = await main.invoke('read_git_project', { id: pr.id, request: { kind: 'overview' } });
+  for (const secret of ['fictional-user', 'fictional-pass', 'fictional-token']) {
+    assert(!JSON.stringify([redacted, redactedOverview]).includes(secret));
+  }
+  assert.equal(redacted.status.targetIdentity.fetchUrl, 'https://example.invalid/repo.git');
+  results.push({ test: 'fictional credential URL stays redacted in native IPC', passed: true });
+  git(review.local, 'remote', 'set-url', 'origin', review.remote);
   git(review.local, 'reset', '--hard', 'HEAD');
   const incoming = commit(review.other, 'incoming.txt'); git(review.other, 'push', 'origin', 'release');
   git(review.local, 'config', 'branch.topic.mergeOptions', '--squash');
