@@ -32,10 +32,19 @@ async function evaluate(fn, args = []) {
   return result.result.result.value;
 }
 await evaluate(async root => {
-  const native = window.__TAURI__.core.invoke;
-  const settings = await native('load_settings');
   const data = await window.__TAURI__.path.appDataDir();
   if (!data.includes('utilitysmoke')) throw new Error('Refusing nonisolated app data: ' + data);
+  window.__smokeWait = async predicate => {
+    const deadline = performance.now() + 30000;
+    while (!predicate()) {
+      if (performance.now() > deadline) throw new Error('UI timeout: ' + document.querySelector('#content-body')?.innerText);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  const { getActiveRoute, navigate } = await import('/js/core/router.js');
+  await window.__smokeWait(() => getActiveRoute() === 'home');
+  const native = window.__TAURI__.core.invoke;
+  const settings = await native('load_settings');
   window.__smokeRoot = root;
   window.__smokeChoose = null;
   const invoke = (command, args) => {
@@ -44,15 +53,8 @@ await evaluate(async root => {
   };
   window.__TAURI__ = { ...window.__TAURI__, core: { ...window.__TAURI__.core, invoke } };
   if (window.__TAURI__.core.invoke !== invoke) throw new Error('Cannot install isolated picker shim');
-  window.__smokeWait = async predicate => {
-    const deadline = performance.now() + 30000;
-    while (!predicate()) {
-      if (performance.now() > deadline) throw new Error('UI timeout: ' + document.querySelector('#content-body').innerText);
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-  };
   window.__smokeNavigate = async path => {
-    (await import('/js/core/router.js')).navigate(path);
+    navigate(path);
     await window.__smokeWait(() => document.querySelector('.utility-route > section, .utility-route > .file-toolbox'));
   };
   return { data, settings };
