@@ -332,3 +332,86 @@ test('edit form allows disabling autoSync while keeping an existing unverifiable
     true,
   );
 });
+
+test('edit form blocks re-enabling autoSync on a non-current branch while allowing routine edits when already enabled', () => {
+  const validIdentity = { fetchUrl: 'https://example.invalid/repo.git', fingerprint: 'a'.repeat(64) };
+  const disabledOverview = {
+    branch: 'topic',
+    settings: {
+      targets: { stable: { remote: 'backup', branch: 'release' } },
+      invalidTargets: [],
+      autoSync: false,
+      scheduledBranch: 'stable',
+    },
+    remotes: [
+      { name: 'backup', url: '[无法安全显示的 Git 地址]', identity: null },
+      { name: 'origin', url: validIdentity.fetchUrl, identity: validIdentity },
+    ],
+    upstream: null,
+  };
+
+  // Re-enabling autoSync from topic while keeping non-current stable must be blocked.
+  assert.equal(
+    canSaveGitProjectEdit(disabledOverview, {
+      name: 'Repo',
+      branch: 'topic',
+      target: null,
+      expectedIdentity: null,
+      autoSync: true,
+      scheduledBranch: 'stable',
+    }),
+    false,
+  );
+
+  // Choosing the currently checked-out branch topic (with verified candidate identity) is allowed.
+  assert.equal(
+    canSaveGitProjectEdit(disabledOverview, {
+      name: 'Repo',
+      branch: 'topic',
+      target: { remote: 'origin', branch: 'release' },
+      expectedIdentity: validIdentity,
+      autoSync: true,
+      scheduledBranch: 'topic',
+    }),
+    true,
+  );
+
+  // Checking out stable with a verified candidate identity allows re-enabling on stable.
+  assert.equal(
+    canSaveGitProjectEdit(
+      {
+        ...disabledOverview,
+        branch: 'stable',
+        remotes: [{ name: 'backup', url: validIdentity.fetchUrl, identity: validIdentity }],
+      },
+      {
+        name: 'Repo',
+        branch: 'stable',
+        target: { remote: 'backup', branch: 'release' },
+        expectedIdentity: validIdentity,
+        autoSync: true,
+        scheduledBranch: 'stable',
+      },
+    ),
+    true,
+  );
+
+  // When autoSync was ALREADY enabled on stable, routine edits on topic may keep stable.
+  assert.equal(
+    canSaveGitProjectEdit(
+      {
+        ...disabledOverview,
+        settings: { ...disabledOverview.settings, autoSync: true },
+      },
+      {
+        name: 'Repo Renamed',
+        branch: 'topic',
+        target: null,
+        expectedIdentity: null,
+        autoSync: true,
+        scheduledBranch: 'stable',
+      },
+    ),
+    true,
+  );
+});

@@ -438,8 +438,16 @@ export function bindEdit({ repo, from = "git-projects", returnTo = "list" }) {
     get("schedule-field").hidden = !autoSync.checked;
     get("scheduled-branch").disabled = !autoSync.checked || saving || get("scheduled-branch").options.length < 2;
     get("refresh-min").disabled = !autoRefresh.checked || saving;
-    get("schedule-help").textContent = get("scheduled-branch").value ? "只在定时分支已检出且工作区干净时写入。"
-      : "请先检出本地分支。";
+    const enablingForeignScheduled = Boolean(
+      selected.autoSync
+      && !overview?.settings?.autoSync
+      && (selected.scheduledBranch || overview?.branch) !== overview?.branch,
+    );
+    get("schedule-help").textContent = enablingForeignScheduled
+      ? "重新启用定时同步时，请先检出所选定时分支并核对远端地址，或改选当前分支。"
+      : get("scheduled-branch").value
+        ? "只在定时分支已检出且工作区干净时写入。"
+        : "请先检出本地分支。";
     save.disabled = saving || !canSaveGitProjectEdit(overview, selected);
   }
 

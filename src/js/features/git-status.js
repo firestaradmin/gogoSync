@@ -109,6 +109,12 @@ export function resolveEditCandidateIdentity(overview, source, remoteName) {
 export function canSaveGitProjectEdit(overview, selected) {
   if (!overview || !selected?.name) return false;
   const branch = overview.branch ?? "";
+  const wasAutoSync = Boolean(overview.settings?.autoSync);
+  const effectiveScheduledBranch = selected.scheduledBranch || branch;
+  if (selected.autoSync) {
+    if (!effectiveScheduledBranch) return false;
+    if (!wasAutoSync && effectiveScheduledBranch !== branch) return false;
+  }
   const existingTarget = branch && Object.hasOwn(overview.settings?.targets ?? {}, branch)
     ? overview.settings.targets[branch]
     : null;
@@ -125,7 +131,7 @@ export function canSaveGitProjectEdit(overview, selected) {
   }
   const upstream = overview.upstream ?? null;
   const scheduledHere = Boolean(
-    selected.autoSync && (selected.scheduledBranch || branch) === branch,
+    selected.autoSync && effectiveScheduledBranch === branch,
   );
   if (upstream && !upstream.identity && (scheduledHere || invalidExplicit)) return false;
   return true;

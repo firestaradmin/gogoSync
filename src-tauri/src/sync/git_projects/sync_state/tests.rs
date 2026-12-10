@@ -1121,6 +1121,220 @@ fn unverifiable_explicit_remote_allows_disabling_auto_sync_without_forging_confi
 }
 
 #[test]
+fn reenabling_auto_sync_requires_checking_out_and_verifying_scheduled_branch() -> Result<()> {
+    let repos = Repositories::new()?;
+    let local = &repos.local;
+    git(
+        local,
+        &["remote", "add", "backup", repos.remote.to_str().unwrap()],
+    )?;
+    git(local, &["branch", "stable"])?;
+    // Leave topic without a Git upstream so switching to topic mirrors the review scenario.
+    git(local, &["config", "--unset", "branch.topic.remote"])?;
+    git(local, &["config", "--unset", "branch.topic.merge"])?;
+    git(local, &["switch", "stable"])?;
+
+    let mut db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('git-cross','Cross','path','root')",
+        [],
+    )?;
+    let backup_identity = remote_identity(local, "backup")?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-cross",
+        Edit {
+            name: "Cross".into(),
+            branch: "stable".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(backup_identity.clone()),
+            auto_sync: true,
+            scheduled_branch: Some("stable".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )?;
+
+    // Case 3: while autoSync is ALREADY enabled on stable, routine edits from topic may keep stable.
+    git(local, &["switch", "topic"])?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-cross",
+        Edit {
+            name: "Cross Renamed".into(),
+            branch: "topic".into(),
+            target: None,
+            expected_identity: None,
+            auto_sync: true,
+            scheduled_branch: Some("stable".into()),
+            sync_minutes: 15,
+            auto_refresh: true,
+            refresh_minutes: 20,
+        },
+    )?;
+    let kept = read_state(&db, "git-cross")?.settings;
+    assert!(kept.auto_sync);
+    assert_eq!(kept.scheduled_branch.as_deref(), Some("stable"));
+    assert_eq!(kept.sync_minutes, 15);
+    assert_eq!(
+        kept.confirmed_identities.get("stable"),
+        Some(&backup_identity.fingerprint)
+    );
+
+    // Disable autoSync on stable after backup becomes ambiguous (two fetch URLs).
+    git(local, &["switch", "stable"])?;
+    git(
+        local,
+        &[
+            "config",
+            "--add",
+            "remote.backup.url",
+            repos.other.to_str().unwrap(),
+        ],
+    )?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-cross",
+        Edit {
+            name: "Cross Renamed".into(),
+            branch: "stable".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: None,
+            auto_sync: false,
+            scheduled_branch: Some("stable".into()),
+            sync_minutes: 15,
+            auto_refresh: true,
+            refresh_minutes: 20,
+        },
+    )?;
+    assert!(!read_state(&db, "git-cross")?.settings.auto_sync);
+
+    // Case 1: switch to topic (no upstream) and try re-enabling autoSync while keeping stable.
+    git(local, &["switch", "topic"])?;
+    let cross_err = apply_edit(
+        local,
+        &mut db,
+        "git-cross",
+        Edit {
+            name: "Cross Renamed".into(),
+            branch: "topic".into(),
+            target: None,
+            expected_identity: None,
+            auto_sync: true,
+            scheduled_branch: Some("stable".into()),
+            sync_minutes: 15,
+            auto_refresh: true,
+            refresh_minutes: 20,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        cross_err.to_string().contains("请先检出所选定时分支"),
+        "{cross_err:#}"
+    );
+    assert!(!read_state(&db, "git-cross")?.settings.auto_sync);
+
+    // Case 2a: re-enabling on current branch topic with a verified explicit target succeeds.
+    let upstream_identity = remote_identity(local, "upstream")?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-cross",
+        Edit {
+            name: "Cross Renamed".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "upstream".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(upstream_identity.clone()),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 15,
+            auto_refresh: true,
+            refresh_minutes: 20,
+        },
+    )?;
+    let on_topic = read_state(&db, "git-cross")?.settings;
+    assert!(on_topic.auto_sync);
+    assert_eq!(on_topic.scheduled_branch.as_deref(), Some("topic"));
+    assert_eq!(
+        on_topic.confirmed_identities.get("topic"),
+        Some(&upstream_identity.fingerprint)
+    );
+
+    // Case 2b: disable again, fix backup back to a single URL, switch to stable, and verify re-enable.
+    apply_edit(
+        local,
+        &mut db,
+        "git-cross",
+        Edit {
+            name: "Cross Renamed".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "upstream".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(upstream_identity),
+            auto_sync: false,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 15,
+            auto_refresh: true,
+            refresh_minutes: 20,
+        },
+    )?;
+    git(
+        local,
+        &[
+            "config",
+            "--replace-all",
+            "remote.backup.url",
+            repos.remote.to_str().unwrap(),
+        ],
+    )?;
+    git(local, &["switch", "stable"])?;
+    let verified_stable = remote_identity(local, "backup")?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-cross",
+        Edit {
+            name: "Cross Renamed".into(),
+            branch: "stable".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(verified_stable.clone()),
+            auto_sync: true,
+            scheduled_branch: Some("stable".into()),
+            sync_minutes: 15,
+            auto_refresh: true,
+            refresh_minutes: 20,
+        },
+    )?;
+    let restored_stable = read_state(&db, "git-cross")?.settings;
+    assert!(restored_stable.auto_sync);
+    assert_eq!(restored_stable.scheduled_branch.as_deref(), Some("stable"));
+    assert_eq!(
+        restored_stable.confirmed_identities.get("stable"),
+        Some(&verified_stable.fingerprint)
+    );
+    Ok(())
+}
+
+#[test]
 fn invalidated_explicit_target_never_falls_back_to_git_upstream() -> Result<()> {
     let repos = Repositories::new()?;
     let local = &repos.local;

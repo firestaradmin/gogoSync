@@ -1185,10 +1185,16 @@ fn apply_edit(root: &Path, db: &mut Connection, id: &str, edit: Edit) -> Result<
             .scheduled_branch
             .or_else(|| state.settings.scheduled_branch.clone())
             .unwrap_or_else(|| edit.branch.clone());
+        let enabling = !state.settings.auto_sync;
         if branch.is_empty()
+            || (enabling && branch != edit.branch)
             || (branch != edit.branch && state.settings.scheduled_branch.as_deref() != Some(&branch))
         {
-            bail!("请先检出要定时同步的本地分支。");
+            bail!(if enabling {
+                "重新启用定时同步时请先检出所选定时分支并核对远端地址，或选择当前分支。"
+            } else {
+                "请先检出要定时同步的本地分支。"
+            });
         }
         Some(branch)
     } else {
