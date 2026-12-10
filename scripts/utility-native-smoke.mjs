@@ -97,12 +97,76 @@ for (const [mode, values, expected] of renameCases) {
   console.log(JSON.stringify(result));
 }
 
+// Native IPC check: real coexisting Unicode names (straße vs strasse) must not false-conflict.
+{
+  const folder = directory('rename-unicode');
+  const paths = [put(join(folder, 'straße.txt'), 'sharp-s'), put(join(folder, 'strasse.txt'), 'double-s')];
+  const result = await evaluate(async paths => {
+    await __smokeNavigate('batch-rename');
+    const field = key => document.querySelector(`[data-field="${key}"]`);
+    window.__smokeChoose = paths;
+    document.querySelector('[data-pick="paths"]').click();
+    await __smokeWait(() => !document.querySelector('[data-pick="paths"]').disabled);
+    field('mode').value = 'prefix';
+    field('mode').dispatchEvent(new Event('change', { bubbles: true }));
+    field('text').value = 'p_';
+    field('text').dispatchEvent(new Event('change', { bubbles: true }));
+    document.querySelector('[data-preview]').click();
+    await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('预览就绪')
+      && !document.querySelector('[data-preview]').disabled
+      && document.querySelector('[data-rows]').innerText.includes('p_straße.txt'));
+    const preview = document.querySelector('[data-rows]').innerText;
+    document.querySelector('[data-execute]').click();
+    await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('处理结束'));
+    return { case: 'unicode-rename', preview, status: document.querySelector('[data-status]').textContent };
+  }, [paths]);
+  assert.equal(readFileSync(join(folder, 'p_straße.txt'), 'utf8'), 'sharp-s');
+  assert.equal(readFileSync(join(folder, 'p_strasse.txt'), 'utf8'), 'double-s');
+  console.log(JSON.stringify(result));
+}
+
+// Native IPC check: internal/reserved rename targets must fail preview while siblings stay untouched.
+for (const forbidden of ['.git', '.gogosync', '.gogosync-tmp-abc']) {
+  const folder = directory('rename-reserved-' + forbidden.replace(/[^a-z0-9]/gi, '_'));
+  const target = put(join(folder, 'plain.txt'), 'keep');
+  const result = await evaluate(async (paths, forbidden) => {
+    await __smokeNavigate('batch-rename');
+    const field = key => document.querySelector(`[data-field="${key}"]`);
+    const preserve = field('preserveExtension');
+    preserve.checked = false;
+    preserve.dispatchEvent(new Event('change', { bubbles: true }));
+    window.__smokeChoose = paths;
+    document.querySelector('[data-pick="paths"]').click();
+    await __smokeWait(() => !document.querySelector('[data-pick="paths"]').disabled);
+    field('mode').value = 'replace';
+    field('mode').dispatchEvent(new Event('change', { bubbles: true }));
+    field('find').value = 'plain.txt';
+    field('find').dispatchEvent(new Event('change', { bubbles: true }));
+    field('replacement').value = forbidden;
+    field('replacement').dispatchEvent(new Event('change', { bubbles: true }));
+    document.querySelector('[data-preview]').click();
+    await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('预览就绪')
+      && !document.querySelector('[data-preview]').disabled
+      && [...document.querySelectorAll('[data-rows] li > span')].some(node => node.title === paths[0]));
+    const rows = document.querySelector('[data-rows]').innerText;
+    const executeDisabled = document.querySelector('[data-execute]').disabled;
+    preserve.checked = true;
+    preserve.dispatchEvent(new Event('change', { bubbles: true }));
+    return { forbidden, executeDisabled, rows };
+  }, [[target], forbidden]);
+  assert(result.executeDisabled, `${forbidden} should not be executable`);
+  assert(result.rows.includes('内部保留名称'), `${forbidden}: ${result.rows}`);
+  assert(!existsSync(join(folder, forbidden)));
+  console.log(JSON.stringify(result));
+}
+
 for (const action of ['copy', 'move']) {
   const source = directory('organize-' + action + '-in');
   const target = directory('organize-' + action + '-out');
   put(join(source, 'one', 'same.txt'), 'hello\n');
   put(join(source, 'two', 'same.txt'), 'world\n');
   put(join(source, 'skip.bin'), 'binary');
+  put(join(source, '.GOGOSYNC-TMP-sample'), 'hidden');
   const result = await evaluate(async (source, target, action) => {
     await __smokeNavigate('batch-organize');
     for (const [key, value] of [['source', source], ['target', target]]) {
@@ -125,6 +189,8 @@ for (const action of ['copy', 'move']) {
   assert.equal(readFileSync(join(target, 'two', 'same.txt'), 'utf8'), 'world\n');
   assert.equal(existsSync(join(source, 'one', 'same.txt')), action === 'copy');
   assert(existsSync(join(source, 'skip.bin')));
+  assert(!existsSync(join(target, '.GOGOSYNC-TMP-sample')));
+  assert(result.rows.includes('.GOGOSYNC-TMP-sample'));
   console.log(JSON.stringify(result));
 }
 

@@ -1,9 +1,72 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
-    io::{Read, Write},
+    collections::{HashMap, HashSet},
+    io::{Read, Seek, Write},
 };
+
+#[cfg(test)]
+pub(super) mod hooks {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Point {
+        AfterPublishBeforeVerify,
+        AfterVerifyBeforeSourceCleanup,
+    }
+
+    type Callback = Box<dyn FnMut(Point, &Path, &Path) -> io::Result<()>>;
+
+    #[derive(Default)]
+    struct State {
+        force_cross_volume: bool,
+        callback: Option<Callback>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.force_cross_volume = false;
+                state.callback = None;
+            });
+        }
+    }
+
+    pub(crate) fn install(
+        force_cross_volume: bool,
+        callback: Option<Callback>,
+    ) -> Guard {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.force_cross_volume = force_cross_volume;
+            state.callback = callback;
+        });
+        Guard
+    }
+
+    pub(super) fn force_cross_volume() -> bool {
+        STATE.with(|state| state.borrow().force_cross_volume)
+    }
+
+    pub(super) fn run(point: Point, source: &Path, target: &Path) -> io::Result<()> {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if let Some(callback) = state.callback.as_mut() {
+                callback(point, source, target)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,10 +170,26 @@ impl Request {
 }
 
 pub(super) struct Transfer {
-    entries: Vec<Entry>,
+    pub(super) entries: Vec<Entry>,
     action: Action,
     target: PathBuf,
-    directories: std::collections::HashMap<PathBuf, Option<(u64, u64)>>,
+    directories: HashMap<PathBuf, Option<(u64, u64)>>,
+}
+
+#[cfg(test)]
+impl Transfer {
+    pub(super) fn single_copy_for_test(
+        entry: Entry,
+        target: PathBuf,
+        directories: HashMap<PathBuf, Option<(u64, u64)>>,
+    ) -> Self {
+        Self {
+            entries: vec![entry],
+            action: Action::Copy,
+            target,
+            directories,
+        }
+    }
 }
 
 struct Inventory {
@@ -173,6 +252,10 @@ fn scan(job: &Job, root: &Path) -> Result<Inventory, String> {
                 );
                 continue;
             }
+            if let Err(reason) = validate_segment_os(&name) {
+                issues.push(Row::new(&path, None, None).with(Status::Skipped, reason));
+                continue;
+            }
             match fs::symlink_metadata(&path) {
                 Ok(metadata) if link(&metadata) => {
                     issues
@@ -233,8 +316,10 @@ pub(super) fn prepare(job: &Job, request: Request) -> Result<Transfer, String> {
     let mut rows = Vec::with_capacity(PAGE_SIZE);
     let mut row = 0;
     let mut entries = Vec::new();
-    let mut claimed = HashSet::new();
-    let mut directories = std::collections::HashMap::from([(target.clone(), Some(target_id))]);
+    let mut claimed: HashSet<Vec<NameKey>> = HashSet::new();
+    let mut directories = HashMap::from([(target.clone(), Some(target_id))]);
+    let target_semantics = directory_semantics(&target).map_err(|error| error.to_string())?;
+    let mut dir_semantics = HashMap::from([(target.clone(), target_semantics)]);
     let extensions: HashSet<_> = request
         .extensions
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
@@ -257,13 +342,13 @@ pub(super) fn prepare(job: &Job, request: Request) -> Result<Transfer, String> {
         let destination = target.join(source.strip_prefix(&root).map_err(|e| e.to_string())?);
         let item = Row::new(source, Some(&destination), Some(*size));
         let preview = (|| -> io::Result<Option<Stamp>> {
+            validate_relative_segments(&target, &destination)?;
             let stamp = Stamp::read(source)?;
             if !request.matches_size(stamp.size) {
                 return Err(io::Error::other("文件大小已变化，请重新扫描"));
             }
-            if !claimed.insert(path_key(&destination))
-                || !new_destination(&target, &destination, &mut directories)?
-            {
+            let key = destination_key(&target, &destination, &mut dir_semantics)?;
+            if !claimed.insert(key) || !new_destination(&target, &destination, &mut directories)? {
                 return Ok(None);
             }
             Ok(Some(stamp))
@@ -319,7 +404,61 @@ fn parent_chain(root: &Path, target: &Path) -> io::Result<impl Iterator<Item = P
     Ok(paths.into_iter().rev())
 }
 
-type Directories = std::collections::HashMap<PathBuf, Option<(u64, u64)>>;
+type Directories = HashMap<PathBuf, Option<(u64, u64)>>;
+
+fn validate_relative_segments(root: &Path, target: &Path) -> io::Result<()> {
+    let relative = target.strip_prefix(root).map_err(io::Error::other)?;
+    let mut count = 0;
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(segment) => {
+                validate_segment_os(segment).map_err(io::Error::other)?;
+                count += 1;
+            }
+            _ => return Err(io::Error::other("目标路径包含不受支持的路径分段")),
+        }
+    }
+    if count == 0 {
+        return Err(io::Error::other("目标路径无效"));
+    }
+    Ok(())
+}
+
+fn destination_key(
+    root: &Path,
+    destination: &Path,
+    semantics_cache: &mut HashMap<PathBuf, DirCaseSemantics>,
+) -> io::Result<Vec<NameKey>> {
+    let relative = destination.strip_prefix(root).map_err(io::Error::other)?;
+    let mut current = root.to_path_buf();
+    let mut current_semantics = *semantics_cache
+        .get(root)
+        .ok_or_else(|| io::Error::other("目标目录缺少命名语义记录"))?;
+    let mut keys = Vec::new();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(segment) = component else {
+            return Err(io::Error::other("目标路径包含不受支持的路径分段"));
+        };
+        keys.push(segment_key(current_semantics, segment));
+        if components.peek().is_some() {
+            current.push(segment);
+            current_semantics = if let Some(&cached) = semantics_cache.get(&current) {
+                cached
+            } else {
+                let resolved = match directory_semantics(&current) {
+                    Ok(semantics) => semantics,
+                    // On Windows, newly created subdirectories inherit their parent's case sensitivity.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => current_semantics,
+                    Err(error) => return Err(error),
+                };
+                semantics_cache.insert(current.clone(), resolved);
+                resolved
+            };
+        }
+    }
+    Ok(keys)
+}
 
 fn new_destination(
     root: &Path,
@@ -349,20 +488,75 @@ fn new_destination(
     }
 }
 
-fn ensure_parent(root: &Path, target: &Path, directories: &mut Directories) -> io::Result<()> {
-    directory_chain(root)?;
-    for path in parent_chain(root, target)? {
+// Pin and verify the target root and its ancestors first, then verify, create,
+// and pin each subdirectory strictly top-down so no directory is ever created
+// through an unverified or redirected ancestor.
+fn prepare_target_parent(
+    root: &Path,
+    target: &Path,
+    directories: &mut Directories,
+) -> io::Result<Vec<fs::File>> {
+    validate_relative_segments(root, target)?;
+    let (mut guards, root_actual_id) = protect_directories_with_id(root)?;
+    let expected_root_id = directories
+        .get(root)
+        .copied()
+        .flatten()
+        .ok_or_else(|| io::Error::other("目标目录缺少预览记录"))?;
+    if root_actual_id != expected_root_id {
+        return Err(io::Error::other("目标文件夹在预览后已被替换"));
+    }
+    for path in parent_chain(root, target)?.skip(1) {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("目标子目录名称无效"))?;
+        validate_segment_os(name).map_err(io::Error::other)?;
         let expected = directories
             .get_mut(&path)
             .ok_or_else(|| io::Error::other("目标目录缺少预览记录"))?;
-        if let Some(identity) = *expected {
-            if directory_id(&path)? != identity {
-                return Err(io::Error::other("目标文件夹在预览后已被替换"));
+        if let Some(expected_id) = *expected {
+            #[cfg(windows)]
+            {
+                let (guard, actual_id) = pin_directory_checked(&path)?;
+                if actual_id != expected_id {
+                    return Err(io::Error::other("目标文件夹在预览后已被替换"));
+                }
+                guards.push(guard);
+            }
+            #[cfg(not(windows))]
+            {
+                if directory_id(&path)? != expected_id {
+                    return Err(io::Error::other("目标文件夹在预览后已被替换"));
+                }
             }
         } else {
             fs::create_dir(&path)
                 .map_err(|error| io::Error::other(format!("无法创建目标子目录：{error}")))?;
-            *expected = Some(directory_id(&path)?);
+            #[cfg(windows)]
+            {
+                let (guard, actual_id) = pin_directory_checked(&path)?;
+                *expected = Some(actual_id);
+                guards.push(guard);
+            }
+            #[cfg(not(windows))]
+            {
+                *expected = Some(directory_id(&path)?);
+            }
+        }
+    }
+    Ok(guards)
+}
+
+fn verify_target_parent(root: &Path, target: &Path, directories: &Directories) -> io::Result<()> {
+    directory_chain(root)?;
+    for path in parent_chain(root, target)? {
+        let expected = directories
+            .get(&path)
+            .copied()
+            .flatten()
+            .ok_or_else(|| io::Error::other("目标目录缺少已验证记录"))?;
+        if directory_id(&path)? != expected {
+            return Err(io::Error::other("目标文件夹在预览后已被替换"));
         }
     }
     Ok(())
@@ -406,11 +600,15 @@ fn transfer_file(
     buffer: &mut [u8],
     recovery: &Path,
 ) -> io::Result<()> {
+    let source_name = entry
+        .source
+        .file_name()
+        .ok_or_else(|| io::Error::other("无法读取源文件名"))?;
+    validate_segment_os(source_name).map_err(io::Error::other)?;
+    validate_relative_segments(root, &entry.target)?;
     let _source_directories = entry.protect_source()?;
     entry.stamp.verify(&entry.source)?;
-    ensure_parent(root, &entry.target, directories)?;
-    let _target_directories = protect_directories(entry.target.parent().unwrap())?;
-    ensure_parent(root, &entry.target, directories)?;
+    let _target_directories = prepare_target_parent(root, &entry.target, directories)?;
     job.check_cancel()?;
     if !absent(&entry.target)? {
         return Err(io::Error::new(
@@ -419,13 +617,45 @@ fn transfer_file(
         ));
     }
     if matches!(action, Action::Move) {
-        match entry.stamp.move_to(&entry.source, &entry.target) {
-            Ok(()) => return Ok(()),
-            Err(error) if cross_device(&error) => {}
-            Err(error) => return Err(error),
+        #[cfg(test)]
+        let force_copy = hooks::force_cross_volume();
+        #[cfg(not(test))]
+        let force_copy = false;
+        if !force_copy {
+            match entry.stamp.move_to(&entry.source, &entry.target) {
+                Ok(()) => return Ok(()),
+                Err(error) if cross_device(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     copy_file(job, entry, root, directories, action, buffer, recovery)
+}
+
+fn hash_file(
+    job: &Job,
+    file: &mut fs::File,
+    expected_size: u64,
+    buffer: &mut [u8],
+) -> io::Result<[u8; 32]> {
+    file.rewind()?;
+    let mut digest = Sha256::new();
+    let mut bytes = 0_u64;
+    loop {
+        job.check_cancel()?;
+        let count = file.read(buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+        bytes += count as u64;
+    }
+    if bytes != expected_size {
+        return Err(io::Error::other(format!(
+            "副本大小与源文件不一致（预期 {expected_size} 字节，实际 {bytes} 字节）"
+        )));
+    }
+    Ok(digest.finalize().into())
 }
 
 #[cfg(windows)]
@@ -470,6 +700,7 @@ fn copy_file(
             digest.update(chunk);
         }
     }
+    let expected_digest: [u8; 32] = digest.finalize().into();
     if bytes != entry.stamp.size {
         return Err(io::Error::other("读取大小与预览不一致"));
     }
@@ -477,21 +708,13 @@ fn copy_file(
     temporary.as_file().sync_all()?;
     if verify {
         let mut written = temporary.reopen()?;
-        let mut check = Sha256::new();
-        loop {
-            job.check_cancel()?;
-            let count = written.read(buffer)?;
-            if count == 0 {
-                break;
-            }
-            check.update(&buffer[..count]);
-        }
-        if digest.finalize() != check.finalize() {
+        let temp_digest = hash_file(job, &mut written, entry.stamp.size, buffer)?;
+        if temp_digest != expected_digest {
             return Err(io::Error::other("跨卷副本校验失败，已保留源文件"));
         }
     }
     entry.stamp.check(Stamp::from_file(&source)?)?;
-    ensure_parent(root, &entry.target, directories)?;
+    verify_target_parent(root, &entry.target, directories)?;
     job.check_cancel()?;
     if !verify {
         temporary
@@ -525,8 +748,28 @@ fn copy_file(
         return Err(error.error);
     }
     let result = (|| -> io::Result<()> {
-        let _target = target_stamp.file(&entry.target, false, false)?;
-        ensure_parent(root, &entry.target, directories)?;
+        #[cfg(test)]
+        hooks::run(
+            hooks::Point::AfterPublishBeforeVerify,
+            &entry.source,
+            &entry.target,
+        )?;
+        // Open the published target with write/delete sharing denied, confirm it is
+        // the exact published file object, re-hash all bytes directly on this protected
+        // handle, and keep the handle open until source cleanup completes.
+        let mut target = target_stamp.file(&entry.target, true, false)?;
+        let published_digest = hash_file(job, &mut target, entry.stamp.size, buffer)?;
+        if published_digest != expected_digest {
+            return Err(io::Error::other("已发布目标内容校验失败，已保留源文件"));
+        }
+        target_stamp.check(Stamp::from_file(&target)?)?;
+        verify_target_parent(root, &entry.target, directories)?;
+        #[cfg(test)]
+        hooks::run(
+            hooks::Point::AfterVerifyBeforeSourceCleanup,
+            &entry.source,
+            &entry.target,
+        )?;
         #[cfg(windows)]
         {
             windows_file::require_single_stream(&entry.source)?;
@@ -546,12 +789,13 @@ fn copy_file(
                 move_new(&staged_source, &entry.source).map_err(|rollback| {
                     io::Error::other(format!(
                         "{error}。无法恢复源名：{rollback}。请检查 {}",
-                        staged_source.display()
+                        display_path(&staged_source)
                     ))
                 })?;
                 return Err(error);
             }
         }
+        drop(target);
         Ok(())
     })();
     result.map_err(|error| {

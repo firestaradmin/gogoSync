@@ -406,3 +406,751 @@ fn measures_organize_scan_and_first_page() {
         );
     }
 }
+
+#[test]
+fn cross_volume_move_verifies_published_target_on_protected_handle_until_source_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("in");
+    let target = root.path().join("out");
+    fs::create_dir(&target).unwrap();
+    let payload = vec![0x5a_u8; 256 * 1024 + 17];
+    let input = file(&source, "nested/report.bin", &payload);
+    let journal = root.path().join("journal");
+
+    let job = Job::new();
+    let plan = organize::prepare(&job, request(&source, &target, json!({"action": "move"})))
+        .unwrap();
+    assert_eq!(job.report.lock().unwrap().counts.ready, 1);
+
+    let saw_publish_hook = Arc::new(AtomicBool::new(false));
+    let saw_cleanup_hook = Arc::new(AtomicBool::new(false));
+    let saw_publish_clone = Arc::clone(&saw_publish_hook);
+    let saw_cleanup_clone = Arc::clone(&saw_cleanup_hook);
+
+    let _guard = organize::hooks::install(
+        true,
+        Some(Box::new(move |point, src, dst| {
+            match point {
+                organize::hooks::Point::AfterPublishBeforeVerify => {
+                    saw_publish_clone.store(true, Relaxed);
+                    assert!(src.exists(), "source must still exist before verify");
+                    assert!(dst.exists(), "published target must exist before verify");
+                }
+                organize::hooks::Point::AfterVerifyBeforeSourceCleanup => {
+                    saw_cleanup_clone.store(true, Relaxed);
+                    assert!(src.exists(), "source must still exist until cleanup runs");
+                    #[cfg(windows)]
+                    {
+                        assert!(
+                            fs::write(dst, b"overwrite").is_err(),
+                            "published target must be write-protected until source cleanup finishes"
+                        );
+                        assert!(
+                            fs::remove_file(dst).is_err(),
+                            "published target must be delete-protected until source cleanup finishes"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })),
+    );
+    organize::execute(&job, plan, &journal);
+    drop(_guard);
+
+    assert!(saw_publish_hook.load(Relaxed));
+    assert!(saw_cleanup_hook.load(Relaxed));
+    let report = job.report.lock().unwrap();
+    assert_eq!(report.counts.done, 1);
+    assert_eq!(report.counts.failed, 0);
+    assert!(!input.exists(), "source should be removed after verified publish");
+    assert_eq!(fs::read(target.join("nested/report.bin")).unwrap(), payload);
+    assert_eq!(
+        fs::read_dir(&journal)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        0,
+        "recovery journal should be removed after committed move"
+    );
+}
+
+#[test]
+fn cross_volume_move_preserves_source_and_reports_when_final_verify_fails() {
+    // Case 1: Published target bytes are tampered after publish while keeping identical size and mtime.
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("in");
+    let target = root.path().join("out");
+    fs::create_dir(&target).unwrap();
+    let original = b"original-payload-bytes-0123456789";
+    let tampered = b"TAMPERED-payload-bytes-0123456789";
+    assert_eq!(original.len(), tampered.len());
+    let input = file(&source, "doc.txt", original);
+    let journal = root.path().join("journal");
+
+    let job = Job::new();
+    let plan = organize::prepare(&job, request(&source, &target, json!({"action": "move"})))
+        .unwrap();
+    let _guard = organize::hooks::install(
+        true,
+        Some(Box::new(move |point, _src, dst| {
+            if point == organize::hooks::Point::AfterPublishBeforeVerify {
+                let mtime = fs::metadata(dst)?.modified()?;
+                let mut f = fs::File::options().write(true).open(dst)?;
+                use std::io::Write;
+                f.write_all(tampered)?;
+                f.sync_all()?;
+                f.set_modified(mtime)?;
+            }
+            Ok(())
+        })),
+    );
+    organize::execute(&job, plan, &journal);
+    drop(_guard);
+
+    {
+        let report = job.report.lock().unwrap();
+        assert_eq!(report.counts.done, 0);
+        assert_eq!(report.counts.failed, 1);
+        assert!(
+            report.rows[0].message.contains("副本已写入，源文件未移除"),
+            "unexpected message: {}",
+            report.rows[0].message
+        );
+        assert!(
+            report.rows[0].message.contains("已发布目标内容校验失败"),
+            "unexpected message: {}",
+            report.rows[0].message
+        );
+    }
+    assert_eq!(
+        fs::read(&input).unwrap(),
+        original,
+        "source must remain intact on final digest mismatch"
+    );
+    assert_eq!(
+        fs::read(target.join("doc.txt")).unwrap(),
+        tampered,
+        "published target path must be preserved rather than deleted"
+    );
+    let page = serde_json::to_value(recovery::inspect(&journal).unwrap()).unwrap();
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert!(page["entries"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("doc.txt"));
+
+    // Case 2 (Windows): External writer holds target open so write-protected handle cannot be acquired.
+    #[cfg(windows)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("in");
+        let target = root.path().join("out");
+        fs::create_dir(&target).unwrap();
+        let input = file(&source, "locked.txt", b"safe-source-data");
+        let journal = root.path().join("journal");
+        let held_writer: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
+        let held_clone = Arc::clone(&held_writer);
+
+        let job = Job::new();
+        let plan =
+            organize::prepare(&job, request(&source, &target, json!({"action": "move"})))
+                .unwrap();
+        let _guard = organize::hooks::install(
+            true,
+            Some(Box::new(move |point, _src, dst| {
+                if point == organize::hooks::Point::AfterPublishBeforeVerify {
+                    let writer = fs::File::options().write(true).open(dst)?;
+                    *held_clone.lock().unwrap() = Some(writer);
+                }
+                Ok(())
+            })),
+        );
+        organize::execute(&job, plan, &journal);
+        drop(_guard);
+        drop(held_writer.lock().unwrap().take());
+
+        let report = job.report.lock().unwrap();
+        assert_eq!(report.counts.done, 0);
+        assert_eq!(report.counts.failed, 1);
+        assert!(report.rows[0].message.contains("副本已写入，源文件未移除"));
+        assert_eq!(fs::read(&input).unwrap(), b"safe-source-data");
+        assert_eq!(fs::read(target.join("locked.txt")).unwrap(), b"safe-source-data");
+    }
+}
+
+#[test]
+fn cross_volume_move_interruption_after_publish_before_source_cleanup_keeps_both_and_journal() {
+    if std::env::var_os("GOGOSYNC_TEST_CRASH_CHILD").is_some() {
+        let source = PathBuf::from(std::env::var_os("GOGOSYNC_TEST_CRASH_SOURCE").unwrap());
+        let target = PathBuf::from(std::env::var_os("GOGOSYNC_TEST_CRASH_TARGET").unwrap());
+        let journal = PathBuf::from(std::env::var_os("GOGOSYNC_TEST_CRASH_JOURNAL").unwrap());
+        let job = Job::new();
+        let plan =
+            organize::prepare(&job, request(&source, &target, json!({"action": "move"})))
+                .unwrap();
+        let _guard = organize::hooks::install(
+            true,
+            Some(Box::new(|point, _src, _dst| {
+                if point == organize::hooks::Point::AfterVerifyBeforeSourceCleanup {
+                    std::process::exit(86);
+                }
+                Ok(())
+            })),
+        );
+        organize::execute(&job, plan, &journal);
+        panic!("child should have exited before source cleanup");
+    }
+
+    // 1. In-process controllable interruption before source cleanup.
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("in");
+    let target = root.path().join("out");
+    fs::create_dir(&target).unwrap();
+    let input = file(&source, "phase.txt", b"both-kept-bytes");
+    let journal = root.path().join("journal");
+
+    let job = Job::new();
+    let plan = organize::prepare(&job, request(&source, &target, json!({"action": "move"})))
+        .unwrap();
+    let _guard = organize::hooks::install(
+        true,
+        Some(Box::new(|point, _src, _dst| {
+            if point == organize::hooks::Point::AfterVerifyBeforeSourceCleanup {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "模拟发布后删源前中断",
+                ));
+            }
+            Ok(())
+        })),
+    );
+    organize::execute(&job, plan, &journal);
+    drop(_guard);
+
+    {
+        let report = job.report.lock().unwrap();
+        assert_eq!(report.counts.done, 0);
+        assert_eq!(report.counts.failed, 1);
+        assert!(report.rows[0].message.contains("副本已写入，源文件未移除"));
+    }
+    assert_eq!(fs::read(&input).unwrap(), b"both-kept-bytes");
+    assert_eq!(fs::read(target.join("phase.txt")).unwrap(), b"both-kept-bytes");
+    for _ in 0..2 {
+        let page = serde_json::to_value(recovery::inspect(&journal).unwrap()).unwrap();
+        let msg = page["entries"][0]["message"].as_str().unwrap();
+        assert!(msg.contains(&display_path(&fs::canonicalize(&input).unwrap())));
+        assert!(msg.contains(&display_path(
+            &fs::canonicalize(target.join("phase.txt")).unwrap()
+        )));
+    }
+
+    // 2. Real subprocess termination after publish & verification, before source cleanup.
+    let crash_root = tempfile::tempdir().unwrap();
+    let crash_source = crash_root.path().join("in");
+    let crash_target = crash_root.path().join("out");
+    fs::create_dir(&crash_target).unwrap();
+    let crash_input = file(&crash_source, "crash.bin", b"survives-process-exit");
+    let crash_journal = crash_root.path().join("journal");
+
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("file_toolbox::tests::cross_volume_move_interruption_after_publish_before_source_cleanup_keeps_both_and_journal")
+        .env("GOGOSYNC_TEST_CRASH_CHILD", "1")
+        .env("GOGOSYNC_TEST_CRASH_SOURCE", &crash_source)
+        .env("GOGOSYNC_TEST_CRASH_TARGET", &crash_target)
+        .env("GOGOSYNC_TEST_CRASH_JOURNAL", &crash_journal)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(86));
+    assert_eq!(fs::read(&crash_input).unwrap(), b"survives-process-exit");
+    assert_eq!(
+        fs::read(crash_target.join("crash.bin")).unwrap(),
+        b"survives-process-exit"
+    );
+    for _ in 0..2 {
+        let page = serde_json::to_value(recovery::inspect(&crash_journal).unwrap()).unwrap();
+        let msg = page["entries"][0]["message"].as_str().unwrap();
+        assert!(msg.contains(&display_path(&fs::canonicalize(&crash_input).unwrap())));
+        assert!(msg.contains(&display_path(
+            &fs::canonicalize(crash_target.join("crash.bin")).unwrap()
+        )));
+        assert_eq!(fs::read(&crash_input).unwrap(), b"survives-process-exit");
+        assert_eq!(
+            fs::read(crash_target.join("crash.bin")).unwrap(),
+            b"survives-process-exit"
+        );
+    }
+}
+
+#[test]
+fn rename_rollback_preserves_late_occupant_at_original_name_without_overwriting() {
+    let root = tempfile::tempdir().unwrap();
+    let one = file(root.path(), "1.txt", b"one");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let two = file(root.path(), "2.txt", b"two");
+    let three = root.path().join("3.txt");
+    let journal = root.path().join("journal");
+
+    let job = Job::new();
+    let plan = rename::prepare(
+        &job,
+        vec![one.clone(), two.clone()],
+        rule(json!({"mode": "number", "start": 2, "step": 1, "digits": 1})),
+    )
+    .unwrap();
+
+    let staged_one = Arc::new(Mutex::new(None::<PathBuf>));
+    let staged_clone = Arc::clone(&staged_one);
+    let one_clone = one.clone();
+    let three_clone = three.clone();
+    let _guard = rename::hooks::on_after_stage(Box::new(move |sources, temporaries, _targets| {
+        if let Some(pos) = sources
+            .iter()
+            .position(|path| path.file_name() == one_clone.file_name())
+        {
+            *staged_clone.lock().unwrap() = Some(temporaries[pos].clone());
+        }
+        // Occupy BOTH the vacated original name (1.txt) and the final target name (3.txt).
+        fs::write(&one_clone, b"late-source-occupant")?;
+        fs::write(&three_clone, b"late-target-occupant")?;
+        Ok(())
+    }));
+    rename::execute(&job, plan, &journal);
+    drop(_guard);
+
+    let staged_one = staged_one.lock().unwrap().clone().unwrap();
+    {
+        let report = job.report.lock().unwrap();
+        assert_eq!(report.counts.done, 0);
+        assert_eq!(report.counts.failed, 2);
+        assert!(
+            report.rows[0].message.contains("无法恢复原名"),
+            "row 0 should explain original-name rollback conflict: {}",
+            report.rows[0].message
+        );
+        assert!(
+            report.rows[0]
+                .message
+                .contains(&display_path(&staged_one)),
+            "row 0 should point to staged temp file: {}",
+            report.rows[0].message
+        );
+    }
+    assert_eq!(
+        fs::read(&one).unwrap(),
+        b"late-source-occupant",
+        "occupant at original name must not be overwritten during rollback"
+    );
+    assert_eq!(
+        fs::read(&staged_one).unwrap(),
+        b"one",
+        "original file must remain preserved at its staged temporary path"
+    );
+    assert_eq!(
+        fs::read(&two).unwrap(),
+        b"two",
+        "unblocked sibling in the chain should roll back cleanly"
+    );
+    assert_eq!(
+        fs::read(&three).unwrap(),
+        b"late-target-occupant",
+        "occupant at final target must not be overwritten"
+    );
+    let page = serde_json::to_value(recovery::inspect(&journal).unwrap()).unwrap();
+    let messages: Vec<_> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["message"].as_str().unwrap())
+        .collect();
+    assert!(messages
+        .iter()
+        .any(|msg| msg.contains(&display_path(&staged_one))));
+}
+
+#[test]
+fn internal_and_reserved_names_are_blocked_in_preview_execution_and_directory_creation() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("journal");
+
+    // 1. Rename preview & execution: internal targets (.git, .gogosync, .gogosync-tmp-* case variants, COM0)
+    //    are rejected while ordinary files in the same batch succeed.
+    for forbidden in [
+        ".git",
+        ".GIT",
+        ".gogosync",
+        ".GOGOSYNC",
+        ".gogosync-tmp-abc",
+        ".GOGOSYNC-TMP-sample",
+        "COM0",
+    ] {
+        let dir = root.path().join(format!("rename-target-{}", uuid::Uuid::new_v4()));
+        let bad = file(&dir, "target.txt", b"bad");
+        let good = file(&dir, "keep.txt", b"good");
+        let job = Job::new();
+        let rename_rule: rename::Rule = serde_json::from_value(json!({
+            "preserveExtension": false,
+            "mode": "replace",
+            "find": "target.txt",
+            "replacement": forbidden,
+        }))
+        .unwrap();
+        let plan = rename::prepare(&job, vec![bad.clone(), good.clone()], rename_rule).unwrap();
+        {
+            let report = job.report.lock().unwrap();
+            let bad_row = report
+                .rows
+                .iter()
+                .find(|row| row.source.ends_with("target.txt"))
+                .unwrap();
+            assert_eq!(bad_row.status, Status::Failed, "target {forbidden} must fail preview");
+            assert!(!bad_row.message.is_empty());
+        }
+        rename::execute(&job, plan, &journal);
+        assert!(bad.exists(), "source for {forbidden} must remain untouched");
+        assert!(!dir.join(forbidden).exists(), "{forbidden} must never be created");
+        assert_eq!(fs::read(&good).unwrap(), b"good");
+    }
+
+    // Rename batch with one forbidden target and one valid renamed sibling: valid sibling proceeds.
+    {
+        let dir = root.path().join("rename-mixed");
+        let bad = file(&dir, "bad.txt", b"bad");
+        let ok = file(&dir, "ok.txt", b"ok");
+        let job = Job::new();
+        let rename_rule: rename::Rule = serde_json::from_value(json!({
+            "preserveExtension": false,
+            "mode": "prefix",
+            "text": ".GOGOSYNC-TMP-",
+        }))
+        .unwrap();
+        rename::prepare(&job, vec![bad.clone()], rename_rule).unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+
+        let protected_src = file(&dir, ".GOGOSYNC-TMP-sample", b"temp");
+        let job = Job::new();
+        let plan = rename::prepare(
+            &job,
+            vec![protected_src.clone(), ok.clone()],
+            rule(json!({"mode": "prefix", "text": "done-"})),
+        )
+        .unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.ready, 1);
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        rename::execute(&job, plan, &journal);
+        assert_eq!(job.report.lock().unwrap().counts.done, 1);
+        assert!(protected_src.exists());
+        assert_eq!(fs::read(dir.join("done-ok.txt")).unwrap(), b"ok");
+    }
+
+    // 2. Direct execution guard on rename: even bypassing preview, execution refuses internal target.
+    {
+        let dir = root.path().join("rename-exec-guard");
+        let src = file(&dir, "plain.txt", b"plain");
+        let canonical_dir = fs::canonicalize(&dir).unwrap();
+        let canonical_src = canonical_dir.join("plain.txt");
+        let stamp = Stamp::read(&canonical_src).unwrap();
+        let parent_identity = directory_id(&canonical_dir).unwrap();
+        let job = Job::new();
+        job.append(vec![Row::new(&canonical_src, Some(&canonical_dir.join(".git")), Some(5))]);
+        let entry = Entry {
+            row: 0,
+            source: canonical_src.clone(),
+            target: canonical_dir.join(".git"),
+            stamp,
+            parent_identity,
+        };
+        rename::execute(&job, vec![vec![entry]], &journal);
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert!(src.exists());
+        assert!(!dir.join(".git").exists());
+    }
+
+    // 3. Organize preview & execution: case variants of .git, .gogosync, .gogosync-tmp-* are skipped
+    //    while ordinary sibling files succeed.
+    {
+        let source = root.path().join("org-in");
+        let target = root.path().join("org-out");
+        fs::create_dir(&target).unwrap();
+        file(&source, "ok.txt", b"ok");
+        file(&source, ".GOGOSYNC-TMP-sample", b"skip-1");
+        file(&source, ".GOGOSYNC-TMP-dir/inside.txt", b"skip-2");
+        file(&source, ".GIT/head.txt", b"skip-3");
+        file(&source, ".GOGOSYNC/state.txt", b"skip-4");
+
+        let job = Job::new();
+        let plan = organize::prepare(&job, request(&source, &target, json!({}))).unwrap();
+        {
+            let report = job.report.lock().unwrap();
+            assert_eq!(report.counts.ready, 1);
+            assert_eq!(report.counts.skipped, 4);
+        }
+        organize::execute(&job, plan, &journal);
+        assert_eq!(job.report.lock().unwrap().counts.done, 1);
+        assert_eq!(fs::read(target.join("ok.txt")).unwrap(), b"ok");
+        assert!(!target.join(".GOGOSYNC-TMP-sample").exists());
+        assert!(!target.join(".GOGOSYNC-TMP-dir").exists());
+        assert!(!target.join(".GIT").exists());
+        assert!(!target.join(".GOGOSYNC").exists());
+    }
+
+    // 4. Direct directory-creation guard on organize: creating any nested directory containing
+    //    a protected/reserved segment is blocked with zero directories created.
+    {
+        let source = root.path().join("org-dir-guard-in");
+        let target = root.path().join("org-dir-guard-out");
+        fs::create_dir(&target).unwrap();
+        let src = file(&source, "ok.txt", b"data");
+        let canonical_src = fs::canonicalize(&src).unwrap();
+        let canonical_target = fs::canonicalize(&target).unwrap();
+        let target_id = directory_id(&canonical_target).unwrap();
+        let parent_identity = directory_id(canonical_src.parent().unwrap()).unwrap();
+        let stamp = Stamp::read(&canonical_src).unwrap();
+
+        let bad_dir = canonical_target.join("safe-prefix").join(".GOGOSYNC-TMP-sub");
+        let bad_dest = bad_dir.join("ok.txt");
+        let mut dirs = std::collections::HashMap::new();
+        dirs.insert(canonical_target.clone(), Some(target_id));
+        dirs.insert(canonical_target.join("safe-prefix"), None);
+        dirs.insert(bad_dir, None);
+
+        let job = Job::new();
+        job.append(vec![Row::new(&canonical_src, Some(&bad_dest), Some(4))]);
+        let transfer = organize::Transfer::single_copy_for_test(
+            Entry {
+                row: 0,
+                source: canonical_src,
+                target: bad_dest,
+                stamp,
+                parent_identity,
+            },
+            canonical_target.clone(),
+            dirs,
+        );
+        organize::execute(&job, transfer, &journal);
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert!(
+            !target.join("safe-prefix").exists(),
+            "no ancestor directory should be created when a deeper segment is protected"
+        );
+    }
+}
+
+#[test]
+fn organize_pins_verified_target_root_and_ancestors_before_creating_subdirectories() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("journal");
+
+    // Case 1: Existing intermediate target directory is replaced (on Windows: with an NTFS junction
+    //         pointing outside the target root) after preview; zero directories are created outside.
+    {
+        let source = root.path().join("src1");
+        let target = root.path().join("dst1");
+        let outside = root.path().join("outside1");
+        fs::create_dir_all(target.join("existing")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        file(&source, "existing/deep/child/item.txt", b"payload");
+
+        let job = Job::new();
+        let plan = organize::prepare(&job, request(&source, &target, json!({}))).unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.ready, 1);
+
+        let moved = root.path().join("moved-existing1");
+        fs::rename(target.join("existing"), &moved).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(target.join("existing"))
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&outside, target.join("existing")).unwrap();
+
+        organize::execute(&job, plan, &journal);
+        assert_eq!(job.report.lock().unwrap().counts.done, 0);
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert!(
+            !outside.join("deep").exists(),
+            "zero directories may be created outside the verified target root"
+        );
+        #[cfg(windows)]
+        let _ = fs::remove_dir(target.join("existing"));
+    }
+
+    // Case 2: Target root itself is replaced with a junction to outside after preview.
+    {
+        let source = root.path().join("src2");
+        let target = root.path().join("dst2");
+        let outside = root.path().join("outside2");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&outside).unwrap();
+        file(&source, "level1/level2/item.txt", b"payload");
+
+        let job = Job::new();
+        let plan = organize::prepare(&job, request(&source, &target, json!({}))).unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.ready, 1);
+
+        let moved = root.path().join("moved-dst2");
+        fs::rename(&target, &moved).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&target)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+
+        organize::execute(&job, plan, &journal);
+        assert_eq!(job.report.lock().unwrap().counts.done, 0);
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert!(
+            !outside.join("level1").exists(),
+            "zero directories may be created when target root was replaced"
+        );
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&target);
+    }
+}
+
+#[test]
+fn unicode_names_follow_target_directory_semantics_and_keep_duplicate_protection() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("journal");
+
+    // 1. Batch rename with coexisting real Unicode files: straße/strasse, NFC/NFD é, ligature ﬁ/FI.
+    {
+        let dir = root.path().join("unicode-rename");
+        let sharp = file(&dir, "straße.txt", b"sharp-s");
+        let double = file(&dir, "strasse.txt", b"double-s");
+        let nfc = file(&dir, "caf\u{00e9}.txt", b"nfc-bytes");
+        let nfd = file(&dir, "cafe\u{0301}.txt", b"nfd-bytes");
+        let lig = file(&dir, "\u{fb01}.txt", b"ligature");
+        let ascii_fi = file(&dir, "FI.txt", b"ascii-fi");
+
+        let job = Job::new();
+        let plan = rename::prepare(
+            &job,
+            vec![
+                sharp.clone(),
+                double.clone(),
+                nfc.clone(),
+                nfd.clone(),
+                lig.clone(),
+                ascii_fi.clone(),
+            ],
+            rule(json!({"mode": "prefix", "text": "p_"})),
+        )
+        .unwrap();
+        assert_eq!(
+            job.report.lock().unwrap().counts.ready,
+            6,
+            "coexisting Unicode files must not trigger false conflict"
+        );
+        rename::execute(&job, plan, &journal);
+        assert_eq!(job.report.lock().unwrap().counts.done, 6);
+        assert_eq!(fs::read(dir.join("p_straße.txt")).unwrap(), b"sharp-s");
+        assert_eq!(fs::read(dir.join("p_strasse.txt")).unwrap(), b"double-s");
+        assert_eq!(fs::read(dir.join("p_caf\u{00e9}.txt")).unwrap(), b"nfc-bytes");
+        assert_eq!(fs::read(dir.join("p_cafe\u{0301}.txt")).unwrap(), b"nfd-bytes");
+        assert_eq!(fs::read(dir.join("p_\u{fb01}.txt")).unwrap(), b"ligature");
+        assert_eq!(fs::read(dir.join("p_FI.txt")).unwrap(), b"ascii-fi");
+    }
+
+    // 2. Real duplicate target protection: renaming straße.txt -> strasse.txt when strasse.txt exists must be rejected.
+    {
+        let dir = root.path().join("unicode-existing-collision");
+        let sharp = file(&dir, "straße.txt", b"sharp-s");
+        let double = file(&dir, "strasse.txt", b"double-s");
+        let job = Job::new();
+        rename::prepare(
+            &job,
+            vec![sharp.clone()],
+            rule(json!({"mode": "replace", "find": "ß", "replacement": "ss"})),
+        )
+        .unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert_eq!(fs::read(&sharp).unwrap(), b"sharp-s");
+        assert_eq!(fs::read(&double).unwrap(), b"double-s");
+    }
+
+    // 3. Real Windows case-folding Unicode pairs (ö.txt vs Ö.txt):
+    //    - Colliding targets in the same batch are rejected.
+    //    - Case-only Unicode rename (ö.txt -> Ö.txt) succeeds via staging.
+    #[cfg(windows)]
+    {
+        let dir = root.path().join("unicode-case-fold");
+        let a = file(&dir, "a_ö.txt", b"lower");
+        let b = file(&dir, "b_Ö.txt", b"upper");
+        let job = Job::new();
+        rename::prepare(
+            &job,
+            vec![a.clone(), b.clone()],
+            rule(json!({"mode": "remove", "count": 2, "tail": false})),
+        )
+        .unwrap();
+        assert_eq!(
+            job.report.lock().unwrap().counts.failed,
+            2,
+            "ö.txt and Ö.txt collide under NTFS case-insensitive semantics"
+        );
+
+        let single = file(&dir, "ö.txt", b"umlaut");
+        let job = Job::new();
+        let plan = rename::prepare(
+            &job,
+            vec![single.clone()],
+            rule(json!({"mode": "replace", "find": "ö", "replacement": "Ö"})),
+        )
+        .unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.ready, 1);
+        rename::execute(&job, plan, &journal);
+        assert_eq!(job.report.lock().unwrap().counts.done, 1);
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == "Ö.txt"));
+        assert_eq!(fs::read(dir.join("Ö.txt")).unwrap(), b"umlaut");
+    }
+
+    // 4. Organize with coexisting Unicode files and real case-folding existing target protection.
+    {
+        let source = root.path().join("unicode-org-in");
+        let target = root.path().join("unicode-org-out");
+        fs::create_dir(&target).unwrap();
+        file(&source, "straße.txt", b"sharp-s");
+        file(&source, "strasse.txt", b"double-s");
+        file(&source, "caf\u{00e9}.txt", b"nfc-bytes");
+        file(&source, "cafe\u{0301}.txt", b"nfd-bytes");
+        #[cfg(windows)]
+        {
+            file(&source, "ö.txt", b"incoming");
+            file(&target, "Ö.txt", b"existing-upper");
+        }
+
+        let job = Job::new();
+        let plan = organize::prepare(&job, request(&source, &target, json!({}))).unwrap();
+        {
+            let report = job.report.lock().unwrap();
+            assert_eq!(report.counts.ready, 4);
+            #[cfg(windows)]
+            assert_eq!(report.counts.skipped, 1);
+        }
+        organize::execute(&job, plan, &journal);
+        assert_eq!(job.report.lock().unwrap().counts.done, 4);
+        assert_eq!(fs::read(target.join("straße.txt")).unwrap(), b"sharp-s");
+        assert_eq!(fs::read(target.join("strasse.txt")).unwrap(), b"double-s");
+        assert_eq!(fs::read(target.join("caf\u{00e9}.txt")).unwrap(), b"nfc-bytes");
+        assert_eq!(fs::read(target.join("cafe\u{0301}.txt")).unwrap(), b"nfd-bytes");
+        #[cfg(windows)]
+        assert_eq!(fs::read(target.join("Ö.txt")).unwrap(), b"existing-upper");
+    }
+}

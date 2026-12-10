@@ -134,8 +134,8 @@ impl Entry {
             .source
             .parent()
             .ok_or_else(|| io::Error::other("源文件缺少父目录"))?;
-        let guards = protect_directories(parent)?;
-        if directory_id(parent)? != self.parent_identity {
+        let (guards, actual_id) = protect_directories_with_id(parent)?;
+        if actual_id != self.parent_identity {
             return Err(io::Error::other("源文件夹在预览后已被替换"));
         }
         Ok(guards)
@@ -522,9 +522,41 @@ fn link(metadata: &Metadata) -> bool {
 }
 
 fn internal(name: &std::ffi::OsStr) -> bool {
-    name.eq_ignore_ascii_case(".git")
-        || name.eq_ignore_ascii_case(".gogosync")
-        || name.to_string_lossy().starts_with(".gogosync-tmp-")
+    crate::sync::project_browser::is_protected_name(&name.to_string_lossy())
+}
+
+fn validate_name(name: &str) -> Result<(), String> {
+    if crate::sync::project_browser::is_protected_name(name) {
+        return Err("名称属于 Git 或 gogoSync 内部保留名称".into());
+    }
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+    {
+        return Err("名称含有 Windows 不允许的字符，或以空格、点结尾".into());
+    }
+    if crate::backup_webdav::validate_segment(name).is_err() {
+        return Err("名称是 Windows 保留设备名".into());
+    }
+    if !crate::sync::project_browser::visible_name(name) {
+        return Err("名称属于保留名或不受支持的路径分段".into());
+    }
+    let length = if cfg!(windows) {
+        name.encode_utf16().count()
+    } else {
+        name.len()
+    };
+    if length > 255 {
+        return Err("文件名过长".into());
+    }
+    Ok(())
+}
+
+fn validate_segment_os(name: &std::ffi::OsStr) -> Result<(), String> {
+    let text = name.to_str().ok_or("文件名无法用 Unicode 表示")?;
+    validate_name(text)
 }
 
 fn directory(path: &Path) -> io::Result<()> {
@@ -558,29 +590,53 @@ fn directory_chain(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn pin_directory_checked(path: &Path) -> io::Result<(fs::File, (u64, u64))> {
+    if path.file_name().is_some_and(internal) {
+        return Err(io::Error::other("文件夹是 Git 或 gogoSync 内部目录"));
+    }
+    // Attribute-only handles do not participate in Windows sharing checks.
+    let file = windows_file::pin_directory(path)?;
+    let metadata = file.metadata()?;
+    if link(&metadata) || !metadata.is_dir() {
+        return Err(io::Error::other("目录已被替换为链接或非目录项"));
+    }
+    let identity = windows_file::identity(&file)?;
+    Ok((file, identity))
+}
+
 // Keep ancestor directory objects from being renamed/replaced while a Windows
 // operation uses an absolute destination. Opening each child happens after its
 // parent is pinned, so junction replacement cannot redirect a later publication.
-fn protect_directories(path: &Path) -> io::Result<Vec<fs::File>> {
+fn protect_directories_with_id(path: &Path) -> io::Result<(Vec<fs::File>, (u64, u64))> {
     directory_chain(path)?;
-    let mut guards = Vec::new();
     #[cfg(windows)]
-    for part in path
-        .ancestors()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .filter(|part| part.has_root())
     {
-        // Attribute-only handles do not participate in Windows sharing checks.
-        let file = windows_file::pin_directory(part)?;
-        let metadata = file.metadata()?;
-        if link(&metadata) || !metadata.is_dir() {
-            return Err(io::Error::other("目录已被替换为链接或非目录项"));
+        let mut guards = Vec::new();
+        let mut last_id = None;
+        for part in path
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .filter(|part| part.has_root())
+        {
+            let (file, identity) = pin_directory_checked(part)?;
+            guards.push(file);
+            last_id = Some(identity);
         }
-        guards.push(file);
+        let identity = last_id.ok_or_else(|| io::Error::other("无法确认目录身份"))?;
+        Ok((guards, identity))
     }
-    Ok(guards)
+    #[cfg(not(windows))]
+    {
+        Ok((Vec::new(), directory_id(path)?))
+    }
+}
+
+#[cfg(test)]
+fn protect_directories(path: &Path) -> io::Result<Vec<fs::File>> {
+    protect_directories_with_id(path).map(|(guards, _)| guards)
 }
 
 fn absent(path: &Path) -> io::Result<bool> {
@@ -591,11 +647,100 @@ fn absent(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn path_key(path: &Path) -> PathBuf {
-    if cfg!(any(windows, target_os = "macos")) {
-        return PathBuf::from(path.to_string_lossy().to_uppercase());
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DirCaseSemantics {
+    CaseSensitive,
+    CaseInsensitive,
+}
+
+#[cfg(windows)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct NameKey(Vec<u16>);
+
+#[cfg(not(windows))]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct NameKey(std::ffi::OsString);
+
+fn directory_semantics(path: &Path) -> io::Result<DirCaseSemantics> {
+    #[cfg(windows)]
+    {
+        if windows_file::directory_case_sensitive(path)? {
+            Ok(DirCaseSemantics::CaseSensitive)
+        } else {
+            Ok(DirCaseSemantics::CaseInsensitive)
+        }
     }
-    path.to_owned()
+    #[cfg(target_os = "macos")]
+    {
+        let _ = path;
+        Ok(DirCaseSemantics::CaseInsensitive)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = path;
+        Ok(DirCaseSemantics::CaseSensitive)
+    }
+}
+
+fn segment_key(semantics: DirCaseSemantics, name: &std::ffi::OsStr) -> NameKey {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        match semantics {
+            DirCaseSemantics::CaseSensitive => NameKey(name.encode_wide().collect()),
+            DirCaseSemantics::CaseInsensitive => NameKey(windows_file::fold_case(name)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match semantics {
+            DirCaseSemantics::CaseSensitive => NameKey(name.to_os_string()),
+            DirCaseSemantics::CaseInsensitive => {
+                // Single-codepoint uppercase mapping avoids multi-char expansions like ß -> SS.
+                let mapped: String = name
+                    .to_string_lossy()
+                    .chars()
+                    .map(|c| {
+                        let mut upper = c.to_uppercase();
+                        match (upper.next(), upper.next()) {
+                            (Some(single), None) => single,
+                            _ => c,
+                        }
+                    })
+                    .collect();
+                NameKey(std::ffi::OsString::from(mapped))
+            }
+        }
+    }
+}
+
+fn path_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_wide(&windows_file::fold_case(
+            path.as_os_str(),
+        )))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mapped: String = path
+            .to_string_lossy()
+            .chars()
+            .map(|c| {
+                let mut upper = c.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(single), None) => single,
+                    _ => c,
+                }
+            })
+            .collect();
+        PathBuf::from(mapped)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        path.to_owned()
+    }
 }
 
 fn display_path(path: &Path) -> String {

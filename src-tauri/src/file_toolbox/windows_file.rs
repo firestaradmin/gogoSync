@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs::{File, OpenOptions},
     io,
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -7,16 +8,21 @@ use std::{
 use windows::{
     core::PCWSTR,
     Win32::{
-        Foundation::{GENERIC_READ, HANDLE},
+        Foundation::{GENERIC_READ, HANDLE, LPARAM},
+        Globalization::{LCMapStringEx, LCMAP_UPPERCASE, LOCALE_NAME_INVARIANT},
         Storage::FileSystem::{
-            FileDispositionInfo, FileRenameInfo, FindClose, FindFirstStreamW, FindNextStreamW,
-            FindStreamInfoStandard, GetFileInformationByHandle, SetFileInformationByHandle,
-            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, WIN32_FIND_STREAM_DATA,
+            FileCaseSensitiveInfo, FileDispositionInfo, FileRenameInfo, FindClose,
+            FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+            GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_CASE_SENSITIVE_INFO, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            WIN32_FIND_STREAM_DATA,
         },
     },
 };
+
+const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 1;
 
 pub(super) fn open(path: &Path, read: bool, delete: bool, protected: bool) -> io::Result<File> {
     let access = FILE_READ_ATTRIBUTES.0
@@ -136,4 +142,76 @@ pub(super) fn require_single_stream(path: &Path) -> io::Result<()> {
     };
     let _ = unsafe { FindClose(search) };
     result
+}
+
+pub(super) fn directory_case_sensitive(path: &Path) -> io::Result<bool> {
+    let file = open(path, false, false, false)?;
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            handle(&file),
+            FileCaseSensitiveInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    };
+    match result {
+        Ok(()) => Ok(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0),
+        // Volumes without per-directory case sensitivity (e.g. FAT32/exFAT/SMB)
+        // default to standard Windows case-insensitive semantics.
+        Err(_) => Ok(false),
+    }
+}
+
+pub(super) fn fold_case(text: &OsStr) -> Vec<u16> {
+    let src: Vec<u16> = text.encode_wide().collect();
+    if src.is_empty() {
+        return src;
+    }
+    let mut dst = vec![0_u16; src.len()];
+    let written = unsafe {
+        LCMapStringEx(
+            LOCALE_NAME_INVARIANT,
+            LCMAP_UPPERCASE,
+            &src,
+            Some(&mut dst),
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    if written > 0 {
+        dst.truncate(written as usize);
+        return dst;
+    }
+    let needed = unsafe {
+        LCMapStringEx(
+            LOCALE_NAME_INVARIANT,
+            LCMAP_UPPERCASE,
+            &src,
+            None,
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    if needed > 0 {
+        let mut dst = vec![0_u16; needed as usize];
+        let written = unsafe {
+            LCMapStringEx(
+                LOCALE_NAME_INVARIANT,
+                LCMAP_UPPERCASE,
+                &src,
+                Some(&mut dst),
+                None,
+                None,
+                LPARAM(0),
+            )
+        };
+        if written > 0 {
+            dst.truncate(written as usize);
+            return dst;
+        }
+    }
+    src
 }

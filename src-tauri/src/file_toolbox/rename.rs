@@ -2,6 +2,49 @@ use super::*;
 use std::collections::{HashMap, VecDeque};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
+pub(super) mod hooks {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Callback = Box<dyn FnMut(&[PathBuf], &[PathBuf], &[PathBuf]) -> io::Result<()>>;
+
+    thread_local! {
+        static AFTER_STAGE: RefCell<Option<Callback>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            AFTER_STAGE.with(|hook| {
+                *hook.borrow_mut() = None;
+            });
+        }
+    }
+
+    pub(crate) fn on_after_stage(callback: Callback) -> Guard {
+        AFTER_STAGE.with(|hook| {
+            *hook.borrow_mut() = Some(callback);
+        });
+        Guard
+    }
+
+    pub(super) fn run_after_stage(
+        sources: &[PathBuf],
+        temporaries: &[PathBuf],
+        targets: &[PathBuf],
+    ) -> io::Result<()> {
+        AFTER_STAGE.with(|hook| {
+            if let Some(callback) = hook.borrow_mut().as_mut() {
+                callback(sources, temporaries, targets)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum Method {
@@ -124,66 +167,38 @@ impl Rule {
             return Err("文件名主体不能为空".into());
         }
         let name = name + extension;
-        valid_name(&name)?;
+        validate_name(&name)?;
         Ok(name)
     }
 }
 
-fn valid_name(name: &str) -> Result<(), String> {
-    if name.ends_with(['.', ' '])
-        || name.chars().any(|c| {
-            c <= '\u{1f}' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        })
-    {
-        return Err("名称含有 Windows 不允许的字符，或以空格、点结尾".into());
-    }
-    let first = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let device = first
-        .strip_prefix("COM")
-        .or_else(|| first.strip_prefix("LPT"));
-    if matches!(
-        first.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || device.is_some_and(|n| {
-        matches!(
-            n,
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-        )
-    }) {
-        return Err("名称是 Windows 保留设备名".into());
-    }
-    let length = if cfg!(windows) {
-        name.encode_utf16().count()
-    } else {
-        name.len()
-    };
-    if length > 255 {
-        return Err("文件名过长".into());
-    }
-    Ok(())
-}
+type EntryKey = ((u64, u64), NameKey);
 
 pub(super) fn prepare(
     job: &Job,
     mut paths: Vec<PathBuf>,
     rule: Rule,
 ) -> Result<Vec<Vec<Entry>>, String> {
-    let mut parents = HashMap::new();
+    let mut parents: HashMap<PathBuf, Result<(PathBuf, (u64, u64), DirCaseSemantics), String>> =
+        HashMap::new();
+    let mut parent_meta: HashMap<PathBuf, ((u64, u64), DirCaseSemantics)> = HashMap::new();
     for path in &mut paths {
         job.check_cancel().map_err(|e| e.to_string())?;
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
             let resolved = parents.entry(parent.to_owned()).or_insert_with(|| {
-                directory_chain(parent)
+                let canonical = directory_chain(parent)
                     .and_then(|()| fs::canonicalize(parent))
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                let identity = directory_id(&canonical).map_err(|error| error.to_string())?;
+                let semantics =
+                    directory_semantics(&canonical).map_err(|error| error.to_string())?;
+                Ok((canonical, identity, semantics))
             });
-            if let Ok(resolved) = resolved {
-                *path = resolved.join(name);
+            if let Ok((canonical, identity, semantics)) = resolved {
+                parent_meta
+                    .entry(canonical.clone())
+                    .or_insert((*identity, *semantics));
+                *path = canonical.join(name);
             }
         }
     }
@@ -191,27 +206,38 @@ pub(super) fn prepare(
     paths.dedup();
     let mut rows = Vec::with_capacity(paths.len());
     let mut entries = Vec::with_capacity(paths.len());
-    let mut source_to_row = HashMap::with_capacity(paths.len());
-    let mut target_to_row = HashMap::with_capacity(paths.len());
+    let mut source_to_row: HashMap<EntryKey, usize> = HashMap::with_capacity(paths.len());
+    let mut target_to_row: HashMap<EntryKey, usize> = HashMap::with_capacity(paths.len());
     let mut dependency = vec![None; paths.len()];
     let mut dependent = vec![None; paths.len()];
 
     for (index, source) in paths.into_iter().enumerate() {
         job.check_cancel().map_err(|e| e.to_string())?;
         job.examined.store(index + 1, Relaxed);
-        let result = (|| -> Result<(PathBuf, Stamp), String> {
+        let parent_info = (|| -> Result<((u64, u64), DirCaseSemantics), String> {
             let parent = source.parent().ok_or("无法读取父目录")?;
             if let Some(Err(error)) = parents.get(parent) {
                 return Err(error.clone());
             }
-            if source.file_name().is_some_and(internal) {
-                return Err("Git 或 gogoSync 内部文件不参与重命名".into());
-            }
-            let name = rule.name(&source, index)?;
-            let stamp = Stamp::read(&source).map_err(|e| e.to_string())?;
-            Ok((source.with_file_name(name), stamp))
+            parent_meta
+                .get(parent)
+                .copied()
+                .ok_or_else(|| "无法读取父目录".into())
         })();
-        let source_key = path_key(&source);
+        let (parent_identity, semantics) = match parent_info {
+            Ok(info) => info,
+            Err(error) => {
+                rows.push(Row::new(&source, None, None).with(Status::Failed, error));
+                entries.push(None);
+                continue;
+            }
+        };
+        let Some(source_name) = source.file_name() else {
+            rows.push(Row::new(&source, None, None).with(Status::Failed, "无法读取文件名"));
+            entries.push(None);
+            continue;
+        };
+        let source_key = (parent_identity, segment_key(semantics, source_name));
         if let Some(previous) = source_to_row.insert(source_key, index) {
             reject(
                 &mut rows,
@@ -225,6 +251,15 @@ pub(super) fn prepare(
             entries.push(None);
             continue;
         }
+        let result = (|| -> Result<(PathBuf, Stamp), String> {
+            if internal(source_name) {
+                return Err("Git 或 gogoSync 内部文件不参与重命名".into());
+            }
+            validate_segment_os(source_name)?;
+            let name = rule.name(&source, index)?;
+            let stamp = Stamp::read(&source).map_err(|e| e.to_string())?;
+            Ok((source.with_file_name(name), stamp))
+        })();
         match result {
             Ok((target, stamp)) => {
                 let row = Row::new(&source, Some(&target), Some(stamp.size));
@@ -234,12 +269,14 @@ pub(super) fn prepare(
                     continue;
                 }
                 rows.push(row);
-                if let Some(previous) = target_to_row.insert(path_key(&target), index) {
+                let target_key = (
+                    parent_identity,
+                    segment_key(semantics, target.file_name().unwrap()),
+                );
+                if let Some(previous) = target_to_row.insert(target_key, index) {
                     reject(&mut rows, previous, "多个文件生成了相同名称");
                     reject(&mut rows, index, "多个文件生成了相同名称");
                 }
-                let parent_identity =
-                    directory_id(source.parent().unwrap()).map_err(|error| error.to_string())?;
                 entries.push(Some(Entry {
                     row: index,
                     source,
@@ -260,9 +297,17 @@ pub(super) fn prepare(
         if rows[entry.row].status != Status::Ready {
             continue;
         }
+        let semantics = parent_meta
+            .get(entry.source.parent().unwrap())
+            .map(|(_, semantics)| *semantics)
+            .unwrap_or(DirCaseSemantics::CaseInsensitive);
+        let target_key = (
+            entry.parent_identity,
+            segment_key(semantics, entry.target.file_name().unwrap()),
+        );
         match absent(&entry.target) {
             Ok(true) => {}
-            Ok(false) => match source_to_row.get(&path_key(&entry.target)).copied() {
+            Ok(false) => match source_to_row.get(&target_key).copied() {
                 Some(other) if other != entry.row => {
                     dependency[entry.row] = Some(other);
                     dependent[other] = Some(entry.row);
@@ -334,6 +379,10 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
     let mut guards = Vec::new();
     let mut parents = std::collections::HashSet::new();
     for entry in entries {
+        let source_name = entry.source.file_name().ok_or("无法读取源文件名")?;
+        let target_name = entry.target.file_name().ok_or("无法读取目标文件名")?;
+        validate_segment_os(source_name)?;
+        validate_segment_os(target_name)?;
         if parents.insert(entry.source.parent().unwrap()) {
             guards.extend(entry.protect_source().map_err(|error| error.to_string())?);
         } else if directory_id(entry.source.parent().unwrap()).map_err(|error| error.to_string())?
@@ -343,7 +392,11 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
         }
     }
     if let [entry] = entries {
-        if path_key(&entry.source) != path_key(&entry.target) {
+        let semantics = directory_semantics(entry.source.parent().unwrap())
+            .map_err(|error| error.to_string())?;
+        if segment_key(semantics, entry.source.file_name().unwrap())
+            != segment_key(semantics, entry.target.file_name().unwrap())
+        {
             directory_chain(entry.source.parent().unwrap())
                 .and_then(|()| job.check_cancel())
                 .and_then(|()| entry.stamp.move_to(&entry.source, &entry.target))
@@ -384,6 +437,12 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
             entry.stamp.move_to(&entry.source, temporary)?;
             staged += 1;
         }
+        #[cfg(test)]
+        {
+            let sources: Vec<_> = entries.iter().map(|entry| entry.source.clone()).collect();
+            let targets: Vec<_> = entries.iter().map(|entry| entry.target.clone()).collect();
+            hooks::run_after_stage(&sources, &temporary, &targets)?;
+        }
         job.check_cancel()?;
         // Commit this connected chain or cycle together. Cancellation resumes at the next group.
         for (entry, temporary) in entries.iter().zip(&temporary) {
@@ -405,7 +464,7 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
                     Status::Failed,
                     format!(
                         "无法移回已写入的目标：{rollback}。请检查 {}",
-                        entry.target.display()
+                        display_path(&entry.target)
                     ),
                 );
             }
@@ -419,7 +478,10 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
                 job.update(
                     entry.row,
                     Status::Failed,
-                    format!("无法恢复原名：{rollback}。请检查 {}", temporary.display()),
+                    format!(
+                        "无法恢复原名：{rollback}。请检查 {}",
+                        display_path(temporary)
+                    ),
                 );
             }
         }
