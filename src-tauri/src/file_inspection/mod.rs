@@ -213,9 +213,7 @@ pub async fn inspect_base64_text(
     output_path: Option<std::path::PathBuf>,
 ) -> Result<codecs::Conversion, String> {
     let busy = if output_path.is_some() {
-        Some(crate::sync::try_acquire_busy_guard(
-            "配置正在恢复或应用正在更新，请稍后重试",
-        )?)
+        Some(crate::sync::try_acquire_tool_write_guard()?)
     } else {
         None
     };
@@ -237,9 +235,7 @@ pub async fn inspect_base64_file(
     output_path: Option<std::path::PathBuf>,
 ) -> Result<codecs::Conversion, String> {
     let busy = if output_path.is_some() {
-        Some(crate::sync::try_acquire_busy_guard(
-            "配置正在恢复或应用正在更新，请稍后重试",
-        )?)
+        Some(crate::sync::try_acquire_tool_write_guard()?)
     } else {
         None
     };

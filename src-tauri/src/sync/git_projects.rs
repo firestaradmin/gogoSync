@@ -24,6 +24,8 @@ static DATABASE_UPGRADE: Mutex<()> = Mutex::new(());
 const EVENT: &str = "git-projects-changed";
 const DIFF_PREVIEW_CHAR_LIMIT: usize = 160_000;
 const READ_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const STDERR_POST_EXIT_GRACE: Duration = Duration::from_millis(100);
+const PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 mod test_telemetry {
@@ -474,7 +476,122 @@ fn build_git_command(path: &Path, args: &[&str]) -> Command {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // 放入独立进程组，超时/截断时可回收整个进程树（含继承管道的后代进程）。
+        command.process_group(0);
+    }
     command
+}
+
+/// 跨平台进程树守卫：
+/// - Windows：通过 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）绑定直接子进程及其后代；
+/// - Unix：通过独立进程组（`kill(-pgid, SIGKILL)`）回收整个进程组。
+struct ProcessTreeGuard {
+    #[cfg(windows)]
+    job: Option<windows::Win32::Foundation::HANDLE>,
+    #[cfg(unix)]
+    pgid: i32,
+}
+
+impl ProcessTreeGuard {
+    fn attach(child: &Child) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::{
+                Foundation::{CloseHandle, HANDLE},
+                System::JobObjects::{
+                    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                },
+            };
+            let job = unsafe {
+                let Ok(job) = CreateJobObjectW(None, None) else {
+                    return Self { job: None };
+                };
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&info).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+                .is_err()
+                {
+                    let _ = CloseHandle(job);
+                    return Self { job: None };
+                }
+                let proc_handle = HANDLE(child.as_raw_handle());
+                if AssignProcessToJobObject(job, proc_handle).is_err() {
+                    let _ = CloseHandle(job);
+                    return Self { job: None };
+                }
+                Some(job)
+            };
+            Self { job }
+        }
+        #[cfg(unix)]
+        {
+            Self {
+                pgid: child.id() as i32,
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    fn terminate_tree(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            use windows::Win32::{
+                Foundation::CloseHandle, System::JobObjects::TerminateJobObject,
+            };
+            unsafe {
+                let _ = TerminateJobObject(job, 1);
+                let _ = CloseHandle(job);
+            }
+        }
+        #[cfg(unix)]
+        if self.pgid > 0 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            unsafe {
+                let _ = kill(-self.pgid, SIGKILL);
+            }
+            self.pgid = 0;
+        }
+    }
+
+    fn terminate(&mut self, child: &mut Child) {
+        self.terminate_tree();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 会在关闭句柄时自动清理任何残留后代进程。
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(job);
+            }
+        }
+        #[cfg(unix)]
+        {
+            self.terminate_tree();
+        }
+    }
 }
 
 fn spawn_git(path: &Path, args: &[&str]) -> Result<Child> {
@@ -489,24 +606,51 @@ fn spawn_git(path: &Path, args: &[&str]) -> Result<Child> {
     })
 }
 
-fn reap_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn wait_child_until(child: &mut Child, deadline: Instant) -> Result<std::process::ExitStatus> {
+fn wait_child_until(
+    child: &mut Child,
+    tree: &mut ProcessTreeGuard,
+    deadline: Instant,
+) -> Result<std::process::ExitStatus> {
     loop {
         if let Some(status) = child.try_wait().context("无法等待 Git 进程结束")? {
             return Ok(status);
         }
         let now = Instant::now();
         if now >= deadline {
-            reap_child(child);
+            tree.terminate(child);
             bail!("Git 查询超时，请检查仓库状态后重试。");
         }
         let remaining = deadline.saturating_duration_since(now);
         std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
+}
+
+/// 在有界时间内等待通道完成并回收读取线程；超时时放弃阻塞 join（避免逃逸后代永久占用调用线程）。
+fn join_bounded<T>(
+    rx: &mpsc::Receiver<T>,
+    handle: std::thread::JoinHandle<()>,
+    grace: Duration,
+) {
+    if rx.recv_timeout(grace).is_ok() {
+        let _ = handle.join();
+    }
+}
+
+fn drain_stderr_bounded(
+    tree: &mut ProcessTreeGuard,
+    stderr_rx: &mpsc::Receiver<()>,
+    stderr_thread: std::thread::JoinHandle<()>,
+    deadline: Instant,
+) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let wait = remaining.min(STDERR_POST_EXIT_GRACE);
+    if stderr_rx.recv_timeout(wait).is_ok() {
+        let _ = stderr_thread.join();
+        return;
+    }
+    // 直接子进程已退出但 stderr 仍无 EOF（通常被后代进程继承）：立即回收进程树并在短宽限内回收线程。
+    tree.terminate_tree();
+    join_bounded(stderr_rx, stderr_thread, PIPE_REAP_GRACE);
 }
 
 fn check_git_status(status: std::process::ExitStatus, allow_differences: bool) -> Result<()> {
@@ -531,47 +675,51 @@ fn run_with_timeout(
         return String::from_utf8(output.stdout).context("Git 输出不是有效 UTF-8，无法安全处理");
     };
 
+    let mut tree = ProcessTreeGuard::attach(&child);
     let mut stdout = child.stdout.take().context("无法接管 Git 标准输出")?;
     let mut stderr = child.stderr.take().context("无法接管 Git 标准错误")?;
 
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
     let stderr_thread = std::thread::spawn(move || {
         let _ = io::copy(&mut stderr, &mut io::sink());
+        let _ = stderr_tx.send(());
     });
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
     let stdout_thread = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let res = stdout.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = tx.send(res);
+        let _ = stdout_tx.send(res);
     });
 
     let deadline = Instant::now() + limit;
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let stdout_bytes = match rx.recv_timeout(remaining) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            reap_child(&mut child);
+    let stdout_bytes = match stdout_rx.recv_timeout(remaining) {
+        Ok(Ok(bytes)) => {
             let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            bytes
+        }
+        Ok(Err(err)) => {
+            let _ = stdout_thread.join();
+            tree.terminate(&mut child);
+            join_bounded(&stderr_rx, stderr_thread, PIPE_REAP_GRACE);
             return Err(anyhow::Error::new(err).context("无法读取 Git 输出"));
         }
         Err(_) => {
-            reap_child(&mut child);
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            tree.terminate(&mut child);
+            join_bounded(&stdout_rx, stdout_thread, PIPE_REAP_GRACE);
+            join_bounded(&stderr_rx, stderr_thread, PIPE_REAP_GRACE);
             bail!("Git 查询超时，请检查仓库状态后重试。");
         }
     };
 
-    let status = match wait_child_until(&mut child, deadline) {
+    let status = match wait_child_until(&mut child, &mut tree, deadline) {
         Ok(status) => status,
         Err(err) => {
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            join_bounded(&stderr_rx, stderr_thread, PIPE_REAP_GRACE);
             return Err(err);
         }
     };
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
+    drain_stderr_bounded(&mut tree, &stderr_rx, stderr_thread, deadline);
 
     check_git_status(status, allow_differences)?;
     String::from_utf8(stdout_bytes).context("Git 输出不是有效 UTF-8，无法安全处理")
@@ -595,7 +743,11 @@ enum BoundedUtf8 {
     InvalidUtf8,
 }
 
-/// 流式按字符上限读取 UTF-8 文本，保留多字节字符边界，超过 `char_limit` 时立即停止读取。
+/// 流式按字符上限读取 UTF-8 文本：
+/// - 保留多字节字符边界（跨块拆分 2/3/4 字节字符安全拼接）；
+/// - 一旦收满 `char_limit` 个有效字符且流中仍有任意后续字节，无论读取分块大小如何均确定性返回 `Truncated`，
+///   不再校验超出预览上限之后的字节；
+/// - 上限之内出现非法 UTF-8 或流末尾截断的不完整 UTF-8 序列则返回 `InvalidUtf8`。
 fn read_bounded_utf8<R: IoRead>(mut reader: R, char_limit: usize) -> io::Result<BoundedUtf8> {
     let mut out = String::new();
     let mut char_count = 0usize;
@@ -653,6 +805,10 @@ fn read_bounded_utf8<R: IoRead>(mut reader: R, char_limit: usize) -> io::Result<
                         }
                         offset += valid_len;
                     }
+                    // 已收集满 char_limit 个有效字符且缓冲中仍有后续字节：确定性截断，避免受分块边界影响。
+                    if char_count >= char_limit {
+                        return Ok(BoundedUtf8::Truncated(out));
+                    }
                     if err.error_len().is_some() {
                         return Ok(BoundedUtf8::InvalidUtf8);
                     }
@@ -674,58 +830,61 @@ fn run_preview_with_limits(
     timeout: Duration,
 ) -> Result<DiffPreview> {
     let mut child = spawn_git(path, args)?;
+    let mut tree = ProcessTreeGuard::attach(&child);
     let stdout = child.stdout.take().context("无法接管 Git 标准输出")?;
     let mut stderr = child.stderr.take().context("无法接管 Git 标准错误")?;
 
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
     let stderr_thread = std::thread::spawn(move || {
         let _ = io::copy(&mut stderr, &mut io::sink());
+        let _ = stderr_tx.send(());
     });
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
     let stdout_thread = std::thread::spawn(move || {
         let result = read_bounded_utf8(stdout, char_limit);
-        let _ = tx.send(result);
+        let _ = stdout_tx.send(result);
     });
 
     let deadline = Instant::now() + timeout;
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let outcome = match rx.recv_timeout(remaining) {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(err)) => {
-            reap_child(&mut child);
+    let outcome = match stdout_rx.recv_timeout(remaining) {
+        Ok(Ok(outcome)) => {
             let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            outcome
+        }
+        Ok(Err(err)) => {
+            let _ = stdout_thread.join();
+            tree.terminate(&mut child);
+            join_bounded(&stderr_rx, stderr_thread, PIPE_REAP_GRACE);
             return Err(anyhow::Error::new(err).context("无法读取 Git 差异预览"));
         }
         Err(_) => {
-            reap_child(&mut child);
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            tree.terminate(&mut child);
+            join_bounded(&stdout_rx, stdout_thread, PIPE_REAP_GRACE);
+            join_bounded(&stderr_rx, stderr_thread, PIPE_REAP_GRACE);
             bail!("Git 查询超时，请检查仓库状态后重试。");
         }
     };
 
     match outcome {
         BoundedUtf8::Truncated(text) => {
-            // 达到字符上限后立即回收子进程并释放管道，避免大提交持续分配内存。
-            reap_child(&mut child);
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            // 达到字符上限后立即回收整个进程树并有界释放管道，避免大提交或继承管道的后代持续阻塞。
+            tree.terminate(&mut child);
+            join_bounded(&stderr_rx, stderr_thread, PIPE_REAP_GRACE);
             Ok(DiffPreview {
                 text,
                 truncated: true,
             })
         }
         BoundedUtf8::Complete(text) => {
-            let status = match wait_child_until(&mut child, deadline) {
+            let status = match wait_child_until(&mut child, &mut tree, deadline) {
                 Ok(status) => status,
                 Err(err) => {
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
+                    join_bounded(&stderr_rx, stderr_thread, PIPE_REAP_GRACE);
                     return Err(err);
                 }
             };
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            drain_stderr_bounded(&mut tree, &stderr_rx, stderr_thread, deadline);
             check_git_status(status, allow_differences)?;
             Ok(DiffPreview {
                 text,
@@ -733,9 +892,8 @@ fn run_preview_with_limits(
             })
         }
         BoundedUtf8::InvalidUtf8 => {
-            reap_child(&mut child);
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            tree.terminate(&mut child);
+            join_bounded(&stderr_rx, stderr_thread, PIPE_REAP_GRACE);
             bail!("Git 输出不是有效 UTF-8，无法安全处理");
         }
     }
@@ -1960,5 +2118,135 @@ fn bounded_utf8_reader_preserves_multibyte_boundaries_and_truncates_streaming_di
     )?;
     assert!(show_preview.truncated);
     assert_eq!(show_preview.text.chars().count(), 600);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_utf8_invalid_byte_past_limit_is_chunk_size_independent() -> Result<()> {
+    struct ChunkReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+    impl IoRead for ChunkReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    // 恰好 4 个有效字符（含多字节）后紧跟非法 UTF-8 字节：任何分块大小均须确定性返回 Truncated。
+    let mut past_limit_bad = "a中🚀b".as_bytes().to_vec();
+    past_limit_bad.extend_from_slice(&[0xFF, 0xFE, b'x']);
+    // 仅 3 个有效字符后即出现非法 UTF-8 字节：任何分块大小均须确定性返回 InvalidUtf8。
+    let mut within_limit_bad = "a中🚀".as_bytes().to_vec();
+    within_limit_bad.extend_from_slice(&[0xFF, 0xFE]);
+
+    for step in [1, 2, 3, 4, 5, 7, 16, 1024] {
+        let got_past = read_bounded_utf8(
+            ChunkReader {
+                data: &past_limit_bad,
+                pos: 0,
+                step,
+            },
+            4,
+        )?;
+        assert_eq!(
+            got_past,
+            BoundedUtf8::Truncated("a中🚀b".to_owned()),
+            "step={step}"
+        );
+
+        let got_within = read_bounded_utf8(
+            ChunkReader {
+                data: &within_limit_bad,
+                pos: 0,
+                step,
+            },
+            4,
+        )?;
+        assert_eq!(got_within, BoundedUtf8::InvalidUtf8, "step={step}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn git_timeout_and_truncation_reap_descendants_inheriting_pipes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let local = temp.path().join("pipe-reap");
+    fs::create_dir(&local)?;
+    git(&local, &["init", "--initial-branch=main"])?;
+
+    // 1. 查询超时 + 后代进程继承 stdout/stderr 管道：须在截止时间 + 短宽限内回收并返回超时错误，不挂死。
+    let start = Instant::now();
+    let err = run_with_timeout(
+        &local,
+        &["-c", "alias.test-hang=!sh -c '(sleep 10) & wait'", "test-hang"],
+        false,
+        Some(Duration::from_millis(250)),
+    )
+    .expect_err("hanging git query must time out");
+    let elapsed = start.elapsed();
+    assert!(
+        err.to_string().contains("超时"),
+        "expected timeout error, got: {err:#}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "timeout must reap descendant pipe holders promptly, took {elapsed:?}"
+    );
+
+    // 2. 直接子进程正常退出（stdout 已 EOF），但后台后代继续占住 stderr 管道：
+    //    有界排空后回收进程树，迅速返回成功且不挂死。
+    let start = Instant::now();
+    let out = run_with_timeout(
+        &local,
+        &[
+            "-c",
+            "alias.test-bg-stderr=!sh -c '(sleep 10 >/dev/null) & printf ok'",
+            "test-bg-stderr",
+        ],
+        false,
+        Some(Duration::from_secs(5)),
+    )?;
+    let elapsed = start.elapsed();
+    assert_eq!(out, "ok");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "normal exit with leaked stderr descendant must not stall, took {elapsed:?}"
+    );
+
+    // 3. 预览提前截断 + 后台后代继承管道：截断后立即回收进程树并在短宽限内返回。
+    let start = Instant::now();
+    let preview = run_preview_with_limits(
+        &local,
+        &[
+            "-c",
+            "alias.test-bg-trunc=!sh -c '(sleep 10) & printf 0123456789abcdef'",
+            "test-bg-trunc",
+        ],
+        false,
+        8,
+        Duration::from_secs(5),
+    )?;
+    let elapsed = start.elapsed();
+    assert_eq!(
+        preview,
+        DiffPreview {
+            text: "01234567".to_owned(),
+            truncated: true,
+        }
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "truncated preview must reap descendant pipe holders promptly, took {elapsed:?}"
+    );
     Ok(())
 }

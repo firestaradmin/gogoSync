@@ -41,8 +41,7 @@ pub(crate) static PROJECT_OPERATIONS: RwLock<()> = RwLock::const_new(());
 static WRITE_MUTATION_LOCK: RwLock<()> = RwLock::const_new(());
 
 const FILE_SCHEDULER_MAX_CONCURRENCY: usize = 2;
-
-pub(crate) struct BusyGuard(#[allow(dead_code)] Box<dyn Send + Sync>);
+const SCHEDULER_DEFERRED_COOLDOWN: Duration = Duration::from_secs(15);
 
 pub(crate) struct BatchWriteGuard(
     #[allow(dead_code)] Box<dyn Send + Sync>,
@@ -54,13 +53,15 @@ pub(crate) struct SyncOperationGuard(
     #[allow(dead_code)] Box<dyn Send + Sync>,
 );
 
-pub(crate) fn try_acquire_busy_guard(
-    busy_message: &'static str,
-) -> std::result::Result<BusyGuard, String> {
-    let guard = PROJECT_OPERATIONS
+/// 为写入磁盘的工具任务（图片批量输出、Base64 导出文件）登记退出/安装忙闲守卫并接入写互斥层。
+pub(crate) fn try_acquire_tool_write_guard() -> std::result::Result<SyncOperationGuard, String> {
+    let busy = PROJECT_OPERATIONS
         .try_read()
-        .map_err(|_| busy_message.to_owned())?;
-    Ok(BusyGuard(Box::new(guard)))
+        .map_err(|_| "配置正在恢复或应用正在更新，请稍后重试".to_owned())?;
+    let write = WRITE_MUTATION_LOCK
+        .try_read()
+        .map_err(|_| "批量文件工具正在执行，请稍后重试".to_owned())?;
+    Ok(SyncOperationGuard(Box::new(busy), Box::new(write)))
 }
 
 pub(crate) fn try_acquire_batch_write_guard() -> std::result::Result<BatchWriteGuard, String> {
@@ -79,10 +80,23 @@ pub(crate) fn try_acquire_sync_operation() -> Option<SyncOperationGuard> {
     Some(SyncOperationGuard(Box::new(busy), Box::new(write)))
 }
 
-/// 受限总并发与按项目 ID 去重的后台调度执行池（供文件同步与 Git 调度共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchOutcome {
+    Completed,
+    Deferred,
+}
+
+#[derive(Default)]
+struct PoolState {
+    in_flight: HashSet<String>,
+    cooldowns: HashMap<String, std::time::Instant>,
+}
+
+/// 受限总并发、按项目 ID 去重且对因忙/锁冲突跳过任务实施冷却退避的后台调度执行池。
 pub(crate) struct BoundedSchedulerPool {
     max_concurrency: usize,
-    in_flight: std::sync::Arc<Mutex<HashSet<String>>>,
+    deferred_cooldown: Duration,
+    state: std::sync::Arc<Mutex<PoolState>>,
     wake: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
@@ -91,17 +105,30 @@ impl BoundedSchedulerPool {
         max_concurrency: usize,
         wake: Option<std::sync::mpsc::SyncSender<()>>,
     ) -> Self {
+        Self::with_cooldown(max_concurrency, SCHEDULER_DEFERRED_COOLDOWN, wake)
+    }
+
+    pub(crate) fn with_cooldown(
+        max_concurrency: usize,
+        deferred_cooldown: Duration,
+        wake: Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> Self {
         Self {
             max_concurrency: max_concurrency.max(1),
-            in_flight: std::sync::Arc::new(Mutex::new(HashSet::new())),
+            deferred_cooldown,
+            state: std::sync::Arc::new(Mutex::new(PoolState::default())),
             wake,
         }
     }
 
+    pub(crate) fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
     pub(crate) fn active_count(&self) -> usize {
-        self.in_flight
+        self.state
             .lock()
-            .map(|guard| guard.len())
+            .map(|guard| guard.in_flight.len())
             .unwrap_or_default()
     }
 
@@ -109,53 +136,112 @@ impl BoundedSchedulerPool {
         &self,
         thread_name: &str,
         id: String,
-        work: impl FnOnce() + Send + 'static,
+        work: impl FnOnce() -> DispatchOutcome + Send + 'static,
     ) -> std::io::Result<bool> {
         {
-            let mut in_flight = self
-                .in_flight
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if in_flight.len() >= self.max_concurrency || in_flight.contains(&id) {
+            let now = std::time::Instant::now();
+            state.cooldowns.retain(|_, until| *until > now);
+            if state.in_flight.len() >= self.max_concurrency
+                || state.in_flight.contains(&id)
+                || state.cooldowns.contains_key(&id)
+            {
                 return Ok(false);
             }
-            in_flight.insert(id.clone());
+            state.in_flight.insert(id.clone());
         }
 
         struct Release {
-            in_flight: std::sync::Arc<Mutex<HashSet<String>>>,
+            state: std::sync::Arc<Mutex<PoolState>>,
             id: String,
+            max_concurrency: usize,
+            deferred_cooldown: Duration,
+            outcome: DispatchOutcome,
             wake: Option<std::sync::mpsc::SyncSender<()>>,
         }
 
         impl Drop for Release {
             fn drop(&mut self) {
-                {
-                    let mut in_flight = self
-                        .in_flight
+                let should_wake = {
+                    let mut state = self
+                        .state
                         .lock()
                         .unwrap_or_else(|err| err.into_inner());
-                    in_flight.remove(&self.id);
-                }
-                if let Some(wake) = &self.wake {
-                    let _ = wake.try_send(());
+                    let was_full = state.in_flight.len() >= self.max_concurrency;
+                    state.in_flight.remove(&self.id);
+                    match self.outcome {
+                        DispatchOutcome::Completed => true,
+                        DispatchOutcome::Deferred => {
+                            if !self.deferred_cooldown.is_zero() {
+                                state.cooldowns.insert(
+                                    self.id.clone(),
+                                    std::time::Instant::now() + self.deferred_cooldown,
+                                );
+                            }
+                            // 仅在满槽释放时唤醒一次，让排在后面的其他无关项目获得槽位；
+                            // 当前被跳过 ID 已进入冷却窗口，绝不会触发紧循环重派发。
+                            was_full
+                        }
+                    }
+                };
+                if should_wake {
+                    if let Some(wake) = &self.wake {
+                        let _ = wake.try_send(());
+                    }
                 }
             }
         }
 
         let release = Release {
-            in_flight: std::sync::Arc::clone(&self.in_flight),
+            state: std::sync::Arc::clone(&self.state),
             id,
+            max_concurrency: self.max_concurrency,
+            deferred_cooldown: self.deferred_cooldown,
+            outcome: DispatchOutcome::Deferred,
             wake: self.wake.clone(),
         };
         std::thread::Builder::new()
             .name(thread_name.into())
             .spawn(move || {
-                let _release = release;
-                work();
+                let mut release = release;
+                release.outcome = work();
             })?;
         Ok(true)
     }
+}
+
+/// 单轮受限派发：先预取全局同步写守卫（避免安装/恢复/批量工具持锁时起线程空转），
+/// 再将未在途、未处于冷却期的到期任务派发进有界执行池。
+pub(crate) fn dispatch_scheduled_items<T: Send + 'static>(
+    pool: &BoundedSchedulerPool,
+    thread_name: &str,
+    items: Vec<(String, T)>,
+    mut run_item: impl FnMut(String, T, SyncOperationGuard) -> Box<dyn FnOnce() -> DispatchOutcome + Send>,
+) -> usize {
+    let mut dispatched = 0usize;
+    for (id, payload) in items {
+        if pool.active_count() >= pool.max_concurrency() {
+            break;
+        }
+        let Some(operation) = try_acquire_sync_operation() else {
+            // 存在独占操作（安装/恢复/退出）或批量文件工具正在执行：
+            // 立即终止本轮派发，等待下个 15 秒周期，不创建任何空转线程。
+            break;
+        };
+        let work = run_item(id.clone(), payload, operation);
+        match pool.try_dispatch(thread_name, id, move || work()) {
+            Ok(true) => dispatched += 1,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("[scheduler] 无法启动定时任务：{error:#}");
+                break;
+            }
+        }
+    }
+    dispatched
 }
 
 pub struct SyncStore {
@@ -1068,6 +1154,13 @@ fn operation_progress<T>(
     result
 }
 
+fn sync_scheduled(app: &AppHandle, id: &str) -> DispatchOutcome {
+    match sync_inner(app, id, RunMode::Sync, None, true, None) {
+        Ok(Some(_)) => DispatchOutcome::Completed,
+        Ok(None) | Err(_) => DispatchOutcome::Deferred,
+    }
+}
+
 fn sync(
     app: &AppHandle,
     id: &str,
@@ -1076,10 +1169,27 @@ fn sync(
     scheduled: bool,
     run_id: Option<Uuid>,
 ) -> Result<Report> {
+    Ok(sync_inner(app, id, mode, endpoint_id, scheduled, run_id)?.unwrap_or_default())
+}
+
+fn sync_inner(
+    app: &AppHandle,
+    id: &str,
+    mode: RunMode,
+    endpoint_id: Option<&str>,
+    scheduled: bool,
+    run_id: Option<Uuid>,
+) -> Result<Option<Report>> {
     let store = app.state::<SyncStore>();
     let control = mode.transfers().then(|| progress::RunControl::new(run_id));
-    let guard = store.try_claim_run(id, control.clone().map_or(ActiveRun::Other, ActiveRun::Sync))?
-        .context("项目正在执行，请稍后重试")?;
+    let Some(guard) =
+        store.try_claim_run(id, control.clone().map_or(ActiveRun::Other, ActiveRun::Sync))?
+    else {
+        if scheduled {
+            return Ok(None);
+        }
+        bail!("项目正在执行，请稍后重试");
+    };
     let mut db = store.connect()?;
     let mut project = SyncStore::get(&db, id)?;
     let attempt = now();
@@ -1090,7 +1200,7 @@ fn sync(
             |row| row.get(0),
         )?;
         if !project.automatic_sync_due(last_attempt, attempt) {
-            return Ok(Report::default());
+            return Ok(None);
         }
     }
     let preview = !mode.transfers();
@@ -1176,7 +1286,7 @@ fn sync(
         }
         update?;
     }
-    result
+    result.map(Some)
 }
 
 fn scan_project_status(
@@ -1260,21 +1370,14 @@ pub fn start_scheduler(app: AppHandle) -> Result<()> {
                 let Ok(due_ids) = store.due_schedule_ids(now()) else {
                     continue;
                 };
-                for id in due_ids {
-                    if pool.active_count() >= FILE_SCHEDULER_MAX_CONCURRENCY {
-                        break;
-                    }
+                let items: Vec<(String, ())> = due_ids.into_iter().map(|id| (id, ())).collect();
+                dispatch_scheduled_items(&pool, "gogosync-file-sync", items, |worker_id, (), op| {
                     let app_clone = app.clone();
-                    let worker_id = id.clone();
-                    if let Err(error) = pool.try_dispatch("gogosync-file-sync", id, move || {
-                        let Some(_operation) = try_acquire_sync_operation() else {
-                            return;
-                        };
-                        let _ = sync(&app_clone, &worker_id, RunMode::Sync, None, true, None);
-                    }) {
-                        eprintln!("[sync] 无法启动定时同步任务：{error:#}");
-                    }
-                }
+                    Box::new(move || {
+                        let _operation = op;
+                        sync_scheduled(&app_clone, &worker_id)
+                    })
+                });
             }
         })?;
     Ok(())
@@ -1355,15 +1458,16 @@ fn batch_toolbox_lock_allows_read_snapshots_and_busy_guard_blocks_exclusive() {
     assert!(try_acquire_sync_operation().is_none());
     drop(batch_guard);
 
-    // 2. 图片输出 / 文件校验写入任务登记忙闲守卫期间：退出/安装独占锁被阻塞，读快照仍可放行。
-    let busy_guard =
-        try_acquire_busy_guard("配置正在恢复或应用正在更新，请稍后重试").expect("busy guard");
+    // 2. 图片输出 / 文件校验写入任务登记忙闲守卫与写互斥层期间：
+    //    退出/安装独占锁及工具箱批量写锁均被阻塞，只读快照仍可放行。
+    let tool_write_guard = try_acquire_tool_write_guard().expect("tool write guard");
     assert!(PROJECT_OPERATIONS.try_write().is_err());
+    assert!(try_acquire_batch_write_guard().is_err());
     assert_eq!(
         tauri::async_runtime::block_on(background_read(|| Ok(7))),
         Ok(7)
     );
-    drop(busy_guard);
+    drop(tool_write_guard);
     assert!(PROJECT_OPERATIONS.try_write().is_ok());
 }
 
@@ -1393,6 +1497,7 @@ fn bounded_scheduler_pool_enforces_concurrency_cap_and_deduplicates_projects() {
             let _ = started_tx.send(());
             let _ = release_rx.lock().unwrap().recv();
             running_now.fetch_sub(1, Ordering::SeqCst);
+            DispatchOutcome::Completed
         })
         .unwrap()
     };
@@ -1423,6 +1528,126 @@ fn bounded_scheduler_pool_enforces_concurrency_cap_and_deduplicates_projects() {
     }
     assert_eq!(pool.active_count(), 0);
     assert!(max_seen.load(Ordering::SeqCst) <= 2);
+}
+
+#[test]
+fn scheduler_does_not_spin_under_batch_lock_and_cools_down_deferred_worktrees() -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+
+    let _serial = GLOBAL_LOCK_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let temp = tempfile::tempdir()?;
+    let store = Arc::new(SyncStore::new(temp.path())?);
+
+    // 1. 长时间持有批处理锁期间：dispatch_scheduled_items 立即中止，0 线程派发、0 唤醒
+    let (wake_tx, wake_rx) = mpsc::sync_channel(4);
+    let pool = BoundedSchedulerPool::with_cooldown(2, Duration::from_secs(5), Some(wake_tx));
+    let batch_guard = try_acquire_batch_write_guard().expect("batch lock");
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let dispatched = dispatch_scheduled_items(
+        &pool,
+        "test-batch-busy",
+        vec![("p1".into(), ()), ("p2".into(), ())],
+        |_, (), _op| {
+            let spawned = Arc::clone(&spawned);
+            Box::new(move || {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                DispatchOutcome::Completed
+            })
+        },
+    );
+    assert_eq!(dispatched, 0);
+    assert_eq!(spawned.load(Ordering::SeqCst), 0);
+    assert!(wake_rx.try_recv().is_err());
+    drop(batch_guard);
+
+    // 2. worktree-a 占住共享 common-dir 锁并在槽位 1 运行，关联 worktree-b1/b2 与无关仓库 c 均到期：
+    //    b1/b2 各自只尝试一次后进入冷却（不紧循环重派发），无关仓库 c 顺利取得槽位完成。
+    let (a_started_tx, a_started_rx) = mpsc::channel();
+    let (a_release_tx, a_release_rx) = mpsc::channel();
+    let (c_done_tx, c_done_rx) = mpsc::channel();
+    let attempts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let store_a = Arc::clone(&store);
+    assert!(pool
+        .try_dispatch("test-wt-a", "worktree-a".into(), move || {
+            let _common = store_a.claim("git-common:shared").expect("claim shared");
+            let _ = a_started_tx.send(());
+            let _ = a_release_rx.recv();
+            DispatchOutcome::Completed
+        })
+        .unwrap());
+    a_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let mut c_completed = false;
+    for _round in 0..6 {
+        if c_done_rx.try_recv().is_ok() {
+            c_completed = true;
+        }
+        let mut queue = vec![
+            ("worktree-b1".to_owned(), "git-common:shared"),
+            ("worktree-b2".to_owned(), "git-common:shared"),
+        ];
+        if !c_completed {
+            queue.push(("unrelated-c".to_owned(), "git-common:other"));
+        }
+        let n = dispatch_scheduled_items(&pool, "test-wt-due", queue, |id, common_key, op| {
+            let store = Arc::clone(&store);
+            let attempts = Arc::clone(&attempts);
+            let c_done_tx = c_done_tx.clone();
+            Box::new(move || {
+                let _op = op;
+                *attempts.lock().unwrap().entry(id.clone()).or_insert(0) += 1;
+                let Ok(Some(_guard)) = store.try_claim(common_key, false) else {
+                    return DispatchOutcome::Deferred;
+                };
+                if id == "unrelated-c" {
+                    let _ = c_done_tx.send(());
+                }
+                DispatchOutcome::Completed
+            })
+        });
+        if n == 0 {
+            if wake_rx.recv_timeout(Duration::from_millis(60)).is_err() {
+                break;
+            }
+        } else {
+            let _ = wake_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
+    if !c_completed {
+        c_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    // 冷却窗口内再触发额外调度轮次，b1/b2 绝不被重复派发
+    let extra = dispatch_scheduled_items(
+        &pool,
+        "test-wt-extra",
+        vec![
+            ("worktree-b1".into(), ()),
+            ("worktree-b2".into(), ()),
+        ],
+        |_, (), _op| Box::new(|| DispatchOutcome::Deferred),
+    );
+    assert_eq!(extra, 0);
+
+    let counts = attempts.lock().unwrap();
+    assert_eq!(counts.get("worktree-b1").copied(), Some(1));
+    assert_eq!(counts.get("worktree-b2").copied(), Some(1));
+    assert_eq!(counts.get("unrelated-c").copied(), Some(1));
+    drop(counts);
+
+    a_release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while pool.active_count() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pool.active_count(), 0);
+    Ok(())
 }
 
 #[test]

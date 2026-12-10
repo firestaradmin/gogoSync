@@ -95,6 +95,7 @@ fn copy_tree(source: &Path, target: &Path, on_entry: &mut impl FnMut(&Path)) -> 
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn file_versions(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, Option<String>>> {
     let mut files = std::collections::BTreeMap::new();
     let mut pending = vec![root.to_owned()];
@@ -111,6 +112,181 @@ fn file_versions(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, Opti
         files.insert(path.strip_prefix(root)?.to_owned(), version);
     }
     Ok(files)
+}
+
+#[cfg(windows)]
+struct PinnedSourceTree {
+    files: Vec<fs::File>,
+    dirs_postorder: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+fn open_pinned_source_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
+    };
+    // 仅允许只读共享（拒绝并发写与并发删），把复制、校验与按句柄删除绑定到同一不可变源对象。
+    fs::OpenOptions::new()
+        .access_mode(GENERIC_READ.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn delete_pinned_file_handle(file: &fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|error| std::io::Error::from_raw_os_error(error.code().0 & 0xffff))
+}
+
+#[cfg(windows)]
+fn copy_from_pinned_handle(source: &mut fs::File, target: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let mut staged = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let mut digest = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let count = source.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buf[..count]);
+        staged.write_all(&buf[..count])?;
+    }
+    staged.flush()?;
+    staged.sync_all()?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(windows)]
+fn pin_and_copy_tree(
+    source: &Path,
+    target: &Path,
+    pinned: &mut PinnedSourceTree,
+    on_entry: &mut impl FnMut(&Path),
+) -> Result<()> {
+    on_entry(source);
+    if check_tree(source)? {
+        fs::create_dir(target)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            pin_and_copy_tree(
+                &entry.path(),
+                &target.join(entry.file_name()),
+                pinned,
+                on_entry,
+            )?;
+        }
+        pinned.dirs_postorder.push(source.to_path_buf());
+    } else {
+        let mut handle = open_pinned_source_file(source)
+            .with_context(|| format!("无法锁定源文件 {}（可能正在被其他程序写入）", source.display()))?;
+        let meta = handle.metadata()?;
+        if folder::is_link(&meta) || !meta.is_file() {
+            bail!("无法操作链接或特殊文件：{}", source.display());
+        }
+        let expected_hash = copy_from_pinned_handle(&mut handle, target)?;
+        let actual_hash = engine::sha256(Box::new(fs::File::open(target)?))?;
+        if actual_hash != expected_hash {
+            bail!("暂存副本校验不一致，已取消跨卷移动");
+        }
+        pinned.files.push(handle);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_pinned_source_tree(pinned: PinnedSourceTree) -> Result<()> {
+    for handle in pinned.files {
+        delete_pinned_file_handle(&handle)?;
+        drop(handle);
+    }
+    for dir in pinned.dirs_postorder {
+        // 仅删除已清空的目录（不使用 remove_dir_all），若移动期间目录中出现新文件则保留并报错。
+        fs::remove_dir(&dir).with_context(|| {
+            format!(
+                "源目录 {} 中出现未包含在本次移动中的新文件或剩余项，已保留以避免数据丢失",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+enum TransferEvent<'a> {
+    Entry(&'a Path),
+    CheckingCopy,
+}
+
+fn transfer_item(
+    source: &Path,
+    target: &Path,
+    directory: &Path,
+    copy: bool,
+    copying: bool,
+    on_event: &mut impl FnMut(TransferEvent<'_>),
+) -> Result<()> {
+    if !copying {
+        return move_new(source, target);
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".gogosync-tmp-copy-")
+        .tempdir_in(directory)?;
+    let item = staging.path().join("item");
+    if copy {
+        copy_tree(source, &item, &mut |path| on_event(TransferEvent::Entry(path)))?;
+        move_new(&item, target)?;
+        return Ok(());
+    }
+
+    // 跨卷强制移动（!copy && copying）：禁止无绑定按路径删除可能已更新的源文件。
+    #[cfg(windows)]
+    {
+        let mut pinned = PinnedSourceTree {
+            files: Vec::new(),
+            dirs_postorder: Vec::new(),
+        };
+        pin_and_copy_tree(source, &item, &mut pinned, &mut |path| {
+            on_event(TransferEvent::Entry(path))
+        })?;
+        on_event(TransferEvent::CheckingCopy);
+        move_new(&item, target)?;
+        // 仅按已锁定且通过校验的文件句柄执行删除，彻底消除核验与删除之间的覆盖窗口。
+        remove_pinned_source_tree(pinned).context("副本已写入，但无法完全移除原文件")?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        copy_tree(source, &item, &mut |path| on_event(TransferEvent::Entry(path)))?;
+        on_event(TransferEvent::CheckingCopy);
+        if file_versions(source)? != file_versions(&item)? {
+            bail!("源文件在复制期间已变化，请重试移动");
+        }
+        move_new(&item, target)?;
+        // 非 Windows 平台无法通过强制共享锁将已核验源文件身份绑定到按路径 unlink；
+        // 保留源文件并返回明确提示，防止误删核验后被其他程序更新的新版本。
+        bail!("副本已安全写入目标位置，但当前平台无法在跨卷移动时原子绑定源文件核验与删除；为保护可能更新的源文件，已保留原文件，请核对后手动清理");
+    }
 }
 
 pub(super) fn move_new(source: &Path, target: &Path) -> Result<()> {
@@ -215,36 +391,27 @@ fn transfer(sources: &[PathBuf], directory: &Path, mode: TransferMode, mut progr
             progress.phase(if copy { "copying" } else { "moving" }, checked, total, 0);
             progress.detail(&source.to_string_lossy());
         }
-        let result = (|| -> Result<()> {
-            if !copying {
-                return move_new(source, &target);
-            }
-            let staging = tempfile::Builder::new()
-                .prefix(".gogosync-tmp-copy-")
-                .tempdir_in(directory)?;
-            let item = staging.path().join("item");
-            copy_tree(source, &item, &mut |path| {
-                if let Some(progress) = progress.as_deref_mut() {
-                    progress.phase(if copy { "copying" } else { "moving" }, checked.min(total), total, 0);
-                    progress.detail(&path.to_string_lossy());
+        let result = transfer_item(source, &target, directory, copy, copying, &mut |event| {
+            match event {
+                TransferEvent::Entry(path) => {
+                    if let Some(progress) = progress.as_deref_mut() {
+                        progress.phase(
+                            if copy { "copying" } else { "moving" },
+                            checked.min(total),
+                            total,
+                            0,
+                        );
+                        progress.detail(&path.to_string_lossy());
+                    }
+                    checked += 1;
                 }
-                checked += 1;
-            })?;
-            if !copy {
-                if let Some(progress) = progress.as_deref_mut() {
-                    progress.stage("checkingCopy");
+                TransferEvent::CheckingCopy => {
+                    if let Some(progress) = progress.as_deref_mut() {
+                        progress.stage("checkingCopy");
+                    }
                 }
             }
-            if !copy && file_versions(source)? != file_versions(&item)? {
-                bail!("源文件在复制期间已变化，请重试移动");
-            }
-            move_new(&item, &target)?;
-            if !copy {
-                // Complete the copy first. Keep that copy if removing the source fails.
-                remove(source).context("副本已写入，但无法完全移除原文件")?;
-            }
-            Ok(())
-        })();
+        });
         result.with_context(|| format!("无法处理 {}，此前已完成的项目保留", source.display()))?;
         checked = completed + expected;
     }
@@ -457,5 +624,72 @@ fn move_new_atomically_refuses_to_overwrite_existing_target() -> Result<()> {
     move_new(&src, &fresh)?;
     assert!(!src.exists());
     assert_eq!(fs::read_to_string(&fresh)?, "incoming");
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cross_volume_move_pins_source_handle_blocks_concurrent_writer_and_keeps_late_dir_files()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dst_dir = temp.path().join("dst");
+    fs::create_dir(&dst_dir)?;
+
+    // 1. 正常跨卷移动单个文件：通过受保护句柄复制、校验、原子发布并按句柄删除源
+    let src_file = temp.path().join("doc.txt");
+    fs::write(&src_file, "v1-content")?;
+    let dst_file = dst_dir.join("doc.txt");
+    transfer_item(&src_file, &dst_file, &dst_dir, false, true, &mut |event| {
+        if matches!(event, TransferEvent::CheckingCopy) {
+            // 在句柄锁定期间尝试外部改写或删除源文件，Windows 共享模式必须拒绝，防止核验后覆盖窗口
+            assert!(fs::write(&src_file, "concurrent-v2").is_err());
+            assert!(fs::remove_file(&src_file).is_err());
+        }
+    })?;
+    assert!(!src_file.exists());
+    assert_eq!(fs::read_to_string(&dst_file)?, "v1-content");
+
+    // 2. 外部编辑器正以写模式打开源文件时：跨卷移动直接拒绝，保留源且不产生目标副本
+    let locked_src = temp.path().join("editing.txt");
+    fs::write(&locked_src, "old")?;
+    let editor_handle = fs::OpenOptions::new().write(true).open(&locked_src)?;
+    let locked_dst = dst_dir.join("editing.txt");
+    let err = transfer_item(
+        &locked_src,
+        &locked_dst,
+        &dst_dir,
+        false,
+        true,
+        &mut |_| {},
+    )
+    .expect_err("must reject source currently open for write");
+    assert!(err.to_string().contains("无法锁定源文件"), "{err:#}");
+    assert!(!locked_dst.exists());
+    drop(editor_handle);
+    assert_eq!(fs::read_to_string(&locked_src)?, "old");
+
+    // 3. 跨卷移动目录期间有新文件落入源目录：按句柄删除已复制文件，但拒绝 remove_dir_all，保留新文件
+    let src_folder = temp.path().join("folder");
+    fs::create_dir(&src_folder)?;
+    fs::write(src_folder.join("copied.txt"), "copied")?;
+    let late_file = src_folder.join("late-new.txt");
+    let dst_folder = dst_dir.join("folder");
+    let dir_err = transfer_item(
+        &src_folder,
+        &dst_folder,
+        &dst_dir,
+        false,
+        true,
+        &mut |event| {
+            if matches!(event, TransferEvent::CheckingCopy) {
+                fs::write(&late_file, "brand-new").unwrap();
+            }
+        },
+    )
+    .expect_err("must not delete directory containing late-created file");
+    assert!(dir_err.to_string().contains("无法完全移除原文件"), "{dir_err:#}");
+    assert_eq!(fs::read_to_string(dst_folder.join("copied.txt"))?, "copied");
+    assert!(!src_folder.join("copied.txt").exists());
+    assert_eq!(fs::read_to_string(&late_file)?, "brand-new");
     Ok(())
 }

@@ -5,7 +5,7 @@ use super::{
     Repository, EVENT,
 };
 use crate::sync::{
-    background, now, try_acquire_sync_operation, BoundedSchedulerPool, SyncStore,
+    background, dispatch_scheduled_items, now, BoundedSchedulerPool, DispatchOutcome, SyncStore,
 };
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -1465,28 +1465,29 @@ pub(crate) fn start_scheduler(app: AppHandle) -> Result<()> {
                     continue;
                 };
                 drop(db);
-                for work in due_work {
-                    if pool.active_count() >= GIT_SCHEDULER_MAX_CONCURRENCY {
-                        break;
-                    }
-                    let app_clone = app.clone();
-                    let worker_id = work.id.clone();
-                    let mode = work.mode;
-                    if let Err(error) =
-                        pool.try_dispatch("gogosync-git-project", work.id, move || {
-                            let Some(_operation) = try_acquire_sync_operation() else {
-                                return;
-                            };
-                            if let Err(error) =
-                                run_project(&app_clone, &worker_id, mode, true, None)
-                            {
-                                eprintln!("[git] 定时任务失败：{error:#}");
+                let items: Vec<(String, Option<Mode>)> = due_work
+                    .into_iter()
+                    .map(|work| (work.id, work.mode))
+                    .collect();
+                dispatch_scheduled_items(
+                    &pool,
+                    "gogosync-git-project",
+                    items,
+                    |worker_id, mode, op| {
+                        let app_clone = app.clone();
+                        Box::new(move || {
+                            let _operation = op;
+                            match run_project(&app_clone, &worker_id, mode, true, None) {
+                                Ok(Some(_)) => DispatchOutcome::Completed,
+                                Ok(None) => DispatchOutcome::Deferred,
+                                Err(error) => {
+                                    eprintln!("[git] 定时任务失败：{error:#}");
+                                    DispatchOutcome::Deferred
+                                }
                             }
                         })
-                    {
-                        eprintln!("[git] 无法启动定时任务：{error:#}");
-                    }
-                }
+                    },
+                );
             }
         })?;
     Ok(())

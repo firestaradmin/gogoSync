@@ -62,6 +62,143 @@ impl ShellHooks for GogoSyncShellHooks {
     }
 }
 
+fn kit_err_message(err: KitError) -> String {
+    err.message
+}
+
+#[tauri::command]
+async fn load_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ShellState>,
+) -> Result<String, String> {
+    tauri_shell::load_settings(app, state)
+        .await
+        .map_err(kit_err_message)
+}
+
+#[tauri::command]
+async fn save_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ShellState>,
+    settings: String,
+) -> Result<(), String> {
+    tauri_shell::save_settings(app, state, settings)
+        .await
+        .map_err(kit_err_message)
+}
+
+#[tauri::command]
+async fn save_wallpaper(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ShellState>,
+    data: Vec<u8>,
+    extension: String,
+    old_name: Option<String>,
+) -> Result<String, String> {
+    tauri_shell::save_wallpaper(app, state, data, extension, old_name)
+        .await
+        .map_err(kit_err_message)
+}
+
+#[tauri::command]
+async fn delete_wallpaper(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ShellState>,
+    name: String,
+) -> Result<(), String> {
+    tauri_shell::delete_wallpaper(app, state, name)
+        .await
+        .map_err(kit_err_message)
+}
+
+#[tauri::command]
+async fn resolve_wallpaper(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    tauri_shell::resolve_wallpaper(app, name)
+        .await
+        .map_err(kit_err_message)
+}
+
+#[tauri::command]
+async fn open_settings_dir(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ShellState>,
+) -> Result<(), String> {
+    tauri_shell::open_settings_dir(app, state)
+        .await
+        .map_err(kit_err_message)
+}
+
+#[tauri::command]
+fn get_startup_enabled(app: tauri::AppHandle) -> Result<Option<bool>, String> {
+    startup::get_startup_enabled(app).map_err(kit_err_message)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn set_startup_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    startup::set_startup_enabled(app, enabled).map_err(kit_err_message)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn hide_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    desktop::hide_main_window(window).map_err(kit_err_message)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn reveal_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    desktop::reveal_main_window(app).map_err(kit_err_message)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn hide_tray_popup(window: tauri::WebviewWindow) -> Result<(), String> {
+    desktop::hide_tray_popup(window).map_err(kit_err_message)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn quit_application(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ShellState>,
+) -> Result<(), String> {
+    desktop::quit_application(app, state).map_err(kit_err_message)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn check_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, tauri_shell::updater::UpdateState>,
+) -> Result<Option<tauri_shell::updater::UpdateDetails>, String> {
+    tauri_shell::updater::check_update(app, state)
+        .await
+        .map_err(kit_err_message)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn download_update(
+    state: tauri::State<'_, tauri_shell::updater::UpdateState>,
+    progress: tauri::ipc::Channel<tauri_shell::updater::DownloadProgress>,
+) -> Result<(), String> {
+    tauri_shell::updater::download_update(state, progress)
+        .await
+        .map_err(kit_err_message)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn install_update(
+    state: tauri::State<'_, tauri_shell::updater::UpdateState>,
+    shell: tauri::State<'_, ShellState>,
+) -> Result<bool, String> {
+    tauri_shell::updater::install_update(state, shell)
+        .await
+        .map_err(kit_err_message)
+}
+
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
@@ -211,28 +348,28 @@ pub fn run() {
             config_backup::export_config_backup,
             config_backup::import_config_backup,
             config_backup::pick_config_backup_directory,
-            startup::get_startup_enabled,
+            get_startup_enabled,
             #[cfg(desktop)]
             desktop::tray_available,
             #[cfg(desktop)]
-            desktop::hide_main_window,
+            hide_main_window,
             #[cfg(desktop)]
-            desktop::reveal_main_window,
+            reveal_main_window,
             #[cfg(desktop)]
-            desktop::hide_tray_popup,
+            hide_tray_popup,
             #[cfg(desktop)]
-            desktop::quit_application,
+            quit_application,
             #[cfg(desktop)]
             notify_tray_sync_result,
             #[cfg(windows)]
-            startup::set_startup_enabled,
+            set_startup_enabled,
             updates_supported,
             #[cfg(windows)]
-            tauri_shell::updater::check_update,
+            check_update,
             #[cfg(windows)]
-            tauri_shell::updater::download_update,
+            download_update,
             #[cfg(windows)]
-            tauri_shell::updater::install_update,
+            install_update,
             sync::list_sync_projects,
             sync::tags::list_sync_tags,
             sync::tags::edit_sync_tag,
@@ -268,12 +405,12 @@ pub fn run() {
             sync::set_sync_trash_retention,
             sync::open_sync_local_folder,
             greet,
-            tauri_shell::load_settings,
-            tauri_shell::save_settings,
-            tauri_shell::save_wallpaper,
-            tauri_shell::delete_wallpaper,
-            tauri_shell::resolve_wallpaper,
-            tauri_shell::open_settings_dir
+            load_settings,
+            save_settings,
+            save_wallpaper,
+            delete_wallpaper,
+            resolve_wallpaper,
+            open_settings_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -329,5 +466,22 @@ mod tests {
         drop(exclusive);
 
         assert!(save_settings_to_store(&store, &hooks, r#"{"theme":"dark","v":3}"#).is_ok());
+
+        // 4. 既有 IPC 错误边界映射：KitError 映射为纯 String 载荷而非 JSON 对象，确保前端 String(error) 可直接展示
+        let busy_err = {
+            let _exclusive = hooks.acquire_exclusive_operation().unwrap();
+            save_settings_to_store(&store, &hooks, r#"{"theme":"dark","v":4}"#)
+                .map_err(kit_err_message)
+                .unwrap_err()
+        };
+        let serialized_err = serde_json::to_value(&busy_err).unwrap();
+        assert!(serialized_err.is_string(), "expected string error payload, got {serialized_err}");
+        assert_eq!(busy_err, "配置正在恢复或应用正在更新");
+
+        let invalid_err = save_settings_to_store(&store, &hooks, "null")
+            .map_err(kit_err_message)
+            .unwrap_err();
+        assert!(serde_json::to_value(&invalid_err).unwrap().is_string());
+        assert!(!invalid_err.is_empty());
     }
 }
