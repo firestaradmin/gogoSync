@@ -217,6 +217,177 @@ fn confirmed(root: &Path) -> Result<Expected> {
 }
 
 #[test]
+fn address_records_preserve_significant_bytes_and_require_single_destination() -> Result<()> {
+    for value in [
+        "repo.git ",
+        "repo.git\u{a0}",
+        "repo.git\u{2003}",
+        "path with spaces.git",
+    ] {
+        assert_eq!(super::super::single_record(&format!("{value}\n"))?, value);
+    }
+    for value in ["", "one", "one\ntwo\n", "one\r\n", "\n"] {
+        assert!(super::super::single_record(value).is_err());
+    }
+    let repos = Repositories::new()?;
+    let tail = format!("{}\u{a0}", repos.remote.display());
+    git(&repos.local, &["config", "remote.upstream.pushurl", &tail])?;
+    let (fetch, push) = super::super::remote_addresses(&repos.local, "upstream")?;
+    assert_eq!(fetch.as_bytes(), repos.remote.to_str().unwrap().as_bytes());
+    assert_eq!(push.as_bytes(), tail.as_bytes());
+    assert_ne!(fetch, push);
+    // Only parse local configuration: do not try to transmit to this address.
+    git(
+        &repos.local,
+        &[
+            "config",
+            "--add",
+            "remote.upstream.pushurl",
+            repos.remote.to_str().unwrap(),
+        ],
+    )?;
+    assert!(super::super::remote_addresses(&repos.local, "upstream").is_err());
+    Ok(())
+}
+
+#[test]
+fn unresolved_remote_names_stay_out_of_status_and_safe_local_review_survives() -> Result<()> {
+    let repos = Repositories::new()?;
+    fs::write(repos.local.join("review.txt"), "safe local change")?;
+    git(&repos.local, &["add", "review.txt"])?;
+    let fictional = "https://fixture-user:fictional-value@example.invalid/repo.git?fixture=query";
+    git(&repos.local, &["config", "branch.topic.remote", fictional])?;
+    let status = local_status(&repos.local, &Settings::default())?;
+    assert!(status.target.is_none() && status.target_identity.is_none());
+    assert_eq!(status.phase, Phase::Dirty);
+    verify_commit(
+        &repos.local,
+        &Settings::default(),
+        "topic",
+        status.head.as_deref(),
+        &index_tree(&repos.local)?,
+    )?;
+    let json = serde_json::to_string(&status)?;
+    let parsed = reqwest::Url::parse(fictional)?;
+    for value in [
+        parsed.username(),
+        parsed.password().unwrap(),
+        parsed.query().unwrap(),
+    ] {
+        assert!(!json.contains(value));
+    }
+    let settings = serde_json::json!({"targets":{"topic":{"remote":fictional,"branch":"release"}}});
+    let cleaned = sanitized_settings(&settings.to_string())?;
+    assert!(!cleaned.contains("fictional-value"));
+    assert!(serde_json::from_str::<Settings>(&cleaned)?
+        .targets
+        .is_empty());
+    Ok(())
+}
+
+#[test]
+fn unsupported_addresses_use_fixed_display_and_shared_input_policy() -> Result<()> {
+    for address in [
+        "fixture-helper::fixture-input",
+        "fixture:opaque",
+        "https:opaque",
+        "unknown://example.invalid/path",
+    ] {
+        assert_eq!(
+            super::super::clean_remote_url(address),
+            "[无法安全显示的 Git 地址]"
+        );
+        assert!(super::super::remote_url(address).is_err());
+    }
+    for address in [
+        "https://example.invalid/repo.git",
+        "repo.git",
+        "git@example.invalid:path/repo.git",
+    ] {
+        assert!(super::super::remote_url(address).is_ok());
+        assert_ne!(
+            super::super::clean_remote_url(address),
+            "[无法安全显示的 Git 地址]"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn credential_cleanup_retries_busy_wal_without_invalidating_new_status() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("retry.sqlite3");
+    let db = Connection::open(&file)?;
+    super::super::initialize(&db)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.execute(
+        "INSERT INTO repositories VALUES('test','Test','path','root')",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO repository_state(id,status) VALUES('test','fictional-legacy-cache')",
+        [],
+    )?;
+    db.pragma_update(None, "user_version", 0)?;
+    db.execute("UPDATE credential_cleanup SET phase=0 WHERE id=1", [])?;
+    let reader = Connection::open(&file)?;
+    reader.execute_batch("BEGIN;")?;
+    let _: String =
+        reader.query_row("SELECT status FROM repository_state", [], |row| row.get(0))?;
+    let blocked = super::super::initialize(&db).unwrap_err();
+    assert!(
+        blocked.to_string().contains("凭据清理尚未完成"),
+        "{blocked}"
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT phase FROM credential_cleanup", [], |row| row
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert!(read_state(&db, "test")?.status.is_none());
+    let mut safe = Status::new();
+    safe.phase = Phase::Equal;
+    safe.message = Some("new safe cache".into());
+    save_check(&db, "test", &safe, false)?;
+    reader.execute_batch("COMMIT;")?;
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let file = file.clone();
+            std::thread::spawn(move || -> Result<()> {
+                let connection = Connection::open(file)?;
+                super::super::initialize(&connection)?;
+                assert_eq!(
+                    read_state(&connection, "test")?
+                        .status
+                        .unwrap()
+                        .message
+                        .as_deref(),
+                    Some("new safe cache")
+                );
+                Ok(())
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap()?;
+    }
+    super::super::initialize(&db)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        read_state(&db, "test")?.status.unwrap().message.as_deref(),
+        Some("new safe cache")
+    );
+    Ok(())
+}
+
+#[test]
 fn credential_identity_is_redacted_and_changes_invalidate_history() -> Result<()> {
     let repos = Repositories::new()?;
     let initial = check(&repos.local, &Settings::default());
@@ -292,6 +463,8 @@ fn upgrade_erases_legacy_credential_status_from_sqlite() -> Result<()> {
     )?;
     db.execute("INSERT INTO repository_state(id,status) VALUES('test',?1)", [r#"{"targetIdentity":{"fetchUrl":"https://fake-user:fake-password@example.invalid/repo?token=fake-token"},"message":"fake-password"}"#])?;
     db.pragma_update(None, "user_version", 0)?;
+    db.execute("DELETE FROM credential_cleanup", [])?;
+    db.execute("INSERT INTO credential_cleanup VALUES(1,0)", [])?;
     super::super::initialize(&db)?;
     assert!(read_state(&db, "test")?.status.is_none());
     let wal = directory.path().join("legacy.sqlite3-wal");
@@ -453,7 +626,7 @@ fn removed_remote_does_not_hide_staged_changes_or_block_local_commit_review() ->
     let status = local_status(&repos.local, &Settings::default())?;
     assert_eq!(status.phase, Phase::Dirty);
     assert_eq!(status.staged, 1);
-    assert!(status.target_identity.is_none() && status.remote_error.is_some());
+    assert!(status.target.is_none() && status.target_identity.is_none());
     verify_commit(
         &repos.local,
         &Settings::default(),

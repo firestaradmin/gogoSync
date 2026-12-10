@@ -15,6 +15,7 @@ use tauri::{AppHandle, Manager};
 pub(crate) mod sync_state;
 
 static REGISTERING: Mutex<()> = Mutex::new(());
+static DATABASE_UPGRADE: Mutex<()> = Mutex::new(());
 
 const EVENT: &str = "git-projects-changed";
 
@@ -243,13 +244,30 @@ fn initialize(db: &Connection) -> Result<()> {
         updated INTEGER NOT NULL DEFAULT 0, last_attempt INTEGER, status TEXT, last_check INTEGER
     )",
     )?;
-    // Old status JSON included raw remote URLs. Invalidate disposable caches and
-    // erase freed SQLite pages before any rows can reach IPC (also on upgrade).
-    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 1 {
+    let _upgrade = DATABASE_UPGRADE.lock().map_err(|_| anyhow::anyhow!("Git 状态库升级不可用"))?;
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 2 {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS credential_cleanup(id INTEGER PRIMARY KEY CHECK(id=1), phase INTEGER NOT NULL); INSERT OR IGNORE INTO credential_cleanup VALUES(1,0);")?;
         db.pragma_update(None, "secure_delete", true)?;
-        db.execute_batch("BEGIN IMMEDIATE; UPDATE repository_state SET status=NULL; PRAGMA user_version=1; COMMIT;")?;
+        // Persist logical invalidation separately from physical cleanup. A retry
+        // must not clear safe states created after the first invalidation.
+        let transaction = db.unchecked_transaction()?;
+        // Acquire a write lock before reading the phase for cross-process safety.
+        transaction.execute("UPDATE credential_cleanup SET phase=phase WHERE id=1", [])?;
+        let phase: i64 = transaction.query_row("SELECT phase FROM credential_cleanup WHERE id=1", [], |row| row.get(0))?;
+        if phase == 0 {
+            let settings = transaction.prepare("SELECT id,settings FROM repository_state")?.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, json) in settings {
+                transaction.execute("UPDATE repository_state SET status=NULL,settings=?2 WHERE id=?1", params![id, sync_state::sanitized_settings(&json)?])?;
+            }
+            transaction.execute("UPDATE credential_cleanup SET phase=1 WHERE id=1", [])?;
+        }
+        transaction.commit()?;
         db.execute_batch("VACUUM;")?;
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let (busy, frames, checkpointed): (i64, i64, i64) = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        if !matches!((busy, frames, checkpointed), (0, 0, 0) | (0, -1, -1)) {
+            bail!("Git 状态库凭据清理尚未完成，请关闭占用数据库的程序后重试。");
+        }
+        db.execute_batch("BEGIN IMMEDIATE; UPDATE credential_cleanup SET phase=2 WHERE id=1; PRAGMA user_version=2; COMMIT;")?;
     }
     Ok(())
 }
@@ -329,7 +347,22 @@ fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
         // Keep raw diagnostics inside this process; never send them over IPC.
         bail!("Git 操作失败，请在 Git 中核对配置、凭据和仓库状态后重试。");
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    String::from_utf8(output.stdout).context("Git 输出不是有效 UTF-8，无法安全处理")
+}
+
+fn single_record(output: &str) -> Result<&str> {
+    let value = output.strip_suffix('\n').context("Git 地址记录缺少结束符")?;
+    if value.is_empty() || value.contains(['\n', '\r', '\0']) {
+        bail!("Git 地址必须恰有一条可安全解释的记录");
+    }
+    Ok(value)
+}
+
+fn remote_addresses(root: &Path, remote: &str) -> Result<(String, String)> {
+    verify_remote(root, remote)?;
+    let fetch = git(root, &["remote", "get-url", "--", remote])?;
+    let push = git(root, &["remote", "get-url", "--push", "--all", "--", remote])?;
+    Ok((single_record(&fetch)?.into(), single_record(&push)?.into()))
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<String> {
@@ -351,31 +384,48 @@ fn checked_root(app: &AppHandle, id: &str) -> Result<(Repository, Folder)> {
 }
 
 fn remote_url(value: &str) -> Result<&str> {
-    let url = value.trim();
+    let url = value;
     if url.is_empty() || url.contains(['\r', '\n']) {
         bail!("请输入有效的 Git 远端地址");
+    }
+    if display_remote_url(url).is_none() {
+        bail!("应用仅支持本地路径、标准 Git/SSH/HTTP 地址；其他地址请在 Git 中配置。");
     }
     if let Ok(parsed) = reqwest::Url::parse(url) {
         if parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some()
             || !parsed.username().is_empty()
         {
-            bail!("请通过 Git 凭据管理器登录，远端地址中不可填写密码或访问令牌");
+            bail!("地址不可包含用户名、密码、查询或片段；请通过 Git 配置认证。");
         }
     }
     Ok(url)
 }
 
 fn clean_remote_url(url: &str) -> String {
+    display_remote_url(url).unwrap_or_else(|| "[无法安全显示的 Git 地址]".into())
+}
+
+fn display_remote_url(url: &str) -> Option<String> {
+    if url.contains(['\r', '\n', '\0']) { return None; }
+    if Path::new(url).is_absolute() { return Some(url.to_owned()); }
     if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        let prefix = format!("{}://", parsed.scheme());
+        if !url.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(&prefix))
+            || !matches!(parsed.scheme(), "http" | "https" | "ssh" | "git" | "file") || parsed.cannot_be_a_base()
+            || (parsed.scheme() != "file" && parsed.host_str().is_none()) { return None; }
         let _ = parsed.set_username("");
         let _ = parsed.set_password(None);
         parsed.set_query(None);
         parsed.set_fragment(None);
-        return parsed.into();
+        return Some(parsed.into());
     }
-    // SCP-like addresses and malformed URLs must not expose userinfo either.
-    let value = url.split(['?', '#']).next().unwrap_or_default();
-    value.rsplit_once('@').map_or(value, |(_, host_path)| host_path).to_owned()
+    let address = url.rsplit_once('@').map_or(url, |(_, value)| value);
+    if let Some((host, path)) = address.split_once(':') {
+        if !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            && !path.is_empty() && !path.contains([':', '?', '#', '@']) { return Some(format!("{host}:{path}")); }
+    }
+    if !url.is_empty() && !url.contains([':', '@', '?', '#']) { return Some(url.to_owned()); }
+    None
 }
 
 fn branches(root: &Path) -> Result<Vec<Branch>> {
@@ -449,11 +499,12 @@ fn current_branch(root: &Path) -> Result<String> {
 fn remotes(root: &Path) -> Result<Vec<Remote>> {
     git(root, &["remote"])?
         .lines()
+        .filter(|name| safe_remote_name(name))
         .map(|name| {
             let url = git(root, &["remote", "get-url", "--", name])?;
             Ok(Remote {
                 name: name.into(),
-                url: clean_remote_url(url.trim_end()),
+                url: single_record(&url).map(clean_remote_url).unwrap_or_else(|_| "[无法安全显示的 Git 地址]".into()),
             })
         })
         .collect()
@@ -782,10 +833,15 @@ fn operation(root: &Path, action: Action) -> Result<()> {
 }
 
 fn verify_remote(root: &Path, remote: &str) -> Result<()> {
-    if !git(root, &["remote"])?.lines().any(|name| name == remote) {
+    if !safe_remote_name(remote) || !git(root, &["remote"])?.lines().any(|name| name == remote) {
         bail!("请选择已配置的远端");
     }
     Ok(())
+}
+
+fn safe_remote_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && !name.starts_with('-')
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-/".contains(&byte))
 }
 
 #[tauri::command]

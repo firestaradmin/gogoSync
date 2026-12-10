@@ -22,17 +22,13 @@ struct TargetIdentity {
 
 fn target_identity(root: &Path, target: &Target) -> Result<TargetIdentity> {
     use sha2::{Digest, Sha256};
-    let fetch = git(root, &["remote", "get-url", "--", &target.remote])?;
-    let push = git(
-        root,
-        &["remote", "get-url", "--push", "--all", "--", &target.remote],
-    )?;
+    let (fetch, push) = super::remote_addresses(root, &target.remote)?;
     let mut digest = Sha256::new();
     digest.update(fetch.as_bytes());
     digest.update([0]);
     digest.update(push.as_bytes());
     Ok(TargetIdentity {
-        fetch_url: super::clean_remote_url(fetch.trim_end()),
+        fetch_url: super::clean_remote_url(&fetch),
         fingerprint: format!("{:x}", digest.finalize()),
     })
 }
@@ -46,12 +42,27 @@ impl Target {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Settings {
+    #[serde(deserialize_with = "read_targets")]
     targets: BTreeMap<String, Target>,
     auto_sync: bool,
     scheduled_branch: Option<String>,
     sync_minutes: u32,
     auto_refresh: bool,
     refresh_minutes: u32,
+}
+
+fn read_targets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Target>, D::Error> {
+    let mut targets = BTreeMap::<String, Target>::deserialize(deserializer)?;
+    targets.retain(|_, target| super::safe_remote_name(&target.remote));
+    Ok(targets)
+}
+
+pub(super) fn sanitized_settings(json: &str) -> Result<String> {
+    let settings: Settings =
+        serde_json::from_str(json).map_err(|_| anyhow::anyhow!("Git 项目设置无法安全读取"))?;
+    Ok(serde_json::to_string(&settings)?)
 }
 
 impl Default for Settings {
@@ -238,23 +249,35 @@ fn save_check(db: &Connection, id: &str, status: &Status, sync: bool) -> Result<
 
 fn configured_target(root: &Path, branch: &str, settings: &Settings) -> Result<Option<Target>> {
     if let Some(target) = settings.targets.get(branch) {
-        return Ok(Some(target.clone()));
+        return Ok(verify_remote(root, &target.remote)
+            .ok()
+            .map(|_| target.clone()));
     }
     if branch.is_empty() {
         return Ok(None);
     }
     // Read the branch config even when the tracking ref was pruned or has never been fetched.
     let config = |key: &str| -> Result<String> {
-        Ok(super::run(
+        let output = super::run(
             root,
             &["config", "--get-all", &format!("branch.{branch}.{key}")],
             true,
-        )?
-        .trim_end_matches(['\r', '\n'])
-        .to_owned())
+        )?;
+        Ok(if output.is_empty() {
+            String::new()
+        } else {
+            super::single_record(&output)?.to_owned()
+        })
     };
-    let remote = config("remote")?;
-    let merge = config("merge")?;
+    let Ok(remote) = config("remote") else {
+        return Ok(None);
+    };
+    if verify_remote(root, &remote).is_err() {
+        return Ok(None);
+    }
+    let Ok(merge) = config("merge") else {
+        return Ok(None);
+    };
     Ok(merge
         .strip_prefix("refs/heads/")
         .filter(|name| {
@@ -591,12 +614,8 @@ fn synchronized(
                 bail!("快进结果与已核验提交不一致，请在 Git 中核对工作区。");
             }
         } else {
-            let fetch_url = git(root, &["remote", "get-url", "--", &target.remote])?;
-            let push_urls = git(
-                root,
-                &["remote", "get-url", "--push", "--all", "--", &target.remote],
-            )?;
-            if push_urls.trim_end() != fetch_url.trim_end() {
+            let (fetch_url, push_url) = super::remote_addresses(root, &target.remote)?;
+            if push_url.as_bytes() != fetch_url.as_bytes() {
                 bail!("此远端的推送地址与检查地址不同，请统一地址或在 Git 中手动推送。");
             }
             let mappings = super::run(
@@ -665,12 +684,8 @@ fn conditional_push(
     if target_identity(root, target)? != *identity {
         bail!("远端地址已改变，请重新核对同步目标。");
     }
-    let fetch = git(root, &["remote", "get-url", "--", &target.remote])?;
-    let push = git(
-        root,
-        &["remote", "get-url", "--push", "--all", "--", &target.remote],
-    )?;
-    if fetch.trim_end() != push.trim_end() {
+    let (fetch, push) = super::remote_addresses(root, &target.remote)?;
+    if fetch.as_bytes() != push.as_bytes() {
         bail!("此远端的推送地址与检查地址不同，请在 Git 中统一配置。");
     }
     // Reject rewrite configurations rather than resolve a confirmed URL twice.
@@ -686,7 +701,7 @@ fn conditional_push(
     )?
     .is_empty()
     {
-        bail!("远端地址存在重写规则，请在 Git 中处理后重试。");
+        bail!("存在地址重写规则（包括无关的全局规则），应用内同步、推送和发布均拒绝推送；请在 Git 中手动推送。刷新和快进拉取不受影响。");
     }
     git(
         root,
