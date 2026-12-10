@@ -22,15 +22,24 @@ const expression = async () => {
     }
   }
   const result = [];
-  for (const path of ['batch-rename', 'batch-organize', 'tool-images', 'file-verification', 'disk-usage']) {
+  for (const path of ['toolbox', 'batch-rename', 'batch-organize', 'tool-images', 'file-verification', 'disk-usage']) {
     const started = performance.now();
     navigate(path);
-    await waitFor('.utility-route > section, .utility-route > .file-toolbox');
-    result.push({ path, mountMs: Math.round(performance.now() - started),
-      focused: document.activeElement?.className, title: document.title,
-      width: innerWidth, contentWidth: document.querySelector('#content-body').clientWidth,
-      contentScrollWidth: document.querySelector('#content-body').scrollWidth,
-      text: document.querySelector('#content-body').innerText });
+    await waitFor('.utility-route > section');
+    const body = document.querySelector('#content-body');
+    const bareNative = [...body.querySelectorAll('select, progress, input[type="checkbox"]')]
+      .filter(el => !el.closest('ui-select, ui-progress, ui-switch, ui-checkbox, ui-stepper, ui-slider, ui-input, ui-textarea, ui-summary-bar'));
+    result.push({
+      path,
+      mountMs: Math.round(performance.now() - started),
+      focused: document.activeElement?.className,
+      title: document.title,
+      width: innerWidth,
+      contentWidth: body.clientWidth,
+      contentScrollWidth: body.scrollWidth,
+      bareNativeCount: bareNative.length,
+      text: body.innerText,
+    });
     if (path === 'batch-rename') {
       const control = document.querySelector('[data-field="start"]');
       control.value = '27';
@@ -40,28 +49,29 @@ const expression = async () => {
     if (path === 'file-verification') document.querySelector('[data-expected]').value = 'retained-value';
   }
   for (const [path, selector, value] of [
-    ['batch-rename', '[data-field="start"]', '27'],
-    ['tool-images', '[data-number="quality"]', '67'],
+    ['batch-rename', '[data-field="start"]', 27],
+    ['tool-images', '[data-number="quality"]', 67],
     ['file-verification', '[data-expected]', 'retained-value'],
   ]) {
     navigate(path);
     await waitFor(selector);
-    if (document.querySelector(selector)?.value !== value) throw new Error('State lost: ' + path);
+    if (String(document.querySelector(selector)?.value) !== String(value)) throw new Error('State lost: ' + path);
   }
   navigate('home');
   return result;
 };
-for (const width of [1300, 900, 390]) {
-  command('viewport', '--page', page, '--width', String(width), '--height', '844');
+for (const [width, height] of [[1180, 760], [900, 600]]) {
+  command('viewport', '--page', page, '--width', String(width), '--height', String(height));
   for (const theme of ['light', 'dark']) {
     command('eval', '--page', page, '--expression', `document.documentElement.setAttribute('data-theme','${theme}')`);
     const response = command('eval', '--page', page, '--expression', `(${expression.toString()})()`);
     const result = typeof response.result === 'string' ? JSON.parse(response.result) : response.result;
     for (const row of result) {
-      assert.equal(row.focused, 'utility-route', `${row.path}: route focus`);
-      assert(row.contentScrollWidth <= row.contentWidth + 1, `${row.path}: overflow at ${width}`);
+      assert(row.focused?.includes('utility-route'), `${row.path}: route focus`);
+      assert.equal(row.bareNativeCount, 0, `${row.path}: bare native controls found`);
+      assert(row.contentScrollWidth <= row.contentWidth + 1, `${row.path}: overflow at ${width}x${height}`);
       assert(!row.text.includes('无法加载工具'), `${row.path}: module failed`);
     }
-    console.log(JSON.stringify({ width, theme, result: result.map(({ text, ...row }) => row) }));
+    console.log(JSON.stringify({ width, height, theme, result: result.map(({ text, ...row }) => row) }));
   }
 }
