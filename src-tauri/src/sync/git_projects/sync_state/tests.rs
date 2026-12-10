@@ -310,18 +310,24 @@ fn unresolved_remote_names_stay_out_of_status_and_safe_local_review_survives() -
 fn unsupported_addresses_use_fixed_display_and_shared_input_policy() -> Result<()> {
     for address in [
         "fixture-helper::fixture-input",
-        "fixture:opaque",
         "https:opaque",
         "https:org/repo.git",
+        "ssh:opaque",
+        "git:team/repo.git",
+        "file:repo.git",
+        "data:text/plain",
+        "ext:cmd",
         "unknown://example.invalid/path",
         "C:relative/repo.git",
         "-host.invalid:repo.git",
+        "-review-host:team/repo.git",
         "-user@example.invalid:repo.git",
         "user:pass@example.invalid:repo.git",
         "example.invalid:repo.git?token=fixture",
         "example.invalid:repo.git#fragment",
         "https://example.invalid/repo.git ",
         " https://example.invalid/repo.git",
+        "review-host:team/repo.git\t",
         "   ",
     ] {
         assert_eq!(
@@ -345,10 +351,14 @@ fn unsupported_addresses_use_fixed_display_and_shared_input_policy() -> Result<(
             "example.invalid:path/repo.git",
         ),
         ("git@my-host:repo.git", "my-host:repo.git"),
+        ("git@review-host:team/repo.git", "review-host:team/repo.git"),
         (
             "git@example.invalid:org/repo.git ",
             "example.invalid:org/repo.git ",
         ),
+        ("review-host:team/repo.git", "review-host:team/repo.git"),
+        ("review-host:team/repo.git ", "review-host:team/repo.git "),
+        ("workbox:repo.git", "workbox:repo.git"),
         (
             "example.invalid:path/repo.git",
             "example.invalid:path/repo.git",
@@ -390,6 +400,13 @@ fn unsupported_addresses_use_fixed_display_and_shared_input_policy() -> Result<(
     super::super::operation(
         &repos.local,
         Action::AddRemote {
+            name: "scp-alias".into(),
+            url: "review-host:team/repo.git".into(),
+        },
+    )?;
+    super::super::operation(
+        &repos.local,
+        Action::AddRemote {
             name: "spaced-local".into(),
             url: spaced.to_str().unwrap().into(),
         },
@@ -399,8 +416,169 @@ fn unsupported_addresses_use_fixed_display_and_shared_input_policy() -> Result<(
         "example.invalid:team/repo.git"
     );
     assert_eq!(
+        super::super::remote_addresses(&repos.local, "scp-alias")?.0,
+        "review-host:team/repo.git"
+    );
+    assert_eq!(
         super::super::remote_addresses(&repos.local, "spaced-local")?.0,
         spaced.to_str().unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() -> Result<()> {
+    let repos = Repositories::new()?;
+    let local = &repos.local;
+    let replacement = repos.directory.path().join("replacement.git");
+    git(
+        repos.directory.path(),
+        &[
+            "clone",
+            "--bare",
+            "--",
+            repos.remote.to_str().unwrap(),
+            replacement.to_str().unwrap(),
+        ],
+    )?;
+    let replacement_work = repos.directory.path().join("replacement-work");
+    git(
+        repos.directory.path(),
+        &[
+            "clone",
+            "--",
+            replacement.to_str().unwrap(),
+            replacement_work.to_str().unwrap(),
+        ],
+    )?;
+    identify(&replacement_work)?;
+    commit_file(&replacement_work, "replacement.txt", "from-replacement")?;
+    git(
+        &replacement_work,
+        &["push", "--", "origin", "refs/heads/release"],
+    )?;
+    let replacement_tip = git(
+        &replacement,
+        &["rev-parse", "--verify", "refs/heads/release"],
+    )?
+    .trim()
+    .to_owned();
+
+    git(
+        local,
+        &["remote", "add", "backup", repos.remote.to_str().unwrap()],
+    )?;
+    let mut db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('git-reused','Reused','path','root')",
+        [],
+    )?;
+    let initial_settings = serde_json::json!({
+        "targets": { "topic": { "remote": "backup", "branch": "release" } },
+        "autoSync": true,
+        "scheduledBranch": "topic",
+        "syncMinutes": 5,
+        "autoRefresh": false,
+        "refreshMinutes": 10
+    });
+    db.execute(
+        "INSERT INTO repository_state(id,settings) VALUES('git-reused',?1)",
+        [initial_settings.to_string()],
+    )?;
+
+    // Step 1: explicit remote disappears; scheduled sync observes it and persists invalidation.
+    git(local, &["remote", "remove", "backup"])?;
+    let before_local = head(local);
+    let tick1 = run_repo_operation(local, &db, "git-reused", Some(Mode::Sync), true, None)?;
+    assert_eq!(tick1.phase, Phase::ConfirmTarget, "{tick1:?}");
+    let persisted = read_state(&db, "git-reused")?;
+    assert!(!persisted.settings.targets.contains_key("topic"));
+    assert!(persisted.settings.invalid_targets.contains("topic"));
+
+    // Step 2: reuse the same remote name for a different endpoint carrying the same branch.
+    git(
+        local,
+        &["remote", "add", "backup", replacement.to_str().unwrap()],
+    )?;
+    let tick2 = run_repo_operation(local, &db, "git-reused", Some(Mode::Sync), true, None)?;
+    assert_eq!(tick2.phase, Phase::ConfirmTarget, "{tick2:?}");
+    assert_eq!(head(local), before_local);
+    assert!(!local.join("replacement.txt").exists());
+    assert_eq!(
+        git(
+            &replacement,
+            &["rev-parse", "--verify", "refs/heads/release"],
+        )?
+        .trim(),
+        replacement_tip
+    );
+
+    // Step 3: user explicitly reconfirms backup/release pointing to repos.remote via apply_edit.
+    git(
+        local,
+        &["remote", "set-url", "backup", repos.remote.to_str().unwrap()],
+    )?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-reused",
+        Edit {
+            name: "Reused".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )?;
+    let confirmed_state = read_state(&db, "git-reused")?;
+    assert!(!confirmed_state.settings.invalid_targets.contains("topic"));
+    assert!(confirmed_state
+        .settings
+        .confirmed_identities
+        .contains_key("topic"));
+
+    // Step 4: even an in-place URL swap without intermediate missing-remote observation is blocked.
+    git(
+        local,
+        &["remote", "set-url", "backup", replacement.to_str().unwrap()],
+    )?;
+    let swapped = run_repo_operation(local, &db, "git-reused", Some(Mode::Sync), true, None)?;
+    assert_eq!(swapped.phase, Phase::ConfirmTarget, "{swapped:?}");
+    assert_eq!(head(local), before_local);
+    assert!(!local.join("replacement.txt").exists());
+
+    // Step 5: user explicitly confirms replacement endpoint -> scheduled fast-forward now succeeds.
+    apply_edit(
+        local,
+        &mut db,
+        "git-reused",
+        Edit {
+            name: "Reused".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )?;
+    let synced = run_repo_operation(local, &db, "git-reused", Some(Mode::Sync), true, None)?;
+    assert_eq!(synced.phase, Phase::Equal, "{synced:?}");
+    assert_eq!(head(local).as_deref(), Some(replacement_tip.as_str()));
+    assert_eq!(
+        fs::read_to_string(local.join("replacement.txt"))?,
+        "from-replacement"
     );
     Ok(())
 }

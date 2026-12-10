@@ -48,6 +48,7 @@ impl Target {
 struct RawSettings {
     targets: BTreeMap<String, Target>,
     invalid_targets: BTreeSet<String>,
+    confirmed_identities: BTreeMap<String, String>,
     auto_sync: bool,
     scheduled_branch: Option<String>,
     sync_minutes: u32,
@@ -60,6 +61,7 @@ impl Default for RawSettings {
         Self {
             targets: BTreeMap::new(),
             invalid_targets: BTreeSet::new(),
+            confirmed_identities: BTreeMap::new(),
             auto_sync: false,
             scheduled_branch: None,
             sync_minutes: 30,
@@ -75,6 +77,8 @@ pub(super) struct Settings {
     targets: BTreeMap<String, Target>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     invalid_targets: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    confirmed_identities: BTreeMap<String, String>,
     auto_sync: bool,
     scheduled_branch: Option<String>,
     sync_minutes: u32,
@@ -89,20 +93,33 @@ impl<'de> Deserialize<'de> for Settings {
         let raw = RawSettings::deserialize(deserializer)?;
         let mut targets = BTreeMap::new();
         let mut invalid_targets = raw.invalid_targets;
+        let mut confirmed_identities = raw.confirmed_identities;
         for (branch, target) in raw.targets {
+            if invalid_targets.contains(&branch) {
+                confirmed_identities.remove(&branch);
+                continue;
+            }
             if super::safe_remote_name(&target.remote)
                 && !target.branch.is_empty()
                 && !target.branch.contains(['\r', '\n', '\0'])
             {
-                invalid_targets.remove(&branch);
                 targets.insert(branch, target);
             } else if !branch.is_empty() && !branch.contains(['\r', '\n', '\0']) {
+                confirmed_identities.remove(&branch);
                 invalid_targets.insert(branch);
             }
         }
+        confirmed_identities.retain(|branch, fp| {
+            !invalid_targets.contains(branch)
+                && !branch.is_empty()
+                && !branch.contains(['\r', '\n', '\0'])
+                && fp.len() == 64
+                && fp.bytes().all(|b| b.is_ascii_hexdigit())
+        });
         Ok(Self {
             targets,
             invalid_targets,
+            confirmed_identities,
             auto_sync: raw.auto_sync,
             scheduled_branch: raw.scheduled_branch,
             sync_minutes: raw.sync_minutes,
@@ -123,6 +140,7 @@ impl Default for Settings {
         Self {
             targets: BTreeMap::new(),
             invalid_targets: BTreeSet::new(),
+            confirmed_identities: BTreeMap::new(),
             auto_sync: false,
             scheduled_branch: None,
             sync_minutes: 30,
@@ -423,7 +441,20 @@ pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
         }
         ResolvedTarget::Valid(target) => {
             match target_identity(root, &target) {
-                Ok(identity) => status.target_identity = Some(identity),
+                Ok(identity) => {
+                    if settings
+                        .confirmed_identities
+                        .get(&status.branch)
+                        .is_some_and(|expected| expected != &identity.fingerprint)
+                    {
+                        let reason =
+                            "同步目标的远端地址已变化，请在编辑项目中重新确认。".to_owned();
+                        status.remote_error = Some(reason.clone());
+                        confirmation_message = Some(reason);
+                    } else {
+                        status.target_identity = Some(identity);
+                    }
+                }
                 Err(error) => {
                     status.remote_error = Some(format!("{error:#}"));
                     confirmation_message = Some(
@@ -560,6 +591,14 @@ pub(super) fn history_target(
     let Ok(identity) = target_identity(root, &target) else {
         return Ok(None);
     };
+    if state
+        .settings
+        .confirmed_identities
+        .get(&branch)
+        .is_some_and(|expected| expected != &identity.fingerprint)
+    {
+        return Ok(None);
+    }
     if state.status.as_ref().is_some_and(|saved| {
         saved.target.as_ref() != Some(&target) || saved.target_identity.as_ref() != Some(&identity)
     }) {
@@ -863,6 +902,32 @@ fn due(last: Option<u64>, minutes: u32, time: u64) -> bool {
     last.is_none_or(|last| time.saturating_sub(last) >= u64::from(minutes) * 60)
 }
 
+fn persist_invalidated_target(
+    db: &Connection,
+    id: &str,
+    root: &Path,
+    settings: &mut Settings,
+) -> Result<bool> {
+    let branch = current_branch(root)?;
+    if settings.targets.contains_key(&branch)
+        && matches!(
+            resolve_target(root, &branch, settings)?,
+            ResolvedTarget::NeedsReconfigure(_)
+        )
+    {
+        settings.targets.remove(&branch);
+        settings.confirmed_identities.remove(&branch);
+        settings.invalid_targets.insert(branch);
+        db.execute(
+            "INSERT INTO repository_state(id,settings) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET settings=excluded.settings",
+            params![id, serde_json::to_string(settings)?],
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn scheduled_sync(root: &Path, settings: &Settings, mode: Mode) -> Result<Status> {
     let branch = current_branch(root)?;
     if settings.scheduled_branch.as_deref() != Some(&branch) {
@@ -881,6 +946,26 @@ fn scheduled_sync(root: &Path, settings: &Settings, mode: Mode) -> Result<Status
         branch,
     };
     Ok(synchronized(root, settings, mode, Some(&expected)))
+}
+
+fn run_repo_operation(
+    root: &Path,
+    db: &Connection,
+    id: &str,
+    mode: Option<Mode>,
+    scheduled: bool,
+    expected: Option<&Expected>,
+) -> Result<Status> {
+    let mut state = read_state(db, id)?;
+    persist_invalidated_target(db, id, root, &mut state.settings)?;
+    let status = match mode {
+        Some(mode) if scheduled => scheduled_sync(root, &state.settings, mode)?,
+        Some(mode) => synchronized(root, &state.settings, mode, expected),
+        None => check(root, &state.settings),
+    };
+    let status = with_previous(status, state.status);
+    save_check(db, id, &status, mode.is_some())?;
+    Ok(status)
 }
 
 fn run_project(
@@ -924,11 +1009,14 @@ fn run_project(
                     }
                     bail!("同一 Git 仓库的另一工作区正在执行，请稍后重试。");
                 };
-                match mode {
-                    Some(mode) if scheduled => scheduled_sync(&root.0, &state.settings, mode)?,
-                    Some(mode) => synchronized(&root.0, &state.settings, mode, expected.as_ref()),
-                    None => check(&root.0, &state.settings),
-                }
+                return Ok(Some(run_repo_operation(
+                    &root.0,
+                    &db,
+                    id,
+                    mode,
+                    scheduled,
+                    expected.as_ref(),
+                )?));
             }
             Err(error) => {
                 let mut status = Status::new();
@@ -990,56 +1078,95 @@ pub struct Edit {
     refresh_minutes: u32,
 }
 
+fn apply_edit(root: &Path, db: &mut Connection, id: &str, edit: Edit) -> Result<()> {
+    let name = edit.name.trim();
+    if name.is_empty()
+        || !(1..=1440).contains(&edit.sync_minutes)
+        || !(1..=1440).contains(&edit.refresh_minutes)
+    {
+        bail!("请填写项目名称，间隔应在 1 到 1440 分钟之间。");
+    }
+    if current_branch(root)? != edit.branch {
+        bail!("当前分支已改变，请重新打开编辑项目。");
+    }
+    let tx = db.transaction()?;
+    let mut state = read_state(&tx, id)?;
+    let has_explicit = edit.target.is_some();
+    if let Some(target) = edit.target {
+        if edit.branch.is_empty() {
+            bail!("请先检出本地分支。");
+        }
+        verify_remote(root, &target.remote)?;
+        git(root, &["check-ref-format", &target.reference()]).context("请输入有效的远端分支名称")?;
+        state.settings.targets.insert(edit.branch.clone(), target);
+        state.settings.invalid_targets.remove(&edit.branch);
+    } else {
+        state.settings.targets.remove(&edit.branch);
+        state.settings.invalid_targets.remove(&edit.branch);
+    }
+    state.settings.auto_sync = edit.auto_sync;
+    if edit.auto_sync {
+        let branch = edit
+            .scheduled_branch
+            .or_else(|| state.settings.scheduled_branch.clone())
+            .unwrap_or_else(|| edit.branch.clone());
+        if branch.is_empty()
+            || (branch != edit.branch && state.settings.scheduled_branch.as_deref() != Some(&branch))
+        {
+            bail!("请先检出要定时同步的本地分支。");
+        }
+        state.settings.scheduled_branch = Some(branch);
+    }
+    state.settings.sync_minutes = edit.sync_minutes;
+    state.settings.auto_refresh = edit.auto_refresh;
+    state.settings.refresh_minutes = edit.refresh_minutes;
+    if !edit.branch.is_empty() {
+        state.settings.confirmed_identities.remove(&edit.branch);
+        let bind_identity = has_explicit
+            || (state.settings.auto_sync
+                && state.settings.scheduled_branch.as_deref() == Some(edit.branch.as_str()));
+        if bind_identity {
+            if let ResolvedTarget::Valid(target) =
+                resolve_target(root, &edit.branch, &state.settings)?
+            {
+                if let Ok(identity) = target_identity(root, &target) {
+                    state
+                        .settings
+                        .confirmed_identities
+                        .insert(edit.branch.clone(), identity.fingerprint);
+                }
+            }
+        }
+    }
+    let status = local_status(root, &state.settings)?;
+    tx.execute("UPDATE repositories SET name=?2 WHERE id=?1", params![id, name])?;
+    tx.execute(
+        "INSERT INTO repository_state(id,updated,settings,status) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,settings=excluded.settings,status=excluded.status",
+        params![
+            id,
+            now(),
+            serde_json::to_string(&state.settings)?,
+            serde_json::to_string(&status)?
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn edit_git_project(app: AppHandle, id: String, edit: Edit) -> Result<(), String> {
     background(move || {
         let store = app.state::<SyncStore>();
         let guard = store.claim(&id)?;
         let (_, root) = super::checked_root(&app, &id)?;
-        let name = edit.name.trim();
-        if name.is_empty() || !(1..=1440).contains(&edit.sync_minutes) || !(1..=1440).contains(&edit.refresh_minutes) {
-            bail!("请填写项目名称，间隔应在 1 到 1440 分钟之间。");
-        }
-        if current_branch(&root.0)? != edit.branch {
-            bail!("当前分支已改变，请重新打开编辑项目。");
-        }
         let mut db = super::database(&app)?;
-        let tx = db.transaction()?;
-        let mut state = read_state(&tx, &id)?;
-        if let Some(target) = edit.target {
-            if edit.branch.is_empty() { bail!("请先检出本地分支。"); }
-            verify_remote(&root.0, &target.remote)?;
-            git(&root.0, &["check-ref-format", &target.reference()]).context("请输入有效的远端分支名称")?;
-            state.settings.targets.insert(edit.branch.clone(), target);
-            state.settings.invalid_targets.remove(&edit.branch);
-        } else {
-            state.settings.targets.remove(&edit.branch);
-            state.settings.invalid_targets.remove(&edit.branch);
-        }
-        state.settings.auto_sync = edit.auto_sync;
-        if edit.auto_sync {
-            let branch = edit.scheduled_branch.or_else(|| state.settings.scheduled_branch.clone())
-                .unwrap_or_else(|| edit.branch.clone());
-            if branch.is_empty() || (branch != edit.branch && state.settings.scheduled_branch.as_deref() != Some(&branch)) {
-                bail!("请先检出要定时同步的本地分支。");
-            }
-            state.settings.scheduled_branch = Some(branch);
-        }
-        state.settings.sync_minutes = edit.sync_minutes;
-        state.settings.auto_refresh = edit.auto_refresh;
-        state.settings.refresh_minutes = edit.refresh_minutes;
-        let status = local_status(&root.0, &state.settings)?;
-        tx.execute("UPDATE repositories SET name=?2 WHERE id=?1", params![id, name])?;
-        tx.execute(
-            "INSERT INTO repository_state(id,updated,settings,status) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,settings=excluded.settings,status=excluded.status",
-            params![id, now(), serde_json::to_string(&state.settings)?, serde_json::to_string(&status)?],
-        )?;
-        tx.commit()?;
+        apply_edit(&root.0, &mut db, &id, edit)?;
         drop(guard);
         notify(&app);
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1141,11 +1268,9 @@ pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::
 }
 
 pub(super) fn after_mutation(root: &Path, db: &Connection, id: &str) -> Result<()> {
-    touch(
-        db,
-        id,
-        local_status(root, &read_state(db, id)?.settings).ok(),
-    )
+    let mut state = read_state(db, id)?;
+    let _ = persist_invalidated_target(db, id, root, &mut state.settings);
+    touch(db, id, local_status(root, &state.settings).ok())
 }
 
 pub(super) fn commit_and_sync(
@@ -1158,7 +1283,8 @@ pub(super) fn commit_and_sync(
     expected_index: String,
     expected: Expected,
 ) -> Result<Status> {
-    let state = read_state(db, id)?;
+    let mut state = read_state(db, id)?;
+    persist_invalidated_target(db, id, root, &mut state.settings)?;
     let current = local_status(root, &state.settings)?;
     if current.branch != expected.branch
         || current.target != expected.target

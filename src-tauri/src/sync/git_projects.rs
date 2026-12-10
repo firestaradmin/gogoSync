@@ -389,7 +389,32 @@ enum ParsedRemote {
     Scp { display: String },
 }
 
-fn valid_scp_host(host: &str, require_qualified: bool) -> bool {
+const RESERVED_URI_SCHEMES: &[&str] = &[
+    "http",
+    "https",
+    "ssh",
+    "git",
+    "file",
+    "ftp",
+    "ftps",
+    "sftp",
+    "mailto",
+    "data",
+    "javascript",
+    "vbscript",
+    "about",
+    "blob",
+    "urn",
+    "tel",
+    "ext",
+    "fd",
+    "hg",
+    "bzr",
+    "svn",
+    "rsync",
+];
+
+fn valid_scp_host(host: &str, allow_reserved_scheme: bool) -> bool {
     if host.is_empty()
         || !host
             .bytes()
@@ -400,15 +425,22 @@ fn valid_scp_host(host: &str, require_qualified: bool) -> bool {
     {
         return false;
     }
-    if require_qualified {
-        host.contains('.') || host.eq_ignore_ascii_case("localhost")
-    } else {
-        true
+    if !allow_reserved_scheme {
+        if host.len() == 1 && host.as_bytes()[0].is_ascii_alphabetic() {
+            return false;
+        }
+        if RESERVED_URI_SCHEMES
+            .iter()
+            .any(|scheme| host.eq_ignore_ascii_case(scheme))
+        {
+            return false;
+        }
     }
+    true
 }
 
 fn parse_remote_address(url: &str) -> Option<ParsedRemote> {
-    if url.trim().is_empty() || url.contains(['\r', '\n', '\0']) {
+    if url.trim().is_empty() || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
     if Path::new(url).is_absolute() {
@@ -417,7 +449,6 @@ fn parse_remote_address(url: &str) -> Option<ParsedRemote> {
     if url.contains("://") {
         if url.bytes().next().is_some_and(|b| b <= 0x20)
             || url.bytes().last().is_some_and(|b| b <= 0x20)
-            || url.contains('\t')
         {
             return None;
         }
@@ -459,13 +490,13 @@ fn parse_remote_address(url: &str) -> Option<ParsedRemote> {
                 || !user
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                || !valid_scp_host(host, false)
+                || !valid_scp_host(host, true)
             {
                 return None;
             }
             host
         } else {
-            if !valid_scp_host(authority, true) {
+            if !valid_scp_host(authority, false) {
                 return None;
             }
             authority
@@ -481,7 +512,7 @@ fn parse_remote_address(url: &str) -> Option<ParsedRemote> {
 }
 
 fn remote_url(value: &str) -> Result<&str> {
-    if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) {
+    if value.trim().is_empty() || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         bail!("请输入有效的 Git 远端地址");
     }
     match parse_remote_address(value) {

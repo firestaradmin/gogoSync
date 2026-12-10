@@ -4,7 +4,18 @@ import { UiContextMenu } from "my-tauri-ui-kit";
 import { createCommitGraph } from "../components/commit-graph.js";
 import "../../css/features/git-commit-graph.css";
 import * as files from "./file-browser.js";
-import { buildAddGitProjectArgs, buildAddRemoteAction, gitChecked, gitCountSummary, gitOutcome, gitProjectsChanged, gitResultText, gitTarget, gitWorking } from "./git-status.js";
+import {
+  buildAddGitProjectArgs,
+  buildAddRemoteAction,
+  createChangesStatusController,
+  gitChecked,
+  gitCountSummary,
+  gitOutcome,
+  gitProjectsChanged,
+  gitResultText,
+  gitTarget,
+  gitWorking,
+} from "./git-status.js";
 
 const core = () => window.__TAURI__?.core;
 const invoke = (command, args) => core().invoke(command, args);
@@ -26,6 +37,7 @@ function button(label, click, variant = "ghost") {
 }
 
 function form(title, label, body, submit, setup) {
+  let teardown;
   openModal({
     title, size: "sm",
     body: '<div class="git-form">' + body + '<p class="git-feedback" role="status"></p></div>',
@@ -35,7 +47,7 @@ function form(title, label, body, submit, setup) {
       const status = bodyEl.querySelector("[role=status]");
       field(save, "save-label").textContent = label;
       field(footerEl, "cancel").addEventListener("click", close);
-      setup?.(bodyEl, status);
+      teardown = setup?.(bodyEl, status, footerEl);
       save.addEventListener("click", async () => {
         if (save.disabled) return;
         save.disabled = true;
@@ -50,8 +62,12 @@ function form(title, label, body, submit, setup) {
           status.textContent = String(error);
         } finally {
           save.disabled = false;
+          teardown?.refresh?.();
         }
       });
+    },
+    onClose() {
+      teardown?.close?.();
     },
   });
 }
@@ -500,6 +516,7 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
   let generation = 0;
   let refreshRevision = 0;
   let cleanup;
+  let syncChangesStatus;
   let stop;
   let selectedPath = path;
   let showChanges = initial === "changes";
@@ -542,6 +559,10 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
       if (!page.isConnected || revision !== refreshRevision) return;
       const changedTip = overview?.status?.remoteHead !== loaded.status.remoteHead || overview?.status?.head !== loaded.status.head;
       overview = loaded;
+      if (!force && view.value === "history" && showChanges && syncChangesStatus) {
+        syncChangesStatus(loaded.status);
+        return;
+      }
       draw(force || (changedTip && view.value === "history" && !showChanges));
     } catch (error) {
       if (revision === refreshRevision) say(String(error));
@@ -866,7 +887,10 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
 
   function drawChanges(body, live) {
     const footer = node("div", "", "git-toolbar git-commit-actions");
-    body.append(footer);
+    const noticeEl = node("p", "", "git-feedback");
+    noticeEl.dataset.changesNotice = "";
+    noticeEl.hidden = true;
+    body.append(footer, noticeEl);
     const { list, preview } = splitView(body, "选择文件以核对差异。");
     const showDiff = diffs(preview, live);
     list.textContent = "正在读取改动…";
@@ -876,22 +900,77 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
         if (!live()) return;
         const staged = changes.filter(item => ![" ", "?"].includes(item.index));
         const unstaged = changes.filter(item => item.worktree !== " ");
-        const canEdit = !["inProgress", "detached"].includes(status.phase);
-        const targetBlocked = status.phase === "confirmTarget" || Boolean(status.remoteError) || Boolean(status.target && !status.targetIdentity);
+        const stageButtons = [];
+        let commitButton;
+        let commitSyncButton;
+        const controller = createChangesStatusController({
+          initialStatus: status,
+          stagedCount: staged.length,
+          onButtons(state) {
+            if (commitButton) writeControl(commitButton, state.commitDisabled);
+            if (commitSyncButton) writeControl(commitSyncButton, state.commitSyncDisabled);
+            for (const stageButton of stageButtons) writeControl(stageButton, !state.canEdit);
+            updateControls();
+          },
+          onNotice(text) {
+            noticeEl.textContent = text;
+            noticeEl.hidden = !text;
+          },
+          onModalUpdate(modal, state) {
+            modal.scopeEl.textContent = modal.sync ? state.commitSyncScope : state.commitScope;
+            modal.saveEl.disabled = modal.sync ? state.commitSyncDisabled : state.commitDisabled;
+            if (modal.sync && state.targetBlocked && state.notice) {
+              modal.statusEl.textContent = state.notice;
+              modal.showingNotice = true;
+            } else if (modal.showingNotice) {
+              modal.statusEl.textContent = "";
+              modal.showingNotice = false;
+            }
+          },
+        });
         footer.append(node("span", `已暂存 ${staged.length} · 工作区 ${unstaged.length}`, "git-path"));
         for (const [sync, label, variant] of [[false, "仅提交", "secondary"], [true, "提交并同步", "primary"]]) {
-          footer.append(writeControl(button(label, () => form(label, label,
-            '<p data-scope></p><label>提交说明<ui-textarea data-message aria-label="提交说明"></ui-textarea></label>',
-            async dialog => {
-              const message = field(dialog, "message").value.trim();
-              if (!message) throw new Error("请输入提交说明。");
-              await run("正在提交…", () => mutation({
-                kind: "commitReviewed", message, expectedBranch: status.branch, expectedHead: status.head, expectedIndex: index, sync,
-                expected: { branch: status.branch, target: status.target, targetIdentity: status.targetIdentity },
-              }), () => {});
-            }, dialog => {
-              field(dialog, "scope").textContent = `提交暂存区中的 ${staged.length} 个文件到「${status.branch}」。${sync ? ` 随后尝试同步至 ${gitTarget(status)} · ${status.targetIdentity?.fetchUrl ?? "未设置地址"}。` : ""}`;
-            }), variant), !canEdit || !staged.length || (sync && targetBlocked)));
+          const actionButton = button(label, () => {
+            let openedStatus = controller.getStatus();
+            form(label, label,
+              '<p data-scope></p><label>提交说明<ui-textarea data-message aria-label="提交说明"></ui-textarea></label>',
+              async dialog => {
+                const message = field(dialog, "message").value.trim();
+                if (!message) throw new Error("请输入提交说明。");
+                await run("正在提交…", () => mutation({
+                  kind: "commitReviewed",
+                  message,
+                  expectedBranch: openedStatus.branch,
+                  expectedHead: openedStatus.head,
+                  expectedIndex: index,
+                  sync,
+                  expected: {
+                    branch: openedStatus.branch,
+                    target: openedStatus.target,
+                    targetIdentity: openedStatus.targetIdentity,
+                  },
+                }), () => {});
+              }, (dialog, modalStatus, footerEl) => {
+                const modal = {
+                  sync,
+                  scopeEl: field(dialog, "scope"),
+                  statusEl: modalStatus,
+                  saveEl: field(footerEl, "save"),
+                  isConnected: () => dialog.isConnected,
+                  showingNotice: false,
+                };
+                openedStatus = controller.openModal(modal);
+                return {
+                  close: () => controller.closeModal(modal),
+                  refresh: () => {
+                    if (dialog.isConnected) controller.apply(controller.getStatus());
+                  },
+                };
+              });
+          }, variant);
+          if (sync) commitSyncButton = actionButton;
+          else commitButton = actionButton;
+          footer.append(writeControl(actionButton, true));
         }
         list.replaceChildren();
         let restore;
@@ -915,17 +994,23 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
             const stage = writeControl(button(label, () => {
               selectedPath = entry.path;
               doRun(`正在${label}…`, () => mutation({ kind: isStaged ? "unstage" : "stage", path: entry.path }), () => {});
-            }), !canEdit);
+            }), true);
             stage.setAttribute("title", `${label} ${entry.path}`);
+            stageButtons.push(stage);
             line.append(row, stage);
             list.append(line);
           }
         }
         if (restore) restore.choose();
         if (!changes.length) preview.textContent = "工作区干净。";
-        else if (status.phase === "inProgress") preview.prepend(node("p", status.message, "git-feedback"));
-        else if (status.remoteError) preview.prepend(node("p", status.remoteError, "git-feedback"));
-        updateControls();
+        controller.apply(status);
+        syncChangesStatus = nextStatus => {
+          if (live()) controller.apply(nextStatus);
+        };
+        cleanup = () => {
+          syncChangesStatus = undefined;
+          controller.closeModal();
+        };
       } catch (error) {
         if (live()) list.textContent = String(error);
       }

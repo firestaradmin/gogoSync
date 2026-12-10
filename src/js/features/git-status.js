@@ -72,3 +72,69 @@ export function buildAddRemoteAction({ name, url }) {
   }
   return { kind: "addRemote", name: trimmedName, url: rawUrl };
 }
+
+export function gitTargetBlocked(status) {
+  return status?.phase === "confirmTarget"
+    || Boolean(status?.remoteError)
+    || Boolean(status?.target && !status?.targetIdentity);
+}
+
+export function gitChangesCommitState(status, stagedCount) {
+  const canEdit = !["inProgress", "detached"].includes(status?.phase);
+  const targetBlocked = gitTargetBlocked(status);
+  const commitDisabled = !canEdit || !stagedCount;
+  const commitSyncDisabled = commitDisabled || targetBlocked;
+  const notice = status?.phase === "inProgress"
+    ? status?.message || ""
+    : status?.remoteError || "";
+  return {
+    canEdit,
+    targetBlocked,
+    commitDisabled,
+    commitSyncDisabled,
+    notice,
+    commitScope: `提交暂存区中的 ${stagedCount} 个文件到「${status?.branch ?? ""}」。`,
+    commitSyncScope: `提交暂存区中的 ${stagedCount} 个文件到「${status?.branch ?? ""}」。 随后尝试同步至 ${gitTarget(status)} · ${status?.targetIdentity?.fetchUrl ?? "未设置地址"}。`,
+  };
+}
+
+export function createChangesStatusController({
+  initialStatus,
+  stagedCount,
+  onButtons,
+  onNotice,
+  onModalUpdate,
+}) {
+  let currentStatus = initialStatus;
+  let activeModal = null;
+
+  function apply(nextStatus) {
+    currentStatus = nextStatus;
+    const state = gitChangesCommitState(currentStatus, stagedCount);
+    onButtons?.(state);
+    onNotice?.(state.notice);
+    if (activeModal) {
+      if (activeModal.isConnected && !activeModal.isConnected()) {
+        activeModal = null;
+      } else {
+        onModalUpdate?.(activeModal, state, currentStatus);
+      }
+    }
+    return state;
+  }
+
+  return {
+    getStatus: () => currentStatus,
+    getState: () => gitChangesCommitState(currentStatus, stagedCount),
+    apply,
+    openModal(modal) {
+      activeModal = modal;
+      const state = gitChangesCommitState(currentStatus, stagedCount);
+      onModalUpdate?.(activeModal, state, currentStatus);
+      return currentStatus;
+    },
+    closeModal(modal) {
+      if (!modal || activeModal === modal) activeModal = null;
+    },
+  };
+}
