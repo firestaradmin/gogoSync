@@ -98,14 +98,14 @@ function fileSize(size) {
   return `${byteFormat.format(size)} ${units[unit]}`;
 }
 
-export function bindEvents({ project, embedded = false, scope = document, invoke = window.__TAURI__?.core?.invoke, entryAction } = {}) {
+export function bindEvents({ project, embedded = false, scope = document, invoke = window.__TAURI__?.core?.invoke, entryAction, from = "home" } = {}) {
   const home = scope.querySelector("#back-from-file-browser");
   const explorer = scope.querySelector("#open-file-browser-directory");
   home.querySelector("button").setAttribute("aria-label", "返回项目列表");
   explorer.querySelector("button").setAttribute("aria-label", "在文件资源管理器中打开");
   home.hidden = embedded;
   if (!embedded) home.focus();
-  home.addEventListener("click", () => navigate("home"));
+  home.addEventListener("click", () => navigate(from));
   const page = scope.querySelector(".file-browser");
   const stopResize = bindPaneWidths(page);
   const find = (name) => page.querySelector(`[data-${name}]`);

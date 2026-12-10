@@ -85,8 +85,21 @@
   min-inline-size: 0;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--surface-panel) 84%, var(--surface-base));
+  background: var(--surface-panel);
+  -webkit-backdrop-filter: blur(var(--surface-blur, 10px)) saturate(1.4);
+  backdrop-filter: blur(var(--surface-blur, 10px)) saturate(1.4);
   overflow: hidden;
+}
+/* 工作台外壳已承载单层 --surface-blur 磨砂，内部子容器关闭重复 backdrop-filter 避免叠模糊 */
+.gs-tool ui-action-bar .ui-action-bar__inner,
+.gs-tool ui-data-table,
+.gs-tool ui-disclosure .ui-disclosure__box,
+.gs-tool ui-empty-state[droppable] .ui-empty-state__wrap {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.gs-tool ui-data-table {
+  background: color-mix(in srgb, var(--surface-base) 42%, transparent);
 }
 .gs-tool [hidden],
 .gs-disk-page [hidden],
@@ -187,7 +200,7 @@
   border: 1px solid var(--border-color);
   border-block-start: 0;
   border-radius: 0 0 var(--radius-sm) var(--radius-sm);
-  background: color-mix(in srgb, var(--surface-tone) 26%, var(--surface-base));
+  background: color-mix(in srgb, var(--surface-tone) 36%, transparent);
   color: var(--text-secondary);
   font-size: var(--font-size-sm, 12px);
   font-variant-numeric: tabular-nums;
@@ -252,7 +265,7 @@
   padding: 12px;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
-  background: var(--surface-base);
+  background: color-mix(in srgb, var(--surface-base) 52%, transparent);
   min-inline-size: 0;
 }
 .gs-rule-fields {
@@ -425,7 +438,7 @@
   padding: 10px 12px;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
-  background: var(--surface-base);
+  background: color-mix(in srgb, var(--surface-base) 52%, transparent);
 }
 .gs-crop-head {
   display: flex;
@@ -512,7 +525,7 @@
   overflow-y: auto;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
-  background: var(--surface-base);
+  background: color-mix(in srgb, var(--surface-base) 42%, transparent);
   min-block-size: 0;
 }
 .gs-hash-row {
@@ -747,7 +760,9 @@
   padding: 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-color);
-  background: color-mix(in srgb, var(--surface-panel) 84%, var(--surface-base));
+  background: var(--surface-panel);
+  -webkit-backdrop-filter: blur(var(--surface-blur, 10px)) saturate(1.4);
+  backdrop-filter: blur(var(--surface-blur, 10px)) saturate(1.4);
   text-align: start;
   color: var(--text-primary);
   font: inherit;

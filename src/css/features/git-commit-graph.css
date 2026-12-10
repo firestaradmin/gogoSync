@@ -8,7 +8,7 @@
   min-block-size: 12rem;
   overflow-y: auto;
   overflow-x: hidden;
-  background: var(--surface-base);
+  background: color-mix(in srgb, var(--surface-base) 42%, transparent);
   color: var(--text-primary);
 }
 .commit-graph:focus-visible {

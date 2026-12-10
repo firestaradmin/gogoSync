@@ -56,8 +56,9 @@ const generalSettings = createGeneralSettings({
 
 /**
  * 注册路由表
+ * @param {{ debugBuild?: boolean }} [options]
  */
-function registerRoutes() {
+function registerRoutes({ debugBuild = false } = {}) {
   registerRoute({
     path: "home",
     title: "主页",
@@ -77,6 +78,17 @@ function registerRoutes() {
     render: () => homeView.render(pinnedProjects),
     titlebarActions: () => homeView.titlebarActions(pinnedProjects),
     bindEvents: () => homeView.bindEvents(pinnedProjects),
+  });
+
+  const syncProjects = { syncOnly: true };
+  registerRoute({
+    path: "sync-projects",
+    title: "同步项目",
+    navGroup: "同步管理",
+    icon: "ri-folder-3-line",
+    render: () => homeView.render(syncProjects),
+    titlebarActions: () => homeView.titlebarActions(syncProjects),
+    bindEvents: () => homeView.bindEvents(syncProjects),
   });
 
   registerRoute({
@@ -117,7 +129,7 @@ function registerRoutes() {
 
   registerToolboxRoutes();
 
-  if (import.meta.env.DEV) {
+  if (debugBuild) {
     registerRoute({
       path: "controls",
       title: "控件展示",
@@ -202,17 +214,27 @@ function registerRoutes() {
   });
 }
 
+async function isDebugBuild() {
+  if (import.meta.env.DEV) return true;
+  try {
+    return Boolean(await window.__TAURI__?.core?.invoke("is_debug_build"));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 初始化应用
  */
 async function init() {
   void windowTray.init();
   void initTrayProjectActions().catch((error) => console.error("[tray]", error));
-  try {
-    await config.init();
-  } catch (err) {
-    console.error("[main] 配置初始化失败", err);
-  }
+  const [debugBuild] = await Promise.all([
+    isDebugBuild(),
+    config.init().catch((err) => {
+      console.error("[main] 配置初始化失败", err);
+    }),
+  ]);
 
   initTheme();
   initWallpaper();
@@ -223,7 +245,7 @@ async function init() {
   // 初始化侧边栏折叠状态同步（需在 initNavigation 之前，以便正确控制按钮初始可见性）
   initSidebar();
 
-  registerRoutes();
+  registerRoutes({ debugBuild });
 
   // 初始化导航（侧边栏 + 顶部导航栏 + 导航模式切换，默认左侧导航）
   initNavigation();

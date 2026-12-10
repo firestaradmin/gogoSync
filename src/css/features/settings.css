@@ -50,6 +50,13 @@
   border-radius: var(--radius-md);
   box-shadow: 0 24px 64px var(--shadow-color);
 }
+.modal ui-panel > .ui-panel,
+.modal ui-data-table,
+.modal ui-disclosure .ui-disclosure__box,
+.modal ui-empty-state[droppable] .ui-empty-state__wrap {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 
 .modal--sm { width: min(460px, calc(100vw - 48px)); }
 .modal--md { width: min(680px, calc(100vw - 48px)); }

@@ -232,7 +232,7 @@ function bindProjectTags(form, initial = []) {
   return () => [...selected.values()];
 }
 
-export function bindEvents({ project, importExisting = false } = {}) {
+export function bindEvents({ project, importExisting = false, from = "home" } = {}) {
   const form = document.querySelector(".sync-project-form");
   const iconButton = form.querySelector(".sync-project-form__icon-button");
   const icon = iconButton.querySelector(".project-icon");
@@ -394,7 +394,7 @@ export function bindEvents({ project, importExisting = false } = {}) {
     trigger.setAttribute("aria-controls", menu.id);
   });
   function backToProjects() {
-    if (!saveButton.disabled) navigate("home");
+    if (!saveButton.disabled) navigate(from);
   }
   function onKeyDown(event) {
     if (event.key !== "Escape" || event.repeat || event.isComposing || event.defaultPrevented) return;

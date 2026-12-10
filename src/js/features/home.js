@@ -32,31 +32,34 @@ const reportActions = {
   },
 };
 
-export function titlebarActions({ pinnedOnly = false } = {}) {
+export function titlebarActions({ pinnedOnly = false, syncOnly = false } = {}) {
+  const addLabel = syncOnly ? "添加同步项目" : "添加项目";
+  const addTitle = syncOnly ? "添加或导入同步项目" : "添加或导入项目";
   return `
     <div class="projects-titlebar">
       <ui-segmented-control id="project-card-view" aria-label="项目卡片显示方式"></ui-segmented-control>
       ${pinnedOnly ? "" : `
-      <ui-button id="project-entry-menu" variant="ghost" size="sm" title="添加或导入项目"><i slot="icon" class="ri-add-line" aria-hidden="true"></i><span class="projects-titlebar__label">添加项目</span><i class="ri-arrow-down-s-line" aria-hidden="true"></i></ui-button>
+      <ui-button id="project-entry-menu" variant="ghost" size="sm" title="${addTitle}"><i slot="icon" class="ri-add-line" aria-hidden="true"></i><span class="projects-titlebar__label">${addLabel}</span><i class="ri-arrow-down-s-line" aria-hidden="true"></i></ui-button>
       <ui-button id="sync-all-projects" variant="ghost" size="sm" title="同步所有项目" disabled><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span class="projects-titlebar__label">同步所有项目</span></ui-button>
       `}
     </div>`;
 }
 
-export function render({ pinnedOnly = false } = {}) {
+export function render({ pinnedOnly = false, syncOnly = false } = {}) {
+  const searchPlaceholder = syncOnly ? "搜索同步项目或本地路径" : "搜索项目、路径或分支";
   return `
     <div class="projects-filters">
       <div class="projects-filter-chips">
-        <ui-chip-group id="filter-project-type" mode="single" value="all" aria-label="按项目类型筛选"></ui-chip-group>
+        ${syncOnly ? "" : '<ui-chip-group id="filter-project-type" mode="single" value="all" aria-label="按项目类型筛选"></ui-chip-group>'}
         <span id="filter-project-sep" class="projects-filter-sep" aria-hidden="true" hidden></span>
         <div id="filter-project-tags" class="projects-tag-filters" role="group" aria-label="按项目标签筛选" hidden></div>
       </div>
       <div class="projects-filter-actions">
-        <ui-input id="search-projects" type="search" placeholder="搜索项目、路径或分支"></ui-input>
+        <ui-input id="search-projects" type="search" placeholder="${searchPlaceholder}"></ui-input>
         <ui-button id="select-projects" variant="ghost" size="sm" disabled><i slot="icon" class="ri-checkbox-multiple-line" aria-hidden="true"></i><span data-selection-label>多选</span></ui-button>
       </div>
       <div id="project-selection-actions" class="project-selection-actions" role="group" aria-label="选中项目的批量操作" hidden>
-        <ui-checkbox id="select-all-projects" label="全选" title="全选所有${pinnedOnly ? "置顶" : ""}项目（含筛选隐藏的项目）"></ui-checkbox>
+        <ui-checkbox id="select-all-projects" label="全选" title="全选所有${pinnedOnly ? "置顶" : syncOnly ? "同步" : ""}项目（含筛选隐藏的项目）"></ui-checkbox>
         <span class="project-selection-count" data-selection-count role="status">已选 0 项</span>
         <ui-button id="refresh-selected-projects" variant="ghost" size="sm" disabled><i slot="icon" class="ri-file-search-line" aria-hidden="true"></i>刷新状态</ui-button>
         <ui-button id="sync-selected-projects" variant="primary" size="sm" disabled><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>立即同步</ui-button>
@@ -99,7 +102,8 @@ function protocols(project) {
   return project.endpoints.length > 1 ? `首选 ${label} · ${project.endpoints.length} 条远端路径` : label;
 }
 
-export function bindEvents({ pinnedOnly = false } = {}) {
+export function bindEvents({ pinnedOnly = false, syncOnly = false } = {}) {
+  const currentRoute = syncOnly ? "sync-projects" : pinnedOnly ? "pinned-projects" : "home";
   const grid = document.getElementById("project-sections");
   const attentionGrid = document.getElementById("attention-projects");
   const pinnedGrid = document.getElementById("pinned-projects");
@@ -129,12 +133,12 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     grid.dataset.cardView = cardView.value;
     config.set("projectCardView", cardView.value, { immediate: true });
   });
-  search.querySelector("input").setAttribute("aria-label", "搜索项目、路径或分支");
+  search.querySelector("input").setAttribute("aria-label", syncOnly ? "搜索同步项目或本地路径" : "搜索项目、路径或分支");
   const busy = new Map();
   const imageCache = new Map();
   const selectedTags = new Set();
   const selectedProjects = new Set();
-  let activeType = "all";
+  let activeType = syncOnly ? "sync" : "all";
   let typeChoicesKey = "";
   let selecting = false;
   let projects = [];
@@ -152,6 +156,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   selectProjects.querySelector("button").setAttribute("aria-controls", selectionActions.id);
 
   function updateTypeChips() {
+    if (syncOnly || !typeFilter) return;
     const total = projects.length + gitProjects.length;
     const items = [
       { value: "all", label: "全部", count: total },
@@ -189,9 +194,9 @@ export function bindEvents({ pinnedOnly = false } = {}) {
         return chip;
       }));
     }
-    const hideTags = options.length === 0 || activeType === "git";
+    const hideTags = options.length === 0 || (!syncOnly && activeType === "git");
     tagFilter.hidden = hideTags;
-    filterSep.hidden = hideTags;
+    filterSep.hidden = syncOnly || hideTags;
     updateTagSelection();
   }
 
@@ -379,13 +384,18 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     if (!visible.length && !visibleGit.length) {
       const empty = document.createElement("ui-empty-state");
       empty.className = "projects-empty";
-      empty.setAttribute("icon", activeType === "git" ? "ri-git-repository-line" : "ri-folder-open-line");
-      empty.setAttribute("heading", projects.length || gitProjects.length
+      empty.setAttribute("icon", !syncOnly && activeType === "git" ? "ri-git-repository-line" : "ri-folder-open-line");
+      const hasAny = projects.length > 0 || (!syncOnly && gitProjects.length > 0);
+      empty.setAttribute("heading", hasAny
         ? "没有匹配的项目"
         : pinnedOnly ? "暂无置顶项目" : "暂无同步项目");
-      empty.setAttribute("desc", projects.length || gitProjects.length
-        ? "可以更换搜索词、切换类型或清除标签筛选。"
-        : pinnedOnly ? "在主页的项目卡片中，打开「更多操作」即可置顶。" : "添加一个同步项目或 Git 仓库，开始管理本地与远端文件。");
+      empty.setAttribute("desc", hasAny
+        ? (syncOnly ? "可以更换搜索词或清除标签筛选。" : "可以更换搜索词、切换类型或清除标签筛选。")
+        : pinnedOnly
+          ? "在主页的项目卡片中，打开「更多操作」即可置顶。"
+          : syncOnly
+            ? "添加一个同步项目，开始管理本地与远端文件。"
+            : "添加一个同步项目或 Git 仓库，开始管理本地与远端文件。");
       (pinnedOnly ? pinnedCards : recentCards).append(empty);
     }
     if (attentionCountBadge) {
@@ -631,7 +641,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
 
   function openFileBrowser(project) {
     if (isLocalDirectoryMissing(project)) recoverLocalDirectory(project);
-    else navigate("project-files", { project });
+    else navigate("project-files", { project, from: currentRoute });
   }
 
   function openActionMenu(button, items, position) {
@@ -687,7 +697,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   function openProjectMenu(button, project, position) {
     const disabled = project.running || busy.has(project.id) || isBatchPending(project.id);
     openActionMenu(button, [
-      { label: "编辑项目", icon: "ri-pencil-line", disabled, onClick: () => navigate("project", { project }) },
+      { label: "编辑项目", icon: "ri-pencil-line", disabled, onClick: () => navigate("project", { project, from: currentRoute }) },
       {
         label: project.pinned ? "取消置顶" : "置顶",
         icon: project.pinned ? "ri-pushpin-fill" : "ri-pushpin-line",
@@ -734,10 +744,10 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   entryMenu?.querySelector("button").setAttribute("aria-haspopup", "menu");
   entryMenu?.querySelector("button").setAttribute("aria-expanded", "false");
   entryMenu?.addEventListener("click", () => openActionMenu(entryMenu, [
-    { label: "新建项目", icon: "ri-add-line", onClick: () => navigate("project") },
-    { label: "添加 Git 仓库", icon: "ri-git-repository-line", onClick: () => navigate("git-projects", { add: true }) },
+    { label: "新建项目", icon: "ri-add-line", onClick: () => navigate("project", { from: currentRoute }) },
+    ...(syncOnly ? [] : [{ label: "添加 Git 仓库", icon: "ri-git-repository-line", onClick: () => navigate("git-projects", { add: true }) }]),
     { divider: true },
-    { label: "导入远端项目", icon: "ri-download-cloud-line", onClick: () => navigate("project", { importExisting: true }) },
+    { label: "导入远端项目", icon: "ri-download-cloud-line", onClick: () => navigate("project", { importExisting: true, from: currentRoute }) },
     { label: "恢复本地项目", icon: "ri-folder-history-line", onClick: () => selectProjectDirectory({
       onComplete: () => { if (grid.isConnected) { message("本地项目已恢复。", false); void refresh(); } },
     }) },
@@ -763,7 +773,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   projectBatchEvents.addEventListener("finish", onBatchFinish);
   updateBatchFeedback();
   search.addEventListener("input", draw);
-  typeFilter.addEventListener("change", (event) => {
+  typeFilter?.addEventListener("change", (event) => {
     activeType = event.detail?.value || "all";
     if (activeType === "git") selectedTags.clear();
     draw();
@@ -819,10 +829,12 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     if (!grid.isConnected) stop();
     else { unlisten = stop; refresh(); }
   }).catch((err) => { message(String(err)); refresh(); });
-  void tauri().event.listen(gitProjectsChanged, refreshGit).then(stop => {
-    if (!grid.isConnected) stop();
-    else { unlistenGit = stop; void refreshGit(); }
-  }).catch(() => void refreshGit());
+  if (!syncOnly) {
+    void tauri().event.listen(gitProjectsChanged, refreshGit).then(stop => {
+      if (!grid.isConnected) stop();
+      else { unlistenGit = stop; void refreshGit(); }
+    }).catch(() => void refreshGit());
+  }
   return () => {
     stopProgress();
     revision++;

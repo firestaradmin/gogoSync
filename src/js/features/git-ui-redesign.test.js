@@ -779,3 +779,48 @@ test("final review P2-1: commit graph shows focus ring on initial Tab entry and 
     globalThis.document = prevDocument;
   }
 });
+
+test("sidebar sync-projects route sits above git-projects, debug builds register controls, and syncOnly omits Git UI", () => {
+  const mainSrc = readFileSync(new URL("../main.js", import.meta.url), "utf8");
+  const homeIdx = mainSrc.indexOf('path: "home"');
+  const pinnedIdx = mainSrc.indexOf('path: "pinned-projects"');
+  const syncIdx = mainSrc.indexOf('path: "sync-projects"');
+  const gitIdx = mainSrc.indexOf('path: "git-projects"');
+  assert.ok(homeIdx > 0 && pinnedIdx > homeIdx && syncIdx > pinnedIdx && gitIdx > syncIdx,
+    "同步管理顺序应为 主页 → 置顶项目 → 同步项目 → Git 仓库");
+  assert.match(mainSrc, /path:\s*"sync-projects"[\s\S]*?title:\s*"同步项目"[\s\S]*?navGroup:\s*"同步管理"[\s\S]*?icon:\s*"ri-folder-3-line"/);
+  assert.match(mainSrc, /invoke\("is_debug_build"\)/);
+  assert.match(mainSrc, /if\s*\(debugBuild\)\s*\{[\s\S]*?path:\s*"controls"/);
+
+  const homeSrc = readFileSync(new URL("./home.js", import.meta.url), "utf8");
+  assert.match(homeSrc, /syncOnly\s*\?\s*"添加同步项目"\s*:\s*"添加项目"/);
+  assert.match(homeSrc, /syncOnly\s*\?\s*""\s*:\s*'<ui-chip-group id="filter-project-type"/);
+  assert.match(homeSrc, /if\s*\(!syncOnly\)\s*\{[\s\S]*?gitProjectsChanged/);
+
+  // syncOnly 等价于 typeFilter="sync"：只返回普通同步项目，不包含 Git 仓库
+  const filtered = filterHomeProjects({
+    projects: [{ id: "p1", name: "工作资料", localPath: "D:\\Docs", tags: ["工作"] }],
+    gitProjects: [{ id: "g1", name: "gogoSync", localPath: "D:\\Code\\gogoSync", status: { branch: "main" } }],
+    typeFilter: "sync",
+    selectedTags: new Set(["工作"]),
+    query: "工作",
+  });
+  assert.deepEqual(filtered.visibleSync.map((p) => p.id), ["p1"]);
+  assert.deepEqual(filtered.visibleGit, []);
+});
+
+test("right-side content containers follow --surface-blur and suppress nested double-blur", () => {
+  const fileBrowserCss = readFileSync(new URL("../../css/features/file-browser.css", import.meta.url), "utf8");
+  const gitCss = readFileSync(new URL("../../css/features/git-projects.css", import.meta.url), "utf8");
+  const toolboxCss = readFileSync(new URL("../../css/features/toolbox-workbench.css", import.meta.url), "utf8");
+  const settingsCss = readFileSync(new URL("../../css/features/settings.css", import.meta.url), "utf8");
+
+  assert.match(fileBrowserCss, /\.file-browser__panes\s*\{[^}]*backdrop-filter:\s*blur\(var\(--surface-blur/);
+  assert.match(fileBrowserCss, /\.file-browser__crumbs\s*\{[^}]*backdrop-filter:\s*blur\(var\(--surface-blur/);
+  assert.match(gitCss, /\.gs-split\s*\{[^}]*backdrop-filter:\s*blur\(var\(--surface-blur/);
+  assert.match(gitCss, /\.gs-history-card,\s*\.gs-history-diff\s*\{[^}]*backdrop-filter:\s*blur\(var\(--surface-blur/);
+  assert.match(toolboxCss, /\.gs-tool\s*\{[^}]*backdrop-filter:\s*blur\(var\(--surface-blur/);
+  assert.match(toolboxCss, /\.gs-hub-tile\s*\{[^}]*backdrop-filter:\s*blur\(var\(--surface-blur/);
+  assert.match(toolboxCss, /\.gs-tool ui-action-bar \.ui-action-bar__inner[\s\S]*?backdrop-filter:\s*none/);
+  assert.match(settingsCss, /\.modal ui-panel > \.ui-panel[\s\S]*?backdrop-filter:\s*none/);
+});
