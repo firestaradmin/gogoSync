@@ -24,7 +24,7 @@ use windows::{
     Win32::{
         Foundation::{
             RtlNtStatusToDosError, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS,
-            OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+            OBJECT_ATTRIBUTE_FLAGS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
         },
         Globalization::{CompareStringOrdinal, CSTR_EQUAL},
         Storage::FileSystem::{
@@ -149,11 +149,16 @@ fn nt_create_relative(
         MaximumLength: byte_len,
         Buffer: PWSTR(wide.as_mut_ptr()),
     };
+    let attributes = if handle_case_sensitive(parent)? {
+        OBJECT_ATTRIBUTE_FLAGS(0)
+    } else {
+        OBJ_CASE_INSENSITIVE
+    };
     let object_attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: handle(parent),
         ObjectName: std::ptr::from_ref(&object_name),
-        Attributes: OBJ_CASE_INSENSITIVE,
+        Attributes: attributes,
         SecurityDescriptor: std::ptr::null(),
         SecurityQualityOfService: std::ptr::null(),
     };
@@ -470,12 +475,11 @@ pub(super) fn directory_case_sensitive_from_result(
     }
 }
 
-pub(super) fn directory_case_sensitive(path: &Path) -> io::Result<bool> {
-    let file = open(path, false, false, false)?;
+pub(super) fn handle_case_sensitive(file: &File) -> io::Result<bool> {
     let mut info = FILE_CASE_SENSITIVE_INFO::default();
     let result = unsafe {
         GetFileInformationByHandleEx(
-            handle(&file),
+            handle(file),
             FileCaseSensitiveInfo,
             std::ptr::from_mut(&mut info).cast(),
             size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
@@ -484,6 +488,11 @@ pub(super) fn directory_case_sensitive(path: &Path) -> io::Result<bool> {
     .map(|()| info.Flags)
     .map_err(winerror);
     directory_case_sensitive_from_result(result)
+}
+
+pub(super) fn directory_case_sensitive(path: &Path) -> io::Result<bool> {
+    let file = open(path, false, false, false)?;
+    handle_case_sensitive(&file)
 }
 
 pub(super) fn fold_ordinal_wide(wide: &[u16]) -> Vec<u16> {

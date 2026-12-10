@@ -175,19 +175,24 @@ pub(super) struct Transfer {
     pub(super) entries: Vec<Entry>,
     action: Action,
     target: PathBuf,
-    directories: HashMap<PathBuf, Option<(u64, u64)>>,
+    directories: Directories,
 }
 
 #[cfg(test)]
 impl Transfer {
-    pub(super) fn single_copy_for_test(
-        entry: Entry,
+    pub(super) fn for_test(
+        entries: Vec<Entry>,
+        move_action: bool,
         target: PathBuf,
-        directories: HashMap<PathBuf, Option<(u64, u64)>>,
+        directories: Directories,
     ) -> Self {
         Self {
-            entries: vec![entry],
-            action: Action::Copy,
+            entries,
+            action: if move_action {
+                Action::Move
+            } else {
+                Action::Copy
+            },
             target,
             directories,
         }
@@ -366,9 +371,14 @@ pub(super) fn prepare(job: &Job, request: Request) -> Result<Transfer, String> {
     let mut row = 0;
     let mut entries = Vec::new();
     let mut claimed: HashSet<Vec<NameKey>> = HashSet::new();
-    let mut directories = HashMap::from([(target.clone(), Some(target_id))]);
     let target_semantics = directory_semantics(&target).map_err(|error| error.to_string())?;
-    let mut dir_semantics = HashMap::from([(target.clone(), target_semantics)]);
+    let mut directories: Directories = HashMap::from([(
+        Vec::new(),
+        PlannedDir {
+            identity: Some(target_id),
+            semantics: target_semantics,
+        },
+    )]);
     let extensions: HashSet<_> = request
         .extensions
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
@@ -396,8 +406,8 @@ pub(super) fn prepare(job: &Job, request: Request) -> Result<Transfer, String> {
             if !request.matches_size(stamp.size) {
                 return Err(io::Error::other("文件大小已变化，请重新扫描"));
             }
-            let key = destination_key(&target, &destination, &mut dir_semantics)?;
-            if !claimed.insert(key) || !new_destination(&target, &destination, &mut directories)? {
+            let (key, available) = plan_destination(&target, &destination, &mut directories)?;
+            if !claimed.insert(key) || !available {
                 return Ok(None);
             }
             Ok(Some(stamp))
@@ -453,7 +463,15 @@ fn parent_chain(root: &Path, target: &Path) -> io::Result<impl Iterator<Item = P
     Ok(paths.into_iter().rev())
 }
 
-type Directories = HashMap<PathBuf, Option<(u64, u64)>>;
+pub(super) type DirKey = Vec<NameKey>;
+
+#[derive(Clone, Copy)]
+pub(super) struct PlannedDir {
+    pub(super) identity: Option<(u64, u64)>,
+    pub(super) semantics: DirCaseSemantics,
+}
+
+pub(super) type Directories = HashMap<DirKey, PlannedDir>;
 
 fn validate_relative_segments(root: &Path, target: &Path) -> io::Result<()> {
     let relative = target.strip_prefix(root).map_err(io::Error::other)?;
@@ -473,68 +491,74 @@ fn validate_relative_segments(root: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn destination_key(
+// Compute the semantic destination key and plan every ancestor directory under `root`
+// using the same per-directory case-sensitivity key chain that execution uses.
+pub(super) fn plan_destination(
     root: &Path,
     destination: &Path,
-    semantics_cache: &mut HashMap<PathBuf, DirCaseSemantics>,
-) -> io::Result<Vec<NameKey>> {
+    directories: &mut Directories,
+) -> io::Result<(Vec<NameKey>, bool)> {
     let relative = destination.strip_prefix(root).map_err(io::Error::other)?;
-    let mut current = root.to_path_buf();
-    let mut current_semantics = *semantics_cache
-        .get(root)
+    let mut current_path = root.to_path_buf();
+    let mut current_key: DirKey = Vec::new();
+    let root_planned = *directories
+        .get(&current_key)
         .ok_or_else(|| io::Error::other("目标目录缺少命名语义记录"))?;
-    let mut keys = Vec::new();
+    let mut current_semantics = root_planned.semantics;
+    let mut exists = root_planned.identity.is_some();
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
         let std::path::Component::Normal(segment) = component else {
             return Err(io::Error::other("目标路径包含不受支持的路径分段"));
         };
-        keys.push(segment_key(current_semantics, segment));
+        current_key.push(segment_key(current_semantics, segment));
         if components.peek().is_some() {
-            current.push(segment);
-            current_semantics = if let Some(&cached) = semantics_cache.get(&current) {
-                cached
+            current_path.push(segment);
+            if let Some(&planned) = directories.get(&current_key) {
+                exists = planned.identity.is_some();
+                current_semantics = planned.semantics;
+            } else if !exists {
+                // On Windows, newly created subdirectories inherit their parent's case sensitivity.
+                directories.insert(
+                    current_key.clone(),
+                    PlannedDir {
+                        identity: None,
+                        semantics: current_semantics,
+                    },
+                );
             } else {
-                let resolved = match directory_semantics(&current) {
-                    Ok(semantics) => semantics,
-                    // On Windows, newly created subdirectories inherit their parent's case sensitivity.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => current_semantics,
+                match directory_id(&current_path) {
+                    Ok(identity) => {
+                        let resolved_semantics = directory_semantics(&current_path)?;
+                        directories.insert(
+                            current_key.clone(),
+                            PlannedDir {
+                                identity: Some(identity),
+                                semantics: resolved_semantics,
+                            },
+                        );
+                        exists = true;
+                        current_semantics = resolved_semantics;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        directories.insert(
+                            current_key.clone(),
+                            PlannedDir {
+                                identity: None,
+                                semantics: current_semantics,
+                            },
+                        );
+                        exists = false;
+                    }
                     Err(error) => return Err(error),
-                };
-                semantics_cache.insert(current.clone(), resolved);
-                resolved
-            };
+                }
+            }
+        } else {
+            let available = if exists { absent(destination)? } else { true };
+            return Ok((current_key, available));
         }
     }
-    Ok(keys)
-}
-
-fn new_destination(
-    root: &Path,
-    destination: &Path,
-    directories: &mut Directories,
-) -> io::Result<bool> {
-    let mut exists = true;
-    for path in parent_chain(root, destination)? {
-        let identity = if !exists {
-            None
-        } else if let Some(identity) = directories.get(&path) {
-            *identity
-        } else {
-            match directory_id(&path) {
-                Ok(identity) => Some(identity),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            }
-        };
-        exists = identity.is_some();
-        directories.entry(path).or_insert(identity);
-    }
-    if exists {
-        absent(destination)
-    } else {
-        Ok(true)
-    }
+    Err(io::Error::other("目标路径无效"))
 }
 
 // Pin and verify the target root and its ancestors first, then open or create
@@ -547,23 +571,28 @@ fn prepare_target_parent(
 ) -> io::Result<PinnedDirectory> {
     validate_relative_segments(root, target)?;
     let (mut guards, root_actual_id) = protect_directories_with_id(root)?;
-    let expected_root_id = directories
-        .get(root)
+    let mut current_key: DirKey = Vec::new();
+    let root_planned = directories
+        .get(&current_key)
         .copied()
-        .flatten()
+        .ok_or_else(|| io::Error::other("目标目录缺少预览记录"))?;
+    let expected_root_id = root_planned
+        .identity
         .ok_or_else(|| io::Error::other("目标目录缺少预览记录"))?;
     if root_actual_id != expected_root_id {
         return Err(io::Error::other("目标文件夹在预览后已被替换"));
     }
+    let mut current_semantics = root_planned.semantics;
     for path in parent_chain(root, target)?.skip(1) {
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::other("目标子目录名称无效"))?;
         validate_segment_os(name).map_err(io::Error::other)?;
+        current_key.push(segment_key(current_semantics, name));
         let expected = directories
-            .get_mut(&path)
+            .get_mut(&current_key)
             .ok_or_else(|| io::Error::other("目标目录缺少预览记录"))?;
-        if let Some(expected_id) = *expected {
+        if let Some(expected_id) = expected.identity {
             #[cfg(windows)]
             {
                 let parent_handle = guards
@@ -593,31 +622,51 @@ fn prepare_target_parent(
                 let guard = windows_file::create_subdir_relative(parent_handle, name)
                     .map_err(|error| io::Error::other(format!("无法创建目标子目录：{error}")))?;
                 let actual_id = validate_directory_handle(&guard)?;
-                *expected = Some(actual_id);
+                expected.identity = Some(actual_id);
                 guards.push(guard);
             }
             #[cfg(not(windows))]
             {
                 fs::create_dir(&path)
                     .map_err(|error| io::Error::other(format!("无法创建目标子目录：{error}")))?;
-                *expected = Some(directory_id(&path)?);
+                expected.identity = Some(directory_id(&path)?);
             }
         }
+        current_semantics = expected.semantics;
     }
     Ok(PinnedDirectory { guards })
 }
 
 fn verify_target_parent(root: &Path, target: &Path, directories: &Directories) -> io::Result<()> {
     directory_chain(root)?;
-    for path in parent_chain(root, target)? {
-        let expected = directories
-            .get(&path)
+    let mut current_key: DirKey = Vec::new();
+    let root_planned = directories
+        .get(&current_key)
+        .copied()
+        .ok_or_else(|| io::Error::other("目标目录缺少已验证记录"))?;
+    let expected_root_id = root_planned
+        .identity
+        .ok_or_else(|| io::Error::other("目标目录缺少已验证记录"))?;
+    if directory_id(root)? != expected_root_id {
+        return Err(io::Error::other("目标文件夹在预览后已被替换"));
+    }
+    let mut current_semantics = root_planned.semantics;
+    for path in parent_chain(root, target)?.skip(1) {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("目标子目录名称无效"))?;
+        current_key.push(segment_key(current_semantics, name));
+        let planned = directories
+            .get(&current_key)
             .copied()
-            .flatten()
+            .ok_or_else(|| io::Error::other("目标目录缺少已验证记录"))?;
+        let expected = planned
+            .identity
             .ok_or_else(|| io::Error::other("目标目录缺少已验证记录"))?;
         if directory_id(&path)? != expected {
             return Err(io::Error::other("目标文件夹在预览后已被替换"));
         }
+        current_semantics = planned.semantics;
     }
     Ok(())
 }

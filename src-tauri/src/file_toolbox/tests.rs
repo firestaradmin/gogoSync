@@ -909,23 +909,52 @@ fn internal_and_reserved_names_are_blocked_in_preview_execution_and_directory_cr
         let parent_identity = directory_id(canonical_src.parent().unwrap()).unwrap();
         let stamp = Stamp::read(&canonical_src).unwrap();
 
+        let target_semantics = directory_semantics(&canonical_target).unwrap();
         let bad_dir = canonical_target.join("safe-prefix").join(".GOGOSYNC-TMP-sub");
         let bad_dest = bad_dir.join("ok.txt");
-        let mut dirs = std::collections::HashMap::new();
-        dirs.insert(canonical_target.clone(), Some(target_id));
-        dirs.insert(canonical_target.join("safe-prefix"), None);
-        dirs.insert(bad_dir, None);
+        let mut dirs: organize::Directories = std::collections::HashMap::new();
+        dirs.insert(
+            Vec::new(),
+            organize::PlannedDir {
+                identity: Some(target_id),
+                semantics: target_semantics,
+            },
+        );
+        let prefix_key = vec![segment_key(
+            target_semantics,
+            std::ffi::OsStr::new("safe-prefix"),
+        )];
+        let mut bad_key = prefix_key.clone();
+        bad_key.push(segment_key(
+            target_semantics,
+            std::ffi::OsStr::new(".GOGOSYNC-TMP-sub"),
+        ));
+        dirs.insert(
+            prefix_key,
+            organize::PlannedDir {
+                identity: None,
+                semantics: target_semantics,
+            },
+        );
+        dirs.insert(
+            bad_key,
+            organize::PlannedDir {
+                identity: None,
+                semantics: target_semantics,
+            },
+        );
 
         let job = Job::new();
         job.append(vec![Row::new(&canonical_src, Some(&bad_dest), Some(4))]);
-        let transfer = organize::Transfer::single_copy_for_test(
-            Entry {
+        let transfer = organize::Transfer::for_test(
+            vec![Entry {
                 row: 0,
                 source: canonical_src,
                 target: bad_dest,
                 stamp,
                 parent_identity,
-            },
+            }],
+            false,
             canonical_target.clone(),
             dirs,
         );
@@ -1251,29 +1280,48 @@ fn organize_handle_relative_ops_reject_in_place_ancestor_junction_with_zero_esca
     let journal = root.path().join("journal");
 
     // Case 1: Empty pinned intermediate ancestor is converted IN-PLACE into an NTFS junction
-    // right before child subdirectory creation. Handle-relative NtCreateFile must reject it
-    // with zero directories created outside the target root.
+    // right before child subdirectory creation. The hook independently asserts the junction
+    // is active and points to `outside` before returning Ok(()), so any row failure is proven
+    // to come from product logic rejecting the escape with zero directories created outside.
     {
         let source = root.path().join("src1");
         let target = root.path().join("dst1");
         let outside = root.path().join("outside1");
         fs::create_dir_all(target.join("existing")).unwrap();
         fs::create_dir(&outside).unwrap();
+        let canonical_outside = fs::canonicalize(&outside).unwrap();
         file(&source, "existing/deep/nested/file.txt", b"must-not-escape");
 
         let job = Job::new();
         let plan = organize::prepare(&job, request(&source, &target, json!({}))).unwrap();
         assert_eq!(job.report.lock().unwrap().counts.ready, 1);
 
-        let fired = Arc::new(AtomicBool::new(false));
-        let fired_clone = Arc::clone(&fired);
+        let junction_verified = Arc::new(AtomicBool::new(false));
+        let verified_clone = Arc::clone(&junction_verified);
         let existing_dir = target.join("existing");
         let outside_clone = outside.clone();
+        let expected_outside = canonical_outside.clone();
         let _guard = organize::hooks::install(
             false,
             Some(Box::new(move |point, _src, _dst| {
-                if point == organize::hooks::Point::BeforeCreateSubdir && !fired_clone.swap(true, Relaxed) {
-                    set_ntfs_junction_in_place(&existing_dir, &outside_clone)?;
+                if point == organize::hooks::Point::BeforeCreateSubdir
+                    && !verified_clone.load(Relaxed)
+                {
+                    set_ntfs_junction_in_place(&existing_dir, &outside_clone)
+                        .expect("fixture must convert empty pinned ancestor into NTFS junction");
+                    let meta = fs::symlink_metadata(&existing_dir)
+                        .expect("fixture must read junction metadata");
+                    assert!(
+                        link(&meta),
+                        "fixture ancestor must carry FILE_ATTRIBUTE_REPARSE_POINT"
+                    );
+                    assert_eq!(
+                        fs::canonicalize(&existing_dir)
+                            .expect("fixture junction must resolve to target"),
+                        expected_outside,
+                        "fixture junction must resolve to the dedicated outside directory"
+                    );
+                    verified_clone.store(true, Relaxed);
                 }
                 Ok(())
             })),
@@ -1281,9 +1329,20 @@ fn organize_handle_relative_ops_reject_in_place_ancestor_junction_with_zero_esca
         organize::execute(&job, plan, &journal);
         drop(_guard);
 
-        assert!(fired.load(Relaxed), "BeforeCreateSubdir hook must have fired");
-        assert_eq!(job.report.lock().unwrap().counts.done, 0);
-        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert!(
+            junction_verified.load(Relaxed),
+            "in-place junction fixture must have been installed and verified before product check"
+        );
+        {
+            let report = job.report.lock().unwrap();
+            assert_eq!(report.counts.done, 0);
+            assert_eq!(report.counts.failed, 1);
+            assert!(
+                report.rows[0].message.contains("无法创建目标子目录"),
+                "failure must come from product subdir creation check: {}",
+                report.rows[0].message
+            );
+        }
         assert!(
             !outside.join("deep").exists(),
             "handle-relative subdir creation must create zero directories outside target"
@@ -1293,30 +1352,48 @@ fn organize_handle_relative_ops_reject_in_place_ancestor_junction_with_zero_esca
     }
 
     // Case 2: Empty pinned target directory is converted IN-PLACE into an NTFS junction
-    // right before handle-relative temporary file staging. Zero files may be created outside.
+    // right before handle-relative temporary file staging. Independently assert the junction
+    // is active and points to `outside` before returning Ok(()), then verify product rejection
+    // and zero files created outside.
     {
         let source = root.path().join("src2");
         let target = root.path().join("dst2");
         let outside = root.path().join("outside2");
         fs::create_dir(&target).unwrap();
         fs::create_dir(&outside).unwrap();
+        let canonical_outside = fs::canonicalize(&outside).unwrap();
         file(&source, "item.txt", b"must-not-stage-outside");
 
         let job = Job::new();
         let plan = organize::prepare(&job, request(&source, &target, json!({}))).unwrap();
         assert_eq!(job.report.lock().unwrap().counts.ready, 1);
 
-        let fired = Arc::new(AtomicBool::new(false));
-        let fired_clone = Arc::clone(&fired);
+        let junction_verified = Arc::new(AtomicBool::new(false));
+        let verified_clone = Arc::clone(&junction_verified);
         let target_clone = target.clone();
         let outside_clone = outside.clone();
+        let expected_outside = canonical_outside.clone();
         let _guard = organize::hooks::install(
             false,
             Some(Box::new(move |point, _src, _dst| {
                 if point == organize::hooks::Point::BeforeCreateTempFile
-                    && !fired_clone.swap(true, Relaxed)
+                    && !verified_clone.load(Relaxed)
                 {
-                    set_ntfs_junction_in_place(&target_clone, &outside_clone)?;
+                    set_ntfs_junction_in_place(&target_clone, &outside_clone)
+                        .expect("fixture must convert empty pinned target into NTFS junction");
+                    let meta = fs::symlink_metadata(&target_clone)
+                        .expect("fixture must read target junction metadata");
+                    assert!(
+                        link(&meta),
+                        "fixture target must carry FILE_ATTRIBUTE_REPARSE_POINT"
+                    );
+                    assert_eq!(
+                        fs::canonicalize(&target_clone)
+                            .expect("fixture target junction must resolve"),
+                        expected_outside,
+                        "fixture target junction must resolve to the dedicated outside directory"
+                    );
+                    verified_clone.store(true, Relaxed);
                 }
                 Ok(())
             })),
@@ -1324,9 +1401,19 @@ fn organize_handle_relative_ops_reject_in_place_ancestor_junction_with_zero_esca
         organize::execute(&job, plan, &journal);
         drop(_guard);
 
-        assert!(fired.load(Relaxed), "BeforeCreateTempFile hook must have fired");
-        assert_eq!(job.report.lock().unwrap().counts.done, 0);
-        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert!(
+            junction_verified.load(Relaxed),
+            "in-place target junction fixture must have been installed and verified"
+        );
+        {
+            let report = job.report.lock().unwrap();
+            assert_eq!(report.counts.done, 0);
+            assert_eq!(report.counts.failed, 1);
+            assert!(
+                !report.rows[0].message.is_empty(),
+                "product handle-relative temp creation must report rejection reason"
+            );
+        }
         assert_eq!(
             fs::read_dir(&outside).unwrap().count(),
             0,
@@ -1581,5 +1668,166 @@ fn case_semantics_overlapping_roots_fallback_and_ordinal_keys() {
 
         assert_ne!(key_cs("a.txt"), key_cs("A.txt"));
         assert_ne!(key_cs("ö.txt"), key_cs("Ö.txt"));
+    }
+}
+
+#[test]
+fn organize_case_equivalent_parent_dirs_share_planned_directory_and_succeed() {
+    use std::collections::{HashMap, HashSet};
+
+    // 1. On a case-insensitive target root, two planned rows whose parent directories differ
+    //    only by case (`Sub/a.txt` and `sub/b.txt`) share the same semantic directory plan key
+    //    and both succeed in execution (Copy and Move), landing in the single created target dir.
+    for move_action in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("src");
+        let target = root.path().join("dst");
+        let journal = root.path().join("journal");
+        fs::create_dir(&target).unwrap();
+        let canonical_target = fs::canonicalize(&target).unwrap();
+        let target_id = directory_id(&canonical_target).unwrap();
+        let target_semantics = directory_semantics(&canonical_target).unwrap();
+        if target_semantics != DirCaseSemantics::CaseInsensitive {
+            // Only test the case-insensitive target merging path on case-insensitive target volumes.
+            continue;
+        }
+
+        let src_a = fs::canonicalize(file(&source, "dir_a/a.txt", b"from-Sub")).unwrap();
+        let src_b = fs::canonicalize(file(&source, "dir_b/b.txt", b"from-sub")).unwrap();
+        let stamp_a = Stamp::read(&src_a).unwrap();
+        let stamp_b = Stamp::read(&src_b).unwrap();
+        let parent_a = directory_id(src_a.parent().unwrap()).unwrap();
+        let parent_b = directory_id(src_b.parent().unwrap()).unwrap();
+
+        let dest_a = canonical_target.join("Sub").join("a.txt");
+        let dest_b = canonical_target.join("sub").join("b.txt");
+        let dup_a = canonical_target.join("SUB").join("A.txt");
+
+        let mut directories: organize::Directories = HashMap::from([(
+            Vec::new(),
+            organize::PlannedDir {
+                identity: Some(target_id),
+                semantics: target_semantics,
+            },
+        )]);
+        let mut claimed = HashSet::new();
+
+        let (key_a, avail_a) =
+            organize::plan_destination(&canonical_target, &dest_a, &mut directories).unwrap();
+        assert!(avail_a && claimed.insert(key_a));
+
+        let (key_b, avail_b) =
+            organize::plan_destination(&canonical_target, &dest_b, &mut directories).unwrap();
+        assert!(avail_b && claimed.insert(key_b));
+
+        // Sub and sub must share ONE planned directory entry under the case-insensitive root.
+        assert_eq!(
+            directories.len(),
+            2,
+            "case-equivalent parent directories Sub and sub must share one planned directory entry"
+        );
+
+        // Real filename collision across case-equivalent parent dirs is still rejected.
+        let (key_dup, _) =
+            organize::plan_destination(&canonical_target, &dup_a, &mut directories).unwrap();
+        assert!(
+            !claimed.insert(key_dup),
+            "SUB/A.txt must still collide with Sub/a.txt on case-insensitive target"
+        );
+
+        let job = Job::new();
+        job.append(vec![
+            Row::new(&src_a, Some(&dest_a), Some(stamp_a.size)),
+            Row::new(&src_b, Some(&dest_b), Some(stamp_b.size)),
+        ]);
+        let transfer = organize::Transfer::for_test(
+            vec![
+                Entry {
+                    row: 0,
+                    source: src_a.clone(),
+                    target: dest_a,
+                    stamp: stamp_a,
+                    parent_identity: parent_a,
+                },
+                Entry {
+                    row: 1,
+                    source: src_b.clone(),
+                    target: dest_b,
+                    stamp: stamp_b,
+                    parent_identity: parent_b,
+                },
+            ],
+            move_action,
+            canonical_target.clone(),
+            directories,
+        );
+
+        let _hook = organize::hooks::install(move_action, None);
+        organize::execute(&job, transfer, &journal);
+        drop(_hook);
+
+        let report = job.report.lock().unwrap();
+        assert_eq!(report.counts.done, 2, "both rows must succeed: {:?}", report.rows.iter().map(|r| (&r.status, &r.message)).collect::<Vec<_>>());
+        assert_eq!(report.counts.failed, 0);
+        assert_eq!(report.counts.skipped, 0);
+        drop(report);
+
+        let subdirs: Vec<_> = fs::read_dir(&target)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(subdirs.len(), 1, "only one merged subdirectory should exist");
+        let merged_dir = target.join(&subdirs[0]);
+        assert_eq!(fs::read(merged_dir.join("a.txt")).unwrap(), b"from-Sub");
+        assert_eq!(fs::read(merged_dir.join("b.txt")).unwrap(), b"from-sub");
+
+        if move_action {
+            assert!(!src_a.exists());
+            assert!(!src_b.exists());
+            assert_eq!(
+                fs::read_dir(&journal)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .count(),
+                0,
+                "recovery journal should be cleaned up after committed move"
+            );
+        } else {
+            assert_eq!(fs::read(&src_a).unwrap(), b"from-Sub");
+            assert_eq!(fs::read(&src_b).unwrap(), b"from-sub");
+        }
+    }
+
+    // 2. Under a case-sensitive target root, `Sub/a.txt` and `sub/b.txt` remain distinct
+    //    planned directory entries and `Sub/a.txt` vs `Sub/A.txt` do not collide.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("cs-dst");
+        fs::create_dir(&target).unwrap();
+        let mut directories: organize::Directories = HashMap::from([(
+            Vec::new(),
+            organize::PlannedDir {
+                identity: Some((1, 1)),
+                semantics: DirCaseSemantics::CaseSensitive,
+            },
+        )]);
+        let mut claimed = HashSet::new();
+        let (k1, a1) =
+            organize::plan_destination(&target, &target.join("Sub/a.txt"), &mut directories)
+                .unwrap();
+        let (k2, a2) =
+            organize::plan_destination(&target, &target.join("sub/b.txt"), &mut directories)
+                .unwrap();
+        let (k3, a3) =
+            organize::plan_destination(&target, &target.join("Sub/A.txt"), &mut directories)
+                .unwrap();
+        assert!(a1 && claimed.insert(k1));
+        assert!(a2 && claimed.insert(k2));
+        assert!(a3 && claimed.insert(k3));
+        assert_eq!(
+            directories.len(),
+            3,
+            "case-sensitive target root must keep Sub and sub as distinct directory entries"
+        );
     }
 }
