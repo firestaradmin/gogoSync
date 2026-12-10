@@ -98,6 +98,25 @@ export function gitChangesCommitState(status, stagedCount) {
   };
 }
 
+export function resolveEditCandidateIdentity(overview, source, remoteName) {
+  if (!overview?.branch) return null;
+  if (source === "custom") {
+    return overview.remotes?.find(item => item.name === remoteName)?.identity ?? null;
+  }
+  return overview.upstream?.identity ?? null;
+}
+
+export function sameCommitExpectation(a, b, sync) {
+  if ((a?.branch ?? "") !== (b?.branch ?? "")) return false;
+  if ((a?.head ?? null) !== (b?.head ?? null)) return false;
+  if (!sync) return true;
+  if ((a?.target?.remote ?? null) !== (b?.target?.remote ?? null)) return false;
+  if ((a?.target?.branch ?? null) !== (b?.target?.branch ?? null)) return false;
+  if ((a?.targetIdentity?.fingerprint ?? null) !== (b?.targetIdentity?.fingerprint ?? null)) return false;
+  if ((a?.targetIdentity?.fetchUrl ?? null) !== (b?.targetIdentity?.fetchUrl ?? null)) return false;
+  return true;
+}
+
 export function createChangesStatusController({
   initialStatus,
   stagedCount,
@@ -108,6 +127,29 @@ export function createChangesStatusController({
   let currentStatus = initialStatus;
   let activeModal = null;
 
+  function modalStateFor(modal, nextStatus, pageState) {
+    const openedStatus = modal.openedStatus;
+    const openedState = gitChangesCommitState(openedStatus, stagedCount);
+    const same = sameCommitExpectation(openedStatus, nextStatus, modal.sync);
+    if (!same) {
+      return {
+        drifted: true,
+        saveDisabled: true,
+        scopeText: modal.sync ? openedState.commitSyncScope : openedState.commitScope,
+        noticeText: modal.sync
+          ? `当前分支或同步目标已变为 ${gitTarget(nextStatus)} · ${nextStatus?.targetIdentity?.fetchUrl ?? "未设置地址"}，请关闭并重新打开确认框核对后再提交。`
+          : "当前分支或 HEAD 已改变，请关闭并重新打开确认框核对改动后再提交。",
+      };
+    }
+    const saveDisabled = modal.sync ? pageState.commitSyncDisabled : pageState.commitDisabled;
+    return {
+      drifted: false,
+      saveDisabled,
+      scopeText: modal.sync ? pageState.commitSyncScope : pageState.commitScope,
+      noticeText: modal.sync && pageState.targetBlocked ? pageState.notice : "",
+    };
+  }
+
   function apply(nextStatus) {
     currentStatus = nextStatus;
     const state = gitChangesCommitState(currentStatus, stagedCount);
@@ -117,7 +159,7 @@ export function createChangesStatusController({
       if (activeModal.isConnected && !activeModal.isConnected()) {
         activeModal = null;
       } else {
-        onModalUpdate?.(activeModal, state, currentStatus);
+        onModalUpdate?.(activeModal, modalStateFor(activeModal, currentStatus, state), state, currentStatus);
       }
     }
     return state;
@@ -128,10 +170,27 @@ export function createChangesStatusController({
     getState: () => gitChangesCommitState(currentStatus, stagedCount),
     apply,
     openModal(modal) {
+      modal.openedStatus = currentStatus;
       activeModal = modal;
       const state = gitChangesCommitState(currentStatus, stagedCount);
-      onModalUpdate?.(activeModal, state, currentStatus);
+      onModalUpdate?.(activeModal, modalStateFor(activeModal, currentStatus, state), state, currentStatus);
       return currentStatus;
+    },
+    getModalSubmission(modal) {
+      if (!modal?.openedStatus) return null;
+      const state = gitChangesCommitState(currentStatus, stagedCount);
+      const modalState = modalStateFor(modal, currentStatus, state);
+      if (modalState.saveDisabled || modalState.drifted) return null;
+      const snapshot = modal.openedStatus;
+      return {
+        expectedBranch: snapshot.branch,
+        expectedHead: snapshot.head,
+        expected: {
+          branch: snapshot.branch,
+          target: snapshot.target,
+          targetIdentity: snapshot.targetIdentity,
+        },
+      };
     },
     closeModal(modal) {
       if (!modal || activeModal === modal) activeModal = null;

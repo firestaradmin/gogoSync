@@ -7,6 +7,7 @@ import {
   gitChangesCommitState,
   gitNeedsAction,
   gitOutcome,
+  resolveEditCandidateIdentity,
 } from './git-status.js';
 
 test('clone and add-remote payload builders preserve exact remote URL bytes', () => {
@@ -68,27 +69,45 @@ test('confirmTarget state requires user attention and deduplicates identical det
   assert.equal(outcome.action, status.message);
 });
 
-test('changes view controller updates commit-and-sync permissions and confirmation text across invalidate and recover without losing commit message', () => {
-  const validStatus = {
+test('edit candidate identity resolves selected remote or upstream snapshot', () => {
+  const remoteId = { fetchUrl: 'https://example.invalid/custom.git', fingerprint: 'a'.repeat(64) };
+  const upstreamId = { fetchUrl: 'https://example.invalid/upstream.git', fingerprint: 'b'.repeat(64) };
+  const overview = {
+    branch: 'topic',
+    remotes: [
+      { name: 'origin', url: upstreamId.fetchUrl, identity: upstreamId },
+      { name: 'backup', url: remoteId.fetchUrl, identity: remoteId },
+      { name: 'ambiguous', url: '[无法安全显示的 Git 地址]', identity: null },
+    ],
+    upstream: { target: { remote: 'origin', branch: 'release' }, identity: upstreamId, error: null },
+  };
+  assert.deepEqual(resolveEditCandidateIdentity(overview, 'custom', 'backup'), remoteId);
+  assert.equal(resolveEditCandidateIdentity(overview, 'custom', 'ambiguous'), null);
+  assert.deepEqual(resolveEditCandidateIdentity(overview, 'upstream', ''), upstreamId);
+  assert.equal(resolveEditCandidateIdentity({ ...overview, branch: '' }, 'upstream', ''), null);
+});
+
+test('changes view controller keeps open commit modal scope, enabled state, and expected snapshot strictly aligned across drift and same-target recovery', () => {
+  const validStatusA = {
     phase: 'dirty',
     branch: 'topic',
     head: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
     target: { remote: 'origin', branch: 'release' },
     targetIdentity: {
-      fetchUrl: 'https://example.invalid/repo.git',
+      fetchUrl: 'https://example.invalid/repo-a.git',
       fingerprint: '1'.repeat(64),
     },
     remoteError: null,
   };
   const brokenStatus = {
-    ...validStatus,
+    ...validStatusA,
     targetIdentity: null,
     remoteError: 'Git 地址必须恰有一条可安全解释的记录',
   };
-  const recoveredStatus = {
-    ...validStatus,
+  const differentStatusB = {
+    ...validStatusA,
     targetIdentity: {
-      fetchUrl: 'https://example.invalid/recovered.git',
+      fetchUrl: 'https://example.invalid/repo-b.git',
       fingerprint: '2'.repeat(64),
     },
     remoteError: null,
@@ -96,16 +115,18 @@ test('changes view controller updates commit-and-sync permissions and confirmati
 
   let buttonState = null;
   let noticeText = '';
+  let lastModalState = null;
   const controller = createChangesStatusController({
-    initialStatus: validStatus,
+    initialStatus: validStatusA,
     stagedCount: 2,
     onButtons(state) { buttonState = state; },
     onNotice(text) { noticeText = text; },
-    onModalUpdate(modal, state) {
-      modal.scopeEl.textContent = modal.sync ? state.commitSyncScope : state.commitScope;
-      modal.saveEl.disabled = modal.sync ? state.commitSyncDisabled : state.commitDisabled;
-      if (modal.sync && state.targetBlocked && state.notice) {
-        modal.statusEl.textContent = state.notice;
+    onModalUpdate(modal, modalState) {
+      lastModalState = modalState;
+      modal.scopeEl.textContent = modalState.scopeText;
+      modal.saveEl.disabled = modalState.saveDisabled;
+      if (modalState.noticeText) {
+        modal.statusEl.textContent = modalState.noticeText;
         modal.showingNotice = true;
       } else if (modal.showingNotice) {
         modal.statusEl.textContent = '';
@@ -114,13 +135,13 @@ test('changes view controller updates commit-and-sync permissions and confirmati
     },
   });
 
-  // Initial valid state: both buttons enabled, no notice.
-  controller.apply(validStatus);
+  // Initial valid state A: both buttons enabled, no notice.
+  controller.apply(validStatusA);
   assert.equal(buttonState.commitDisabled, false);
   assert.equal(buttonState.commitSyncDisabled, false);
   assert.equal(noticeText, '');
 
-  // Open commit-and-sync modal and start typing a commit message.
+  // Open commit-and-sync modal for target A and start typing a commit message.
   const modal = {
     sync: true,
     scopeEl: { textContent: '' },
@@ -130,10 +151,13 @@ test('changes view controller updates commit-and-sync permissions and confirmati
     isConnected: () => true,
     showingNotice: false,
   };
-  const opened = controller.openModal(modal);
-  assert.equal(opened.targetIdentity.fetchUrl, 'https://example.invalid/repo.git');
+  controller.openModal(modal);
   assert.equal(modal.saveEl.disabled, false);
-  assert.match(modal.scopeEl.textContent, /origin\/release · https:\/\/example\.invalid\/repo\.git/);
+  assert.match(modal.scopeEl.textContent, /origin\/release · https:\/\/example\.invalid\/repo-a\.git/);
+  assert.equal(
+    controller.getModalSubmission(modal)?.expected.targetIdentity.fingerprint,
+    validStatusA.targetIdentity.fingerprint,
+  );
 
   // Direction 1: background refresh observes target identity failure.
   controller.apply(brokenStatus);
@@ -141,23 +165,47 @@ test('changes view controller updates commit-and-sync permissions and confirmati
   assert.equal(buttonState.commitSyncDisabled, true);
   assert.equal(noticeText, brokenStatus.remoteError);
   assert.equal(modal.saveEl.disabled, true);
-  assert.match(modal.scopeEl.textContent, /未设置地址/);
-  assert.equal(modal.statusEl.textContent, brokenStatus.remoteError);
+  assert.equal(controller.getModalSubmission(modal), null);
   assert.equal(modal.messageEl.value, 'draft commit message');
 
-  // Direction 2: background refresh observes target identity recovery in the same view.
-  controller.apply(recoveredStatus);
-  assert.equal(buttonState.commitDisabled, false);
+  // Drift case: background refresh recovers to a DIFFERENT target B while the A modal is still open.
+  // The page toolbar re-enables for reopening, but the open modal MUST stay disabled and refuse
+  // to send stale snapshot A while keeping the user's draft commit message intact.
+  controller.apply(differentStatusB);
   assert.equal(buttonState.commitSyncDisabled, false);
   assert.equal(noticeText, '');
-  assert.equal(modal.saveEl.disabled, false);
-  assert.match(modal.scopeEl.textContent, /origin\/release · https:\/\/example\.invalid\/recovered\.git/);
-  assert.equal(modal.statusEl.textContent, '');
+  assert.equal(lastModalState.drifted, true);
+  assert.equal(modal.saveEl.disabled, true);
+  assert.equal(controller.getModalSubmission(modal), null);
+  assert.match(modal.scopeEl.textContent, /repo-a\.git/);
+  assert.match(modal.statusEl.textContent, /repo-b\.git/);
   assert.equal(modal.messageEl.value, 'draft commit message');
 
-  // Reopening the modal after background recovery receives the latest recovered status.
+  // Reopening the modal binds target B cleanly.
   controller.closeModal(modal);
-  const reopened = controller.openModal(modal);
-  assert.equal(reopened.targetIdentity.fetchUrl, 'https://example.invalid/recovered.git');
-  assert.equal(gitChangesCommitState(reopened, 2).commitSyncDisabled, false);
+  controller.openModal(modal);
+  assert.equal(lastModalState.drifted, false);
+  assert.equal(modal.saveEl.disabled, false);
+  assert.match(modal.scopeEl.textContent, /origin\/release · https:\/\/example\.invalid\/repo-b\.git/);
+  assert.equal(
+    controller.getModalSubmission(modal)?.expected.targetIdentity.fingerprint,
+    differentStatusB.targetIdentity.fingerprint,
+  );
+
+  // Direction 2 (same-target recovery): target B fails, then recovers to the SAME identity B.
+  controller.apply(brokenStatus);
+  assert.equal(modal.saveEl.disabled, true);
+  assert.equal(controller.getModalSubmission(modal), null);
+  assert.equal(modal.messageEl.value, 'draft commit message');
+
+  controller.apply(differentStatusB);
+  assert.equal(lastModalState.drifted, false);
+  assert.equal(modal.saveEl.disabled, false);
+  assert.match(modal.scopeEl.textContent, /origin\/release · https:\/\/example\.invalid\/repo-b\.git/);
+  assert.equal(modal.statusEl.textContent, '');
+  assert.equal(modal.messageEl.value, 'draft commit message');
+  const submission = controller.getModalSubmission(modal);
+  assert.equal(submission?.expected.targetIdentity.fetchUrl, 'https://example.invalid/repo-b.git');
+  assert.equal(submission?.expected.targetIdentity.fingerprint, differentStatusB.targetIdentity.fingerprint);
+  assert.equal(gitChangesCommitState(differentStatusB, 2).commitSyncDisabled, false);
 });

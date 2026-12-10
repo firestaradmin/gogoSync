@@ -138,9 +138,13 @@ try {
   fs.writeFileSync(path.join(a.local, '.git/hooks/pre-push'), `#!/bin/sh\ntouch '${quote(entered)}'\nwhile [ ! -f '${quote(release)}' ]; do sleep 1; done\n`);
   const blockedHead = commit(a.local, 'blocked.txt'), freeHead = commit(b.local, 'free.txt');
   await main.invoke('set_git_project_pinned', { id: pa.id, pinned: true });
-  for (const project of [pa, pb]) await main.invoke('edit_git_project', { id: project.id, edit: {
-    name: project.name, branch: 'topic', target: null, autoSync: true, scheduledBranch: 'topic', syncMinutes: 1, autoRefresh: false, refreshMinutes: 1,
-  } });
+  for (const project of [pa, pb]) {
+    const ov = await main.invoke('read_git_project', { id: project.id, request: { kind: 'overview' } });
+    await main.invoke('edit_git_project', { id: project.id, edit: {
+      name: project.name, branch: 'topic', target: null, expectedIdentity: ov.upstream?.identity ?? ov.status.targetIdentity,
+      autoSync: true, scheduledBranch: 'topic', syncMinutes: 1, autoRefresh: false, refreshMinutes: 1,
+    } });
+  }
   await main.invoke('hide_main_window');
   await waitFor(() => fs.existsSync(entered), 'first scheduler project enters blocking pre-push hook');
   await waitFor(() => git(b.remote, 'rev-parse', 'release') === freeHead, 'second project synchronizes while first hook still waiting');

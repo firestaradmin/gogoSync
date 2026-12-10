@@ -15,6 +15,7 @@ import {
   gitResultText,
   gitTarget,
   gitWorking,
+  resolveEditCandidateIdentity,
 } from "./git-status.js";
 
 const core = () => window.__TAURI__?.core;
@@ -338,6 +339,7 @@ export function renderEdit() {
           <label>远端<ui-select data-remote aria-label="远端"></ui-select></label>
           <label>远端分支<ui-input data-branch aria-label="远端分支" placeholder="例如 main 或 release/stable"></ui-input></label>
         </div>
+        <p class="git-path" data-candidate-url></p>
       </div>
     </ui-panel>
     <ui-panel heading="自动任务">
@@ -390,6 +392,7 @@ export function bindEdit({ repo, from = "git-projects", returnTo = "list" }) {
       name: get("name").value.trim(),
       branch: overview?.branch ?? "",
       target: source.value === "custom" ? { remote: remote.value, branch: branch.value.trim() } : null,
+      expectedIdentity: resolveEditCandidateIdentity(overview, source.value, remote.value),
       autoSync: autoSync.checked,
       scheduledBranch: get("scheduled-branch").value || null,
       syncMinutes: Number(get("sync-min").value),
@@ -400,14 +403,39 @@ export function bindEdit({ repo, from = "git-projects", returnTo = "list" }) {
   function changed() { return overview && !confirmed && JSON.stringify(values()) !== baseline; }
   function state() {
     const selected = values();
-    get("override").hidden = source.value !== "custom";
+    const invalidExplicit = Boolean(overview?.branch && overview.settings.invalidTargets?.includes(overview.branch));
+    const custom = source.value === "custom";
+    const upstream = overview?.upstream ?? null;
+    const candidateEl = get("candidate-url");
+    if (!overview?.branch) {
+      candidateEl.textContent = "";
+    } else if (custom) {
+      candidateEl.textContent = !remote.value
+        ? "请选择远端以核对地址。"
+        : selected.expectedIdentity
+          ? `候选远端地址 · ${selected.expectedIdentity.fetchUrl}`
+          : "所选远端的地址身份无法核验，请在 Git 中修正远端配置。";
+    } else {
+      candidateEl.textContent = !upstream
+        ? "当前分支未配置 Git 上游。"
+        : upstream.identity
+          ? `Git 上游 · ${upstream.target.remote}/${upstream.target.branch} · ${upstream.identity.fetchUrl}`
+          : `Git 上游 · ${upstream.target.remote}/${upstream.target.branch}（${upstream.error || "远端地址身份无法核验"}）`;
+    }
+    const scheduledHere = Boolean(selected.autoSync && (selected.scheduledBranch || overview?.branch) === overview?.branch);
+    const missingConfirmedIdentity = custom
+      ? !selected.expectedIdentity
+      : Boolean(upstream && !upstream.identity && (scheduledHere || invalidExplicit));
+    get("override").hidden = !custom;
     get("sync-min").disabled = !autoSync.checked || saving;
     get("schedule-field").hidden = !autoSync.checked;
     get("scheduled-branch").disabled = !autoSync.checked || saving || get("scheduled-branch").options.length < 2;
     get("refresh-min").disabled = !autoRefresh.checked || saving;
     get("schedule-help").textContent = get("scheduled-branch").value ? "只在定时分支已检出且工作区干净时写入。"
       : "请先检出本地分支。";
-    save.disabled = !overview || saving || !selected.name || Boolean(selected.target && (!selected.target.remote || !selected.target.branch));
+    save.disabled = !overview || saving || !selected.name
+      || Boolean(selected.target && (!selected.target.remote || !selected.target.branch))
+      || missingConfirmedIdentity;
   }
 
   guardNavigation(proceed => {
@@ -916,11 +944,11 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
             noticeEl.textContent = text;
             noticeEl.hidden = !text;
           },
-          onModalUpdate(modal, state) {
-            modal.scopeEl.textContent = modal.sync ? state.commitSyncScope : state.commitScope;
-            modal.saveEl.disabled = modal.sync ? state.commitSyncDisabled : state.commitDisabled;
-            if (modal.sync && state.targetBlocked && state.notice) {
-              modal.statusEl.textContent = state.notice;
+          onModalUpdate(modal, modalState) {
+            modal.scopeEl.textContent = modalState.scopeText;
+            modal.saveEl.disabled = modalState.saveDisabled;
+            if (modalState.noticeText) {
+              modal.statusEl.textContent = modalState.noticeText;
               modal.showingNotice = true;
             } else if (modal.showingNotice) {
               modal.statusEl.textContent = "";
@@ -931,27 +959,25 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
         footer.append(node("span", `已暂存 ${staged.length} · 工作区 ${unstaged.length}`, "git-path"));
         for (const [sync, label, variant] of [[false, "仅提交", "secondary"], [true, "提交并同步", "primary"]]) {
           const actionButton = button(label, () => {
-            let openedStatus = controller.getStatus();
+            let activeModal;
             form(label, label,
               '<p data-scope></p><label>提交说明<ui-textarea data-message aria-label="提交说明"></ui-textarea></label>',
               async dialog => {
                 const message = field(dialog, "message").value.trim();
                 if (!message) throw new Error("请输入提交说明。");
+                const submission = controller.getModalSubmission(activeModal);
+                if (!submission) throw new Error("当前分支或同步目标已改变，请重新打开确认框核对。");
                 await run("正在提交…", () => mutation({
                   kind: "commitReviewed",
                   message,
-                  expectedBranch: openedStatus.branch,
-                  expectedHead: openedStatus.head,
+                  expectedBranch: submission.expectedBranch,
+                  expectedHead: submission.expectedHead,
                   expectedIndex: index,
                   sync,
-                  expected: {
-                    branch: openedStatus.branch,
-                    target: openedStatus.target,
-                    targetIdentity: openedStatus.targetIdentity,
-                  },
+                  expected: submission.expected,
                 }), () => {});
               }, (dialog, modalStatus, footerEl) => {
-                const modal = {
+                activeModal = {
                   sync,
                   scopeEl: field(dialog, "scope"),
                   statusEl: modalStatus,
@@ -959,9 +985,9 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
                   isConnected: () => dialog.isConnected,
                   showingNotice: false,
                 };
-                openedStatus = controller.openModal(modal);
+                controller.openModal(activeModal);
                 return {
-                  close: () => controller.closeModal(modal),
+                  close: () => controller.closeModal(activeModal),
                   refresh: () => {
                     if (dialog.isConnected) controller.apply(controller.getStatus());
                   },

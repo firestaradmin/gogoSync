@@ -19,14 +19,14 @@ pub(super) struct Target {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct TargetIdentity {
-    fetch_url: String,
+pub(super) struct TargetIdentity {
+    pub(super) fetch_url: String,
     fingerprint: String,
 }
 
-fn target_identity(root: &Path, target: &Target) -> Result<TargetIdentity> {
+pub(super) fn remote_identity(root: &Path, remote: &str) -> Result<TargetIdentity> {
     use sha2::{Digest, Sha256};
-    let (fetch, push) = super::remote_addresses(root, &target.remote)?;
+    let (fetch, push) = super::remote_addresses(root, remote)?;
     let mut digest = Sha256::new();
     digest.update(fetch.as_bytes());
     digest.update([0]);
@@ -35,6 +35,10 @@ fn target_identity(root: &Path, target: &Target) -> Result<TargetIdentity> {
         fetch_url: super::clean_remote_url(&fetch),
         fingerprint: format!("{:x}", digest.finalize()),
     })
+}
+
+fn target_identity(root: &Path, target: &Target) -> Result<TargetIdentity> {
+    remote_identity(root, &target.remote)
 }
 
 impl Target {
@@ -332,6 +336,53 @@ enum ResolvedTarget {
     Valid(Target),
 }
 
+fn requires_confirmed_identity(settings: &Settings, branch: &str) -> bool {
+    !branch.is_empty()
+        && (settings.targets.contains_key(branch)
+            || (settings.auto_sync && settings.scheduled_branch.as_deref() == Some(branch)))
+}
+
+fn git_upstream_target(root: &Path, branch: &str) -> Result<Option<Target>> {
+    if branch.is_empty() {
+        return Ok(None);
+    }
+    // Read the branch config even when the tracking ref was pruned or has never been fetched.
+    let config = |key: &str| -> Result<String> {
+        let output = super::run(
+            root,
+            &["config", "--get-all", &format!("branch.{branch}.{key}")],
+            true,
+        )?;
+        Ok(if output.is_empty() {
+            String::new()
+        } else {
+            super::single_record(&output)?.to_owned()
+        })
+    };
+    let Ok(remote) = config("remote") else {
+        return Ok(None);
+    };
+    if verify_remote(root, &remote).is_err() {
+        return Ok(None);
+    }
+    let Ok(merge) = config("merge") else {
+        return Ok(None);
+    };
+    Ok(merge
+        .strip_prefix("refs/heads/")
+        .filter(|name| {
+            !name.is_empty()
+                && !name.contains('\n')
+                && !remote.is_empty()
+                && remote != "."
+                && !remote.contains('\n')
+        })
+        .map(|name| Target {
+            remote,
+            branch: name.into(),
+        }))
+}
+
 fn resolve_target(root: &Path, branch: &str, settings: &Settings) -> Result<ResolvedTarget> {
     if branch.is_empty() {
         return Ok(ResolvedTarget::None);
@@ -353,43 +404,8 @@ fn resolve_target(root: &Path, branch: &str, settings: &Settings) -> Result<Reso
         }
         return Ok(ResolvedTarget::Valid(target.clone()));
     }
-    // Read the branch config even when the tracking ref was pruned or has never been fetched.
-    let config = |key: &str| -> Result<String> {
-        let output = super::run(
-            root,
-            &["config", "--get-all", &format!("branch.{branch}.{key}")],
-            true,
-        )?;
-        Ok(if output.is_empty() {
-            String::new()
-        } else {
-            super::single_record(&output)?.to_owned()
-        })
-    };
-    let Ok(remote) = config("remote") else {
-        return Ok(ResolvedTarget::None);
-    };
-    if verify_remote(root, &remote).is_err() {
-        return Ok(ResolvedTarget::None);
-    }
-    let Ok(merge) = config("merge") else {
-        return Ok(ResolvedTarget::None);
-    };
-    Ok(merge
-        .strip_prefix("refs/heads/")
-        .filter(|name| {
-            !name.is_empty()
-                && !name.contains('\n')
-                && !remote.is_empty()
-                && remote != "."
-                && !remote.contains('\n')
-        })
-        .map_or(ResolvedTarget::None, |name| {
-            ResolvedTarget::Valid(Target {
-                remote,
-                branch: name.into(),
-            })
-        }))
+    Ok(git_upstream_target(root, branch)?
+        .map_or(ResolvedTarget::None, ResolvedTarget::Valid))
 }
 
 fn configured_target(root: &Path, branch: &str, settings: &Settings) -> Result<Option<Target>> {
@@ -442,15 +458,25 @@ pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
         ResolvedTarget::Valid(target) => {
             match target_identity(root, &target) {
                 Ok(identity) => {
-                    if settings
-                        .confirmed_identities
-                        .get(&status.branch)
-                        .is_some_and(|expected| expected != &identity.fingerprint)
-                    {
-                        let reason =
-                            "同步目标的远端地址已变化，请在编辑项目中重新确认。".to_owned();
-                        status.remote_error = Some(reason.clone());
-                        confirmation_message = Some(reason);
+                    if requires_confirmed_identity(settings, &status.branch) {
+                        match settings.confirmed_identities.get(&status.branch) {
+                            Some(expected) if expected == &identity.fingerprint => {
+                                status.target_identity = Some(identity);
+                            }
+                            Some(_) => {
+                                let reason =
+                                    "同步目标的远端地址已变化，请在编辑项目中重新确认。".to_owned();
+                                status.remote_error = Some(reason.clone());
+                                confirmation_message = Some(reason);
+                            }
+                            None => {
+                                let reason =
+                                    "同步目标尚未确认远端地址身份，请在编辑项目中确认后再执行同步。"
+                                        .to_owned();
+                                status.remote_error = Some(reason.clone());
+                                confirmation_message = Some(reason);
+                            }
+                        }
                     } else {
                         status.target_identity = Some(identity);
                     }
@@ -591,11 +617,13 @@ pub(super) fn history_target(
     let Ok(identity) = target_identity(root, &target) else {
         return Ok(None);
     };
-    if state
-        .settings
-        .confirmed_identities
-        .get(&branch)
-        .is_some_and(|expected| expected != &identity.fingerprint)
+    if requires_confirmed_identity(&state.settings, &branch)
+        && state
+            .settings
+            .confirmed_identities
+            .get(&branch)
+            .map(String::as_str)
+            != Some(identity.fingerprint.as_str())
     {
         return Ok(None);
     }
@@ -902,7 +930,16 @@ fn due(last: Option<u64>, minutes: u32, time: u64) -> bool {
     last.is_none_or(|last| time.saturating_sub(last) >= u64::from(minutes) * 60)
 }
 
-fn persist_invalidated_target(
+pub(super) fn needs_invalidation_persist(root: &Path, settings: &Settings) -> Result<bool> {
+    let branch = current_branch(root)?;
+    Ok(settings.targets.contains_key(&branch)
+        && matches!(
+            resolve_target(root, &branch, settings)?,
+            ResolvedTarget::NeedsReconfigure(_)
+        ))
+}
+
+pub(super) fn persist_invalidated_target(
     db: &Connection,
     id: &str,
     root: &Path,
@@ -934,9 +971,16 @@ fn scheduled_sync(root: &Path, settings: &Settings, mode: Mode) -> Result<Status
         return Ok(check(root, settings));
     }
     let local = local_status(root, settings)?;
+    let confirmed_fp = settings.confirmed_identities.get(&branch).map(String::as_str);
     if local.target.is_none()
         || local.target_identity.is_none()
         || local.needs_target_confirmation()
+        || confirmed_fp.is_none()
+        || confirmed_fp
+            != local
+                .target_identity
+                .as_ref()
+                .map(|identity| identity.fingerprint.as_str())
     {
         return Ok(check(root, settings));
     }
@@ -1071,11 +1115,26 @@ pub struct Edit {
     name: String,
     branch: String,
     target: Option<Target>,
+    #[serde(default)]
+    expected_identity: Option<TargetIdentity>,
     auto_sync: bool,
     scheduled_branch: Option<String>,
     sync_minutes: u32,
     auto_refresh: bool,
     refresh_minutes: u32,
+}
+
+fn verify_expected_identity(
+    expected: Option<&TargetIdentity>,
+    actual: &TargetIdentity,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        bail!("请重新打开编辑项目核对远端地址后再保存。");
+    };
+    if expected != actual {
+        bail!("远端地址已改变，请重新打开编辑项目核对后再保存。");
+    }
+    Ok(())
 }
 
 fn apply_edit(root: &Path, db: &mut Connection, id: &str, edit: Edit) -> Result<()> {
@@ -1091,21 +1150,7 @@ fn apply_edit(root: &Path, db: &mut Connection, id: &str, edit: Edit) -> Result<
     }
     let tx = db.transaction()?;
     let mut state = read_state(&tx, id)?;
-    let has_explicit = edit.target.is_some();
-    if let Some(target) = edit.target {
-        if edit.branch.is_empty() {
-            bail!("请先检出本地分支。");
-        }
-        verify_remote(root, &target.remote)?;
-        git(root, &["check-ref-format", &target.reference()]).context("请输入有效的远端分支名称")?;
-        state.settings.targets.insert(edit.branch.clone(), target);
-        state.settings.invalid_targets.remove(&edit.branch);
-    } else {
-        state.settings.targets.remove(&edit.branch);
-        state.settings.invalid_targets.remove(&edit.branch);
-    }
-    state.settings.auto_sync = edit.auto_sync;
-    if edit.auto_sync {
+    let next_scheduled_branch = if edit.auto_sync {
         let branch = edit
             .scheduled_branch
             .or_else(|| state.settings.scheduled_branch.clone())
@@ -1115,29 +1160,72 @@ fn apply_edit(root: &Path, db: &mut Connection, id: &str, edit: Edit) -> Result<
         {
             bail!("请先检出要定时同步的本地分支。");
         }
-        state.settings.scheduled_branch = Some(branch);
-    }
-    state.settings.sync_minutes = edit.sync_minutes;
-    state.settings.auto_refresh = edit.auto_refresh;
-    state.settings.refresh_minutes = edit.refresh_minutes;
-    if !edit.branch.is_empty() {
-        state.settings.confirmed_identities.remove(&edit.branch);
-        let bind_identity = has_explicit
-            || (state.settings.auto_sync
-                && state.settings.scheduled_branch.as_deref() == Some(edit.branch.as_str()));
-        if bind_identity {
-            if let ResolvedTarget::Valid(target) =
-                resolve_target(root, &edit.branch, &state.settings)?
-            {
-                if let Ok(identity) = target_identity(root, &target) {
+        Some(branch)
+    } else {
+        state.settings.scheduled_branch.clone()
+    };
+
+    if let Some(target) = edit.target {
+        if edit.branch.is_empty() {
+            bail!("请先检出本地分支。");
+        }
+        verify_remote(root, &target.remote)?;
+        git(root, &["check-ref-format", &target.reference()]).context("请输入有效的远端分支名称")?;
+        let actual = target_identity(root, &target)
+            .context("所选远端的地址身份无法核验，请在 Git 中修正远端配置后重试。")?;
+        verify_expected_identity(edit.expected_identity.as_ref(), &actual)?;
+        state.settings.targets.insert(edit.branch.clone(), target);
+        state.settings.invalid_targets.remove(&edit.branch);
+        state
+            .settings
+            .confirmed_identities
+            .insert(edit.branch.clone(), actual.fingerprint);
+    } else if !edit.branch.is_empty() {
+        let scheduled_here =
+            edit.auto_sync && next_scheduled_branch.as_deref() == Some(edit.branch.as_str());
+        let must_confirm = scheduled_here || state.settings.invalid_targets.contains(&edit.branch);
+        if let Some(upstream_target) = git_upstream_target(root, &edit.branch)? {
+            if must_confirm {
+                let actual = target_identity(root, &upstream_target)
+                    .context("当前分支上游远端的地址身份无法核验，请在 Git 中修正后再保存。")?;
+                verify_expected_identity(edit.expected_identity.as_ref(), &actual)?;
+                state.settings.targets.remove(&edit.branch);
+                state.settings.invalid_targets.remove(&edit.branch);
+                if scheduled_here {
                     state
                         .settings
                         .confirmed_identities
-                        .insert(edit.branch.clone(), identity.fingerprint);
+                        .insert(edit.branch.clone(), actual.fingerprint);
+                } else {
+                    state.settings.confirmed_identities.remove(&edit.branch);
                 }
+            } else {
+                if let Some(expected) = edit.expected_identity.as_ref() {
+                    let actual = target_identity(root, &upstream_target)
+                        .context("当前分支上游远端的地址身份无法核验，请重新打开编辑项目核对。")?;
+                    if expected != &actual {
+                        bail!("远端地址已改变，请重新打开编辑项目核对后再保存。");
+                    }
+                }
+                state.settings.targets.remove(&edit.branch);
+                state.settings.invalid_targets.remove(&edit.branch);
+                state.settings.confirmed_identities.remove(&edit.branch);
             }
+        } else {
+            if edit.expected_identity.is_some() {
+                bail!("远端地址已改变，请重新打开编辑项目核对后再保存。");
+            }
+            state.settings.targets.remove(&edit.branch);
+            state.settings.invalid_targets.remove(&edit.branch);
+            state.settings.confirmed_identities.remove(&edit.branch);
         }
     }
+
+    state.settings.auto_sync = edit.auto_sync;
+    state.settings.scheduled_branch = next_scheduled_branch;
+    state.settings.sync_minutes = edit.sync_minutes;
+    state.settings.auto_refresh = edit.auto_refresh;
+    state.settings.refresh_minutes = edit.refresh_minutes;
     let status = local_status(root, &state.settings)?;
     tx.execute("UPDATE repositories SET name=?2 WHERE id=?1", params![id, name])?;
     tx.execute(
@@ -1261,9 +1349,23 @@ pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::
     }) {
         local = saved.clone();
     }
+    let upstream = git_upstream_target(root, &local.branch)?.map(|target| {
+        match target_identity(root, &target) {
+            Ok(identity) => serde_json::json!({
+                "target": target,
+                "identity": identity,
+                "error": serde_json::Value::Null,
+            }),
+            Err(error) => serde_json::json!({
+                "target": target,
+                "identity": serde_json::Value::Null,
+                "error": format!("{error:#}"),
+            }),
+        }
+    });
     Ok(serde_json::json!({
         "branch": local.branch, "branches": super::branches(root)?, "remotes": remotes(root)?,
-        "status": local, "settings": state.settings,
+        "upstream": upstream, "status": local, "settings": state.settings,
     }))
 }
 

@@ -46,9 +46,11 @@ struct Branch {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Remote {
     name: String,
     url: String,
+    identity: Option<sync_state::TargetIdentity>,
 }
 
 #[derive(Serialize)]
@@ -440,7 +442,7 @@ fn valid_scp_host(host: &str, allow_reserved_scheme: bool) -> bool {
 }
 
 fn parse_remote_address(url: &str) -> Option<ParsedRemote> {
-    if url.trim().is_empty() || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if url.trim().is_empty() || url.chars().any(char::is_control) {
         return None;
     }
     if Path::new(url).is_absolute() {
@@ -512,7 +514,7 @@ fn parse_remote_address(url: &str) -> Option<ParsedRemote> {
 }
 
 fn remote_url(value: &str) -> Result<&str> {
-    if value.trim().is_empty() || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
         bail!("请输入有效的 Git 远端地址");
     }
     match parse_remote_address(value) {
@@ -611,13 +613,15 @@ fn remotes(root: &Path) -> Result<Vec<Remote>> {
         .lines()
         .filter(|name| safe_remote_name(name))
         .map(|name| {
-            let url = git(root, &["remote", "get-url", "--all", "--", name])
-                .ok()
-                .and_then(|output| single_record(&output).ok().map(clean_remote_url))
+            let identity = sync_state::remote_identity(root, name).ok();
+            let url = identity
+                .as_ref()
+                .map(|value| value.fetch_url.clone())
                 .unwrap_or_else(|| "[无法安全显示的 Git 地址]".into());
             Ok(Remote {
                 name: name.into(),
                 url,
+                identity,
             })
         })
         .collect()
@@ -763,8 +767,16 @@ pub async fn read_git_project(
     request: Read,
 ) -> Result<serde_json::Value, String> {
     background(move || {
-        let (repo, root) = checked_root(&app, &id)?;
+        let (mut repo, root) = checked_root(&app, &id)?;
         let root = root.0.as_path();
+        if matches!(request, Read::Overview | Read::Changes)
+            && sync_state::needs_invalidation_persist(root, &repo.state.settings)?
+        {
+            let db = database(&app)?;
+            if sync_state::persist_invalidated_target(&db, &id, root, &mut repo.state.settings)? {
+                sync_state::notify(&app);
+            }
+        }
         Ok(match request {
             Read::Overview => sync_state::overview(root, &repo.state)?,
             Read::History { reference, offset } => {

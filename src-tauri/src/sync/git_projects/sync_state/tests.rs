@@ -328,6 +328,10 @@ fn unsupported_addresses_use_fixed_display_and_shared_input_policy() -> Result<(
         "https://example.invalid/repo.git ",
         " https://example.invalid/repo.git",
         "review-host:team/repo.git\t",
+        "review-host:team/\u{0085}repo.git",
+        "https://example.invalid/repo\u{0085}.git",
+        "repo\u{0085}.git",
+        "review-host:team/\u{009b}repo.git",
         "   ",
     ] {
         assert_eq!(
@@ -519,6 +523,7 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
         local,
         &["remote", "set-url", "backup", repos.remote.to_str().unwrap()],
     )?;
+    let original_identity = remote_identity(local, "backup")?;
     apply_edit(
         local,
         &mut db,
@@ -530,6 +535,7 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
                 remote: "backup".into(),
                 branch: "release".into(),
             }),
+            expected_identity: Some(original_identity),
             auto_sync: true,
             scheduled_branch: Some("topic".into()),
             sync_minutes: 5,
@@ -555,6 +561,7 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
     assert!(!local.join("replacement.txt").exists());
 
     // Step 5: user explicitly confirms replacement endpoint -> scheduled fast-forward now succeeds.
+    let replacement_identity = remote_identity(local, "backup")?;
     apply_edit(
         local,
         &mut db,
@@ -566,6 +573,7 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
                 remote: "backup".into(),
                 branch: "release".into(),
             }),
+            expected_identity: Some(replacement_identity),
             auto_sync: true,
             scheduled_branch: Some("topic".into()),
             sync_minutes: 5,
@@ -580,6 +588,230 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
         fs::read_to_string(local.join("replacement.txt"))?,
         "from-replacement"
     );
+    Ok(())
+}
+
+#[test]
+fn unbound_and_stale_edit_identity_blocks_scheduled_writes_until_confirmed() -> Result<()> {
+    let repos = Repositories::new()?;
+    let local = &repos.local;
+    repos.publish_other("incoming-a.txt")?;
+    let replacement = repos.directory.path().join("replacement-b.git");
+    git(
+        repos.directory.path(),
+        &[
+            "clone",
+            "--bare",
+            "--",
+            repos.remote.to_str().unwrap(),
+            replacement.to_str().unwrap(),
+        ],
+    )?;
+    let replacement_work = repos.directory.path().join("replacement-b-work");
+    git(
+        repos.directory.path(),
+        &[
+            "clone",
+            "--",
+            replacement.to_str().unwrap(),
+            replacement_work.to_str().unwrap(),
+        ],
+    )?;
+    identify(&replacement_work)?;
+    commit_file(&replacement_work, "incoming-b.txt", "from-b")?;
+    git(
+        &replacement_work,
+        &["push", "--", "origin", "refs/heads/release"],
+    )?;
+    let replacement_tip = git(
+        &replacement,
+        &["rev-parse", "--verify", "refs/heads/release"],
+    )?
+    .trim()
+    .to_owned();
+
+    git(
+        local,
+        &["remote", "add", "backup", repos.remote.to_str().unwrap()],
+    )?;
+    let before_local = head(local);
+    let mut db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('git-unbound','Unbound','path','root')",
+        [],
+    )?;
+
+    // (a) Legacy explicit mapping without confirmedIdentities must not execute scheduled writes.
+    let legacy_without_binding = serde_json::json!({
+        "targets": { "topic": { "remote": "backup", "branch": "release" } },
+        "autoSync": true,
+        "scheduledBranch": "topic",
+        "syncMinutes": 5,
+        "autoRefresh": false,
+        "refreshMinutes": 10
+    });
+    db.execute(
+        "INSERT INTO repository_state(id,settings) VALUES('git-unbound',?1)",
+        [legacy_without_binding.to_string()],
+    )?;
+    let unbound_tick =
+        run_repo_operation(local, &db, "git-unbound", Some(Mode::Sync), true, None)?;
+    assert_eq!(unbound_tick.phase, Phase::ConfirmTarget, "{unbound_tick:?}");
+    assert_eq!(head(local), before_local);
+    assert!(!local.join("incoming-a.txt").exists());
+    // Read-only overview exposes candidate identities and commit-only review stays usable.
+    let overview_json = overview(local, &read_state(&db, "git-unbound")?)?;
+    assert_eq!(overview_json["status"]["phase"], "confirmTarget");
+    assert!(overview_json["remotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "backup" && r["identity"]["fingerprint"].is_string()));
+    assert!(overview_json["upstream"]["identity"]["fingerprint"].is_string());
+
+    // (b) Save fails when target remote has multiple fetch URLs, and must NOT clear invalidation
+    // or persist an unbound scheduled setting that later self-recovers.
+    db.execute(
+        "UPDATE repository_state SET settings=?2 WHERE id=?1",
+        params![
+            "git-unbound",
+            serde_json::json!({
+                "targets": {},
+                "invalidTargets": ["topic"],
+                "autoSync": false,
+                "scheduledBranch": "topic",
+                "syncMinutes": 5,
+                "autoRefresh": false,
+                "refreshMinutes": 10
+            })
+            .to_string()
+        ],
+    )?;
+    let snapshot_before_multi = remote_identity(local, "backup")?;
+    git(
+        local,
+        &[
+            "config",
+            "--add",
+            "remote.backup.url",
+            replacement.to_str().unwrap(),
+        ],
+    )?;
+    let failed_save = apply_edit(
+        local,
+        &mut db,
+        "git-unbound",
+        Edit {
+            name: "Unbound".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(snapshot_before_multi.clone()),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        failed_save.to_string().contains("地址身份无法核验"),
+        "{failed_save:#}"
+    );
+    let after_failed = read_state(&db, "git-unbound")?;
+    assert!(after_failed.settings.invalid_targets.contains("topic"));
+    assert!(!after_failed.settings.auto_sync);
+    assert!(after_failed.settings.confirmed_identities.is_empty());
+    // Restoring a single URL must not let scheduled sync self-recover.
+    git(
+        local,
+        &[
+            "config",
+            "--replace-all",
+            "remote.backup.url",
+            repos.remote.to_str().unwrap(),
+        ],
+    )?;
+    let still_blocked =
+        run_repo_operation(local, &db, "git-unbound", Some(Mode::Sync), true, None)?;
+    assert_eq!(
+        still_blocked.phase,
+        Phase::ConfirmTarget,
+        "{still_blocked:?}"
+    );
+    assert_eq!(head(local), before_local);
+
+    // (c) Edit page snapshots backup -> repos.remote, then remote swaps in-place to replacement.git;
+    // saving with the stale snapshot must be rejected and preserve invalidTargets.
+    let stale_snapshot = remote_identity(local, "backup")?;
+    git(
+        local,
+        &["remote", "set-url", "backup", replacement.to_str().unwrap()],
+    )?;
+    let stale_err = apply_edit(
+        local,
+        &mut db,
+        "git-unbound",
+        Edit {
+            name: "Unbound".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(stale_snapshot),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("远端地址已改变"),
+        "{stale_err:#}"
+    );
+    let after_stale = read_state(&db, "git-unbound")?;
+    assert!(after_stale.settings.invalid_targets.contains("topic"));
+    assert_eq!(head(local), before_local);
+
+    // (d) Saving with the fresh matching candidate identity clears invalidTargets, binds
+    // confirmedIdentities, and restores scheduled fast-forward sync.
+    let fresh_snapshot = remote_identity(local, "backup")?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-unbound",
+        Edit {
+            name: "Unbound".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(fresh_snapshot.clone()),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )?;
+    let confirmed = read_state(&db, "git-unbound")?;
+    assert!(!confirmed.settings.invalid_targets.contains("topic"));
+    assert_eq!(
+        confirmed.settings.confirmed_identities.get("topic"),
+        Some(&fresh_snapshot.fingerprint)
+    );
+    let synced = run_repo_operation(local, &db, "git-unbound", Some(Mode::Sync), true, None)?;
+    assert_eq!(synced.phase, Phase::Equal, "{synced:?}");
+    assert_eq!(head(local).as_deref(), Some(replacement_tip.as_str()));
+    assert_eq!(fs::read_to_string(local.join("incoming-b.txt"))?, "from-b");
     Ok(())
 }
 
