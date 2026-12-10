@@ -702,6 +702,49 @@ export function sameCommitExpectation(a, b, sync) {
   return true;
 }
 
+const REMOTE_CHECK_PHASES = new Set(["equal", "ahead", "behind", "diverged", "missingBranch", "failed"]);
+
+/**
+ * 将 Read::Changes 返回的 local_status 合并进总览 status：
+ * Rust 的 local_status 不访问远端，ahead/behind/remoteHead/checkedAt/verifiedAt 恒为 null，
+ * 且无本地改动时 phase 停留在 "unchecked"。
+ * 当分支、HEAD、目标、目标身份及远端错误一致时，保留原 overview.status 的远端检查快照字段；
+ * 一旦分支、HEAD、目标或目标身份实际变化，则不沿用旧远端字段。
+ */
+export function mergeLocalStatusIntoOverview(prevStatus, nextStatus) {
+  if (!nextStatus) return prevStatus ?? null;
+  if (!prevStatus) return nextStatus;
+  if (!sameCommitExpectation(prevStatus, nextStatus, true)) return nextStatus;
+  if ((prevStatus.remoteError ?? null) !== (nextStatus.remoteError ?? null)) return nextStatus;
+
+  const merged = {
+    ...nextStatus,
+    ahead: nextStatus.ahead ?? prevStatus.ahead ?? null,
+    behind: nextStatus.behind ?? prevStatus.behind ?? null,
+    remoteHead: nextStatus.remoteHead ?? prevStatus.remoteHead ?? null,
+    checkedAt: nextStatus.checkedAt ?? prevStatus.checkedAt ?? null,
+    verifiedAt: nextStatus.verifiedAt ?? prevStatus.verifiedAt ?? null,
+  };
+
+  if (nextStatus.checkedAt == null && nextStatus.phase === "unchecked" && (nextStatus.changed ?? 0) === 0 && !nextStatus.remoteError) {
+    if (REMOTE_CHECK_PHASES.has(prevStatus.phase)) {
+      merged.phase = prevStatus.phase;
+      if (merged.message == null && prevStatus.message != null) {
+        merged.message = prevStatus.message;
+      }
+    } else if (prevStatus.phase === "dirty" && merged.checkedAt != null && merged.ahead != null && merged.behind != null) {
+      merged.phase = merged.ahead > 0 && merged.behind > 0
+        ? "diverged"
+        : merged.ahead > 0
+          ? "ahead"
+          : merged.behind > 0
+            ? "behind"
+            : "equal";
+    }
+  }
+  return merged;
+}
+
 /**
  * 内联提交区状态与安全快照控制器（完整保留 f7e818f 的快照核对、漂移禁用与草稿保留约束）。
  * - 固定记录用户核对时看到的 reviewedStatus 与 reviewedIndex；

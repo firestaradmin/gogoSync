@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   createInlineCommitController,
   filterHomeProjects,
@@ -11,6 +12,7 @@ import {
   gitPhasePresentation,
   gitTrayRowPresentation,
   groupAndSortGitTrayRepos,
+  mergeLocalStatusIntoOverview,
   needsTargetConfirmOnSave,
   orderChangeEntries,
   renderWorkspaceScheduleLine,
@@ -18,6 +20,7 @@ import {
 } from "./git-status.js";
 import { buildGitGuidanceBody } from "./git-sync-overview.js";
 import { computeUnpushedHashes } from "../components/commit-graph-layout.js";
+import { createCommitGraph } from "../components/commit-graph.js";
 import { parseUnifiedDiff } from "./git-diff-view.js";
 
 test("gitPhasePresentation maps all phases to tones, copy, non-zero badges, and primary actions", () => {
@@ -507,4 +510,203 @@ test("P2-1 & P2-6: grouped entry order matches visual order and tray failure/zer
     gitTrayRowPresentation({ settings: { refreshMinutes: 10 }, status: { phase: "behind", branch: "main", behind: 0 } }).badge.label,
     "有提交可拉取",
   );
+});
+
+test("final review P1-1: mergeLocalStatusIntoOverview preserves remote check fields only when context matches", () => {
+  const idA = { fetchUrl: "https://example.com/a.git", fingerprint: "1".repeat(64) };
+  const idB = { fetchUrl: "https://example.com/b.git", fingerprint: "2".repeat(64) };
+  const prevStatus = {
+    phase: "dirty",
+    branch: "main",
+    head: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+    target: { remote: "origin", branch: "main" },
+    targetIdentity: idA,
+    remoteHead: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+    ahead: 2,
+    behind: 1,
+    changed: 4,
+    staged: 2,
+    checkedAt: 1700000100,
+    verifiedAt: 1700000050,
+    remoteError: null,
+    message: null,
+  };
+  const localFromChanges = {
+    phase: "dirty",
+    branch: "main",
+    head: prevStatus.head,
+    target: { remote: "origin", branch: "main" },
+    targetIdentity: { ...idA },
+    remoteHead: null,
+    ahead: null,
+    behind: null,
+    changed: 4,
+    staged: 3,
+    checkedAt: null,
+    verifiedAt: null,
+    remoteError: null,
+    message: null,
+  };
+
+  // (a) 同 branch/head/target/identity 下，完整保留原远端字段并更新本地 staged/changed
+  const kept = mergeLocalStatusIntoOverview(prevStatus, localFromChanges);
+  assert.equal(kept.staged, 3);
+  assert.equal(kept.ahead, 2);
+  assert.equal(kept.behind, 1);
+  assert.equal(kept.remoteHead, prevStatus.remoteHead);
+  assert.equal(kept.checkedAt, 1700000100);
+  assert.equal(kept.verifiedAt, 1700000050);
+
+  // 本地无改动时 Read::Changes 返回 phase:"unchecked"，若原状态为远端检查结果则保留 phase/message
+  const prevAhead = { ...prevStatus, phase: "ahead", changed: 0, staged: 0, behind: 0, message: null };
+  const cleanLocal = { ...localFromChanges, phase: "unchecked", changed: 0, staged: 0 };
+  const keptClean = mergeLocalStatusIntoOverview(prevAhead, cleanLocal);
+  assert.equal(keptClean.phase, "ahead");
+  assert.equal(keptClean.ahead, 2);
+  assert.equal(keptClean.checkedAt, 1700000100);
+
+  // 新状态本身带有明确 0 值时不被旧值覆盖
+  const freshRemote = mergeLocalStatusIntoOverview(prevStatus, {
+    ...localFromChanges,
+    ahead: 0,
+    behind: 0,
+    remoteHead: prevStatus.head,
+    checkedAt: 1700000999,
+    verifiedAt: 1700000999,
+  });
+  assert.equal(freshRemote.ahead, 0);
+  assert.equal(freshRemote.behind, 0);
+  assert.equal(freshRemote.checkedAt, 1700000999);
+
+  // (b) HEAD 变化时绝不沿用旧远端字段
+  const headChanged = mergeLocalStatusIntoOverview(prevStatus, {
+    ...localFromChanges,
+    head: "cccc3333cccc3333cccc3333cccc3333cccc3333",
+  });
+  assert.equal(headChanged.ahead, null);
+  assert.equal(headChanged.behind, null);
+  assert.equal(headChanged.remoteHead, null);
+  assert.equal(headChanged.checkedAt, null);
+  assert.equal(headChanged.verifiedAt, null);
+
+  // targetIdentity 变化时绝不沿用旧远端字段
+  const identityChanged = mergeLocalStatusIntoOverview(prevStatus, {
+    ...localFromChanges,
+    targetIdentity: idB,
+  });
+  assert.equal(identityChanged.ahead, null);
+  assert.equal(identityChanged.remoteHead, null);
+  assert.equal(identityChanged.checkedAt, null);
+
+  // branch 或 target 变化时绝不沿用旧远端字段
+  const targetChanged = mergeLocalStatusIntoOverview(prevStatus, {
+    ...localFromChanges,
+    target: { remote: "backup", branch: "main" },
+  });
+  assert.equal(targetChanged.ahead, null);
+  assert.equal(targetChanged.checkedAt, null);
+});
+
+test("final review P2-1: commit graph shows focus ring on initial Tab entry and suppresses only during pointer click", () => {
+  const css = readFileSync(new URL("../../css/features/git-commit-graph.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /\.commit-graph:not\(\[data-focus-mode="pointer"\]\):focus-visible\s+\.commit-graph__row\[data-focused="true"\]/,
+  );
+  assert.doesNotMatch(css, /\.commit-graph\[data-focus-mode="keyboard"\]:focus-visible/);
+
+  const prevDocument = globalThis.document;
+  function makeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: "",
+      id: "",
+      title: "",
+      tabIndex: 0,
+      textContent: "",
+      style: {},
+      dataset: {},
+      children: [],
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === "id") this.id = String(v);
+        if (k === "data-focused") this.dataset.focused = String(v);
+      },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      append(...items) {
+        for (const item of items) {
+          if (item?.tagName === "#FRAGMENT") this.children.push(...item.children);
+          else if (item) this.children.push(item);
+        }
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.append(...items);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, event = {}) {
+        for (const fn of listeners.get(type) || []) fn({ preventDefault() {}, ...event });
+      },
+      focus() {},
+      scrollIntoView() {},
+      querySelector(selector) {
+        const idMatch = /^#(.+)$/.exec(selector);
+        if (!idMatch) return null;
+        const targetId = idMatch[1];
+        const stack = [...this.children];
+        while (stack.length) {
+          const cur = stack.shift();
+          if (cur.id === targetId) return cur;
+          if (cur.children?.length) stack.push(...cur.children);
+        }
+        return null;
+      },
+    };
+    return node;
+  }
+  globalThis.document = {
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createDocumentFragment: () => makeNode("#FRAGMENT"),
+  };
+
+  try {
+    const container = makeNode("div");
+    createCommitGraph(container, {
+      commits: [
+        { hash: "a".repeat(40), parents: ["b".repeat(40)], date: "2026-12-10T10:00:00Z", author: "A", subject: "First", refs: [] },
+        { hash: "b".repeat(40), parents: [], date: "2026-12-09T10:00:00Z", author: "B", subject: "Second", refs: [] },
+      ],
+      onSelect() {},
+    });
+    const viewport = container.children[0];
+    const list = viewport.children[0];
+
+    // Tab 初次进入时未设 pointer，且第 0 行 data-focused="true"，命中 :not([data-focus-mode="pointer"]):focus-visible
+    assert.notEqual(viewport.dataset.focusMode, "pointer");
+    assert.equal(list.children[0].dataset.focused, "true");
+
+    // 鼠标按下/点击置为 pointer，抑制焦点环
+    viewport.dispatch("pointerdown");
+    assert.equal(viewport.dataset.focusMode, "pointer");
+
+    // 键盘方向键切换为 keyboard 且移动焦点行
+    viewport.dispatch("keydown", { key: "ArrowDown" });
+    assert.equal(viewport.dataset.focusMode, "keyboard");
+    assert.equal(list.children[1].dataset.focused, "true");
+
+    // 失焦清除 focusMode，下次 Tab 切入立即恢复焦点环
+    viewport.dispatch("pointerdown");
+    assert.equal(viewport.dataset.focusMode, "pointer");
+    viewport.dispatch("blur");
+    assert.equal(viewport.dataset.focusMode, undefined);
+  } finally {
+    globalThis.document = prevDocument;
+  }
 });

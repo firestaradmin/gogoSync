@@ -21,6 +21,7 @@ import {
   gitNeedsAction,
   gitProjectsChanged,
   gitResultText,
+  mergeLocalStatusIntoOverview,
   renderWorkspaceScheduleLine,
 } from "./git-status.js";
 
@@ -477,7 +478,7 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
         setGroupByFolder: (next) => { groupByFolder = next; },
         onSyncComplete: (nextStatus) => {
           if (!overview || !nextStatus) return;
-          overview = { ...overview, status: nextStatus };
+          overview = { ...overview, status: mergeLocalStatusIntoOverview(overview.status, nextStatus) };
           updateTabOptions();
           updateScheduleLine();
           overviewWidget.update(overview, { working, activeTab });
