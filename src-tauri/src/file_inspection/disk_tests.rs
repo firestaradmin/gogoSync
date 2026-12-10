@@ -95,6 +95,40 @@ fn rejects_bad_root_and_honors_cancel() {
     );
 }
 
+#[test]
+fn starting_new_disk_scan_supersedes_previous_scan_at_checkpoint() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    fs::create_dir(root.join("alpha")).unwrap();
+    sized(&root.join("alpha/file.bin"), 64);
+
+    let state = super::super::DiskUsageState::default();
+    let first_id = Uuid::new_v4();
+    let second_id = Uuid::new_v4();
+    let mut first_job = Job::for_test_in(&state, first_id);
+    state.register_disk_scan(first_id, first_job.status.clone());
+
+    // 启动第二次根目录扫描时，自动标记第一次扫描为 SUPERSEDED，使其在下一检查点立即停止读盘
+    let mut second_job = Job::for_test_in(&state, second_id);
+    state.register_disk_scan(second_id, second_job.status.clone());
+
+    assert_eq!(
+        first_job
+            .status
+            .load(std::sync::atomic::Ordering::Relaxed),
+        super::super::SUPERSEDED
+    );
+    assert_eq!(
+        scan(root.to_path_buf(), &mut first_job).err().as_deref(),
+        Some(super::super::SUPERSEDED_MESSAGE)
+    );
+
+    let snapshot = scan(root.to_path_buf(), &mut second_job).unwrap();
+    let page = snapshot.page(second_id, 0, 0).unwrap();
+    assert_eq!(page.usage.bytes, 64);
+    assert_eq!(page.usage.files, 1);
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires changing permissions on a temporary Windows directory"]

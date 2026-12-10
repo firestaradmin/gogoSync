@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::io::Read;
 use std::time::UNIX_EPOCH;
 
-use super::{background, engine, folder, verified_local, SyncStore};
+use super::{background_read, engine, folder, verified_local, SyncStore};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::fs;
@@ -179,7 +179,7 @@ pub async fn list_sync_project_files(
     id: String,
     path: Vec<String>,
 ) -> Result<Vec<BrowseEntry>, String> {
-    background(move || {
+    background_read(move || {
         let store = app.state::<SyncStore>();
         let project = SyncStore::get(&store.connect()?, &id)?;
         list(&verified_local(&project)?.0, &path)
@@ -193,7 +193,7 @@ pub async fn open_sync_project_directory(
     id: String,
     path: Vec<String>,
 ) -> Result<(), String> {
-    background(move || {
+    background_read(move || {
         let store = app.state::<SyncStore>();
         let project = SyncStore::get(&store.connect()?, &id)?;
         let (root, _) = verified_local(&project)?;
@@ -213,7 +213,7 @@ pub async fn reveal_sync_project_file(
     id: String,
     path: Vec<String>,
 ) -> Result<(), String> {
-    background(move || {
+    background_read(move || {
         let store = app.state::<SyncStore>();
         let project = SyncStore::get(&store.connect()?, &id)?;
         let file = resolve(&verified_local(&project)?.0, &path)?;
@@ -231,7 +231,7 @@ pub async fn preview_sync_project_file(
     id: String,
     path: Vec<String>,
 ) -> Result<Preview, String> {
-    background(move || {
+    background_read(move || {
         let store = app.state::<SyncStore>();
         let project = SyncStore::get(&store.connect()?, &id)?;
         preview(&verified_local(&project)?.0, &path)

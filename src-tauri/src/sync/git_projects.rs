@@ -1,14 +1,18 @@
 use super::{
-    background, browser_drag, browser_edit, engine, folder::Folder, project_browser, SyncStore,
+    background, background_read, browser_drag, browser_edit, engine, folder::Folder,
+    project_browser, SyncStore,
 };
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeSet, HashMap},
     fs,
+    io::{self, Read as IoRead},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::Mutex,
+    process::{Child, Command, Stdio},
+    sync::{mpsc, Mutex},
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
 
@@ -18,6 +22,103 @@ static REGISTERING: Mutex<()> = Mutex::new(());
 static DATABASE_UPGRADE: Mutex<()> = Mutex::new(());
 
 const EVENT: &str = "git-projects-changed";
+const DIFF_PREVIEW_CHAR_LIMIT: usize = 160_000;
+const READ_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+mod test_telemetry {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static COUNTS: RefCell<Option<BTreeMap<String, usize>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record(subcommand: Option<&str>) {
+        if let Some(cmd) = subcommand {
+            COUNTS.with(|cell| {
+                if let Some(map) = cell.borrow_mut().as_mut() {
+                    *map.entry(cmd.to_owned()).or_insert(0) += 1;
+                }
+            });
+        }
+    }
+
+    pub(super) fn capture<T>(work: impl FnOnce() -> T) -> (T, BTreeMap<String, usize>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COUNTS.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+        COUNTS.with(|cell| {
+            *cell.borrow_mut() = Some(BTreeMap::new());
+        });
+        let _reset = Reset;
+        let result = work();
+        let counts = COUNTS.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+        (result, counts)
+    }
+}
+
+/// 单次只读 Git 请求内的短生命周期缓存，共享已枚举的有效远端集合与远端地址身份，
+/// 消除 `Overview`/`Changes`/`remotes` 重复拉起 `git remote` 与 `get-url` 的冗余进程。
+/// 写前核验路径严禁使用此缓存，始终保持独立实时核验。
+#[derive(Default)]
+struct ReadCache {
+    valid_remotes: Option<BTreeSet<String>>,
+    identities: HashMap<String, std::result::Result<sync_state::TargetIdentity, String>>,
+}
+
+impl ReadCache {
+    fn valid_remotes(&mut self, root: &Path) -> Result<&BTreeSet<String>> {
+        if self.valid_remotes.is_none() {
+            let set = git(root, &["remote"])?
+                .lines()
+                .filter(|name| safe_remote_name(name))
+                .map(str::to_owned)
+                .collect();
+            self.valid_remotes = Some(set);
+        }
+        Ok(self.valid_remotes.as_ref().expect("populated valid_remotes"))
+    }
+
+    fn verify_remote(&mut self, root: &Path, remote: &str) -> Result<()> {
+        if !safe_remote_name(remote) || !self.valid_remotes(root)?.contains(remote) {
+            bail!("请选择已配置的远端");
+        }
+        Ok(())
+    }
+
+    fn remote_identity(
+        &mut self,
+        root: &Path,
+        remote: &str,
+    ) -> Result<sync_state::TargetIdentity> {
+        if let Some(cached) = self.identities.get(remote) {
+            return cached.clone().map_err(|msg| anyhow::anyhow!(msg));
+        }
+        let computed = (|| -> Result<sync_state::TargetIdentity> {
+            self.verify_remote(root, remote)?;
+            let (fetch, push) = remote_addresses_after_verify(root, remote)?;
+            Ok(sync_state::remote_identity_from_addresses(&fetch, &push))
+        })();
+        match computed {
+            Ok(identity) => {
+                self.identities
+                    .insert(remote.to_owned(), Ok(identity.clone()));
+                Ok(identity)
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.identities.insert(remote.to_owned(), Err(message));
+                Err(error)
+            }
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,10 +155,10 @@ struct Remote {
 }
 
 #[derive(Serialize)]
-struct Change {
-    path: String,
-    index: char,
-    worktree: char,
+pub(super) struct Change {
+    pub(super) path: String,
+    pub(super) index: char,
+    pub(super) worktree: char,
 }
 
 #[derive(Serialize)]
@@ -294,7 +395,38 @@ fn repository(app: &AppHandle, id: &str) -> Result<(Repository, String)> {
     ))
 }
 
-fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
+fn is_read_only_local_query(args: &[&str]) -> bool {
+    match args.first().copied() {
+        Some(
+            "status"
+            | "rev-parse"
+            | "for-each-ref"
+            | "show-ref"
+            | "symbolic-ref"
+            | "check-ref-format"
+            | "cat-file"
+            | "rev-list"
+            | "merge-base"
+            | "ls-files"
+            | "log"
+            | "show"
+            | "diff",
+        ) => true,
+        Some("remote") => !matches!(
+            args.get(1).copied(),
+            Some("add" | "remove" | "rm" | "rename" | "set-url" | "prune" | "update")
+        ),
+        Some("config") => args.iter().any(|arg| {
+            matches!(
+                *arg,
+                "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn build_git_command(path: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(path)
@@ -316,10 +448,15 @@ fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
         ])
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_GRAFT_FILE", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env(
+            "GIT_GRAFT_FILE",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("LC_ALL", "C");
     for key in [
         "GIT_DIR",
@@ -337,19 +474,281 @@ fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let output = command.output().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
+    command
+}
+
+fn spawn_git(path: &Path, args: &[&str]) -> Result<Child> {
+    #[cfg(test)]
+    test_telemetry::record(args.first().copied());
+    build_git_command(path, args).spawn().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
             anyhow::anyhow!("找不到 Git。请安装 Git 并将其加入 PATH，然后重新打开应用。")
         } else {
             anyhow::Error::new(error).context("无法运行 Git")
         }
-    })?;
-    if !output.status.success() && !(allow_differences && output.status.code() == Some(1)) {
+    })
+}
+
+fn reap_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_child_until(child: &mut Child, deadline: Instant) -> Result<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().context("无法等待 Git 进程结束")? {
+            return Ok(status);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            reap_child(child);
+            bail!("Git 查询超时，请检查仓库状态后重试。");
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+fn check_git_status(status: std::process::ExitStatus, allow_differences: bool) -> Result<()> {
+    if !status.success() && !(allow_differences && status.code() == Some(1)) {
         // Git, helpers and hooks may echo credential-bearing URLs verbatim.
         // Keep raw diagnostics inside this process; never send them over IPC.
         bail!("Git 操作失败，请在 Git 中核对配置、凭据和仓库状态后重试。");
     }
-    String::from_utf8(output.stdout).context("Git 输出不是有效 UTF-8，无法安全处理")
+    Ok(())
+}
+
+fn run_with_timeout(
+    path: &Path,
+    args: &[&str],
+    allow_differences: bool,
+    timeout: Option<Duration>,
+) -> Result<String> {
+    let mut child = spawn_git(path, args)?;
+    let Some(limit) = timeout else {
+        let output = child.wait_with_output().context("无法读取 Git 输出")?;
+        check_git_status(output.status, allow_differences)?;
+        return String::from_utf8(output.stdout).context("Git 输出不是有效 UTF-8，无法安全处理");
+    };
+
+    let mut stdout = child.stdout.take().context("无法接管 Git 标准输出")?;
+    let mut stderr = child.stderr.take().context("无法接管 Git 标准错误")?;
+
+    let stderr_thread = std::thread::spawn(move || {
+        let _ = io::copy(&mut stderr, &mut io::sink());
+    });
+    let (tx, rx) = mpsc::sync_channel(1);
+    let stdout_thread = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let res = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(res);
+    });
+
+    let deadline = Instant::now() + limit;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match rx.recv_timeout(remaining) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            reap_child(&mut child);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(anyhow::Error::new(err).context("无法读取 Git 输出"));
+        }
+        Err(_) => {
+            reap_child(&mut child);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            bail!("Git 查询超时，请检查仓库状态后重试。");
+        }
+    };
+
+    let status = match wait_child_until(&mut child, deadline) {
+        Ok(status) => status,
+        Err(err) => {
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(err);
+        }
+    };
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+
+    check_git_status(status, allow_differences)?;
+    String::from_utf8(stdout_bytes).context("Git 输出不是有效 UTF-8，无法安全处理")
+}
+
+fn run(path: &Path, args: &[&str], allow_differences: bool) -> Result<String> {
+    let timeout = is_read_only_local_query(args).then_some(READ_QUERY_TIMEOUT);
+    run_with_timeout(path, args, allow_differences, timeout)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiffPreview {
+    text: String,
+    truncated: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedUtf8 {
+    Complete(String),
+    Truncated(String),
+    InvalidUtf8,
+}
+
+/// 流式按字符上限读取 UTF-8 文本，保留多字节字符边界，超过 `char_limit` 时立即停止读取。
+fn read_bounded_utf8<R: IoRead>(mut reader: R, char_limit: usize) -> io::Result<BoundedUtf8> {
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut pending = [0u8; 4];
+    let mut pending_len = 0usize;
+    let mut buf = [0u8; 16 * 1024];
+
+    loop {
+        let read = match reader.read(&mut buf[pending_len..]) {
+            Ok(0) => {
+                if pending_len > 0 {
+                    return Ok(BoundedUtf8::InvalidUtf8);
+                }
+                return Ok(BoundedUtf8::Complete(out));
+            }
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+
+        if pending_len > 0 {
+            buf[..pending_len].copy_from_slice(&pending[..pending_len]);
+        }
+        let total = pending_len + read;
+        pending_len = 0;
+
+        if char_count >= char_limit {
+            return Ok(BoundedUtf8::Truncated(out));
+        }
+
+        let mut offset = 0usize;
+        while offset < total {
+            match std::str::from_utf8(&buf[offset..total]) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        if char_count == char_limit {
+                            return Ok(BoundedUtf8::Truncated(out));
+                        }
+                        out.push(ch);
+                        char_count += 1;
+                    }
+                    offset = total;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        let valid = std::str::from_utf8(&buf[offset..offset + valid_len])
+                            .expect("validated UTF-8 prefix");
+                        for ch in valid.chars() {
+                            if char_count == char_limit {
+                                return Ok(BoundedUtf8::Truncated(out));
+                            }
+                            out.push(ch);
+                            char_count += 1;
+                        }
+                        offset += valid_len;
+                    }
+                    if err.error_len().is_some() {
+                        return Ok(BoundedUtf8::InvalidUtf8);
+                    }
+                    let rem = total - offset;
+                    pending[..rem].copy_from_slice(&buf[offset..total]);
+                    pending_len = rem;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn run_preview_with_limits(
+    path: &Path,
+    args: &[&str],
+    allow_differences: bool,
+    char_limit: usize,
+    timeout: Duration,
+) -> Result<DiffPreview> {
+    let mut child = spawn_git(path, args)?;
+    let stdout = child.stdout.take().context("无法接管 Git 标准输出")?;
+    let mut stderr = child.stderr.take().context("无法接管 Git 标准错误")?;
+
+    let stderr_thread = std::thread::spawn(move || {
+        let _ = io::copy(&mut stderr, &mut io::sink());
+    });
+    let (tx, rx) = mpsc::sync_channel(1);
+    let stdout_thread = std::thread::spawn(move || {
+        let result = read_bounded_utf8(stdout, char_limit);
+        let _ = tx.send(result);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let outcome = match rx.recv_timeout(remaining) {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(err)) => {
+            reap_child(&mut child);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(anyhow::Error::new(err).context("无法读取 Git 差异预览"));
+        }
+        Err(_) => {
+            reap_child(&mut child);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            bail!("Git 查询超时，请检查仓库状态后重试。");
+        }
+    };
+
+    match outcome {
+        BoundedUtf8::Truncated(text) => {
+            // 达到字符上限后立即回收子进程并释放管道，避免大提交持续分配内存。
+            reap_child(&mut child);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            Ok(DiffPreview {
+                text,
+                truncated: true,
+            })
+        }
+        BoundedUtf8::Complete(text) => {
+            let status = match wait_child_until(&mut child, deadline) {
+                Ok(status) => status,
+                Err(err) => {
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(err);
+                }
+            };
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            check_git_status(status, allow_differences)?;
+            Ok(DiffPreview {
+                text,
+                truncated: false,
+            })
+        }
+        BoundedUtf8::InvalidUtf8 => {
+            reap_child(&mut child);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            bail!("Git 输出不是有效 UTF-8，无法安全处理");
+        }
+    }
+}
+
+fn run_preview(path: &Path, args: &[&str], allow_differences: bool) -> Result<DiffPreview> {
+    run_preview_with_limits(
+        path,
+        args,
+        allow_differences,
+        DIFF_PREVIEW_CHAR_LIMIT,
+        READ_QUERY_TIMEOUT,
+    )
 }
 
 fn single_record(output: &str) -> Result<&str> {
@@ -360,11 +759,15 @@ fn single_record(output: &str) -> Result<&str> {
     Ok(value)
 }
 
-fn remote_addresses(root: &Path, remote: &str) -> Result<(String, String)> {
-    verify_remote(root, remote)?;
+fn remote_addresses_after_verify(root: &Path, remote: &str) -> Result<(String, String)> {
     let fetch = git(root, &["remote", "get-url", "--all", "--", remote])?;
     let push = git(root, &["remote", "get-url", "--push", "--all", "--", remote])?;
     Ok((single_record(&fetch)?.into(), single_record(&push)?.into()))
+}
+
+fn remote_addresses(root: &Path, remote: &str) -> Result<(String, String)> {
+    verify_remote(root, remote)?;
+    remote_addresses_after_verify(root, remote)
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<String> {
@@ -608,18 +1011,18 @@ fn current_branch(root: &Path) -> Result<String> {
         .to_owned())
 }
 
-fn remotes(root: &Path) -> Result<Vec<Remote>> {
-    git(root, &["remote"])?
-        .lines()
-        .filter(|name| safe_remote_name(name))
+fn remotes_cached(root: &Path, cache: &mut ReadCache) -> Result<Vec<Remote>> {
+    let names: Vec<String> = cache.valid_remotes(root)?.iter().cloned().collect();
+    names
+        .into_iter()
         .map(|name| {
-            let identity = sync_state::remote_identity(root, name).ok();
+            let identity = cache.remote_identity(root, &name).ok();
             let url = identity
                 .as_ref()
                 .map(|value| value.fetch_url.clone())
                 .unwrap_or_else(|| "[无法安全显示的 Git 地址]".into());
             Ok(Remote {
-                name: name.into(),
+                name,
                 url,
                 identity,
             })
@@ -627,9 +1030,15 @@ fn remotes(root: &Path) -> Result<Vec<Remote>> {
         .collect()
 }
 
+#[cfg(test)]
+fn remotes(root: &Path) -> Result<Vec<Remote>> {
+    let mut cache = ReadCache::default();
+    remotes_cached(root, &mut cache)
+}
+
 #[tauri::command]
 pub async fn list_git_projects(app: AppHandle) -> Result<Vec<Repository>, String> {
-    background(move || sync_state::list(&app, &database(&app)?)).await
+    background_read(move || sync_state::list(&app, &database(&app)?)).await
 }
 
 #[tauri::command]
@@ -726,13 +1135,18 @@ pub enum Read {
     CommitDiff { hash: String, path: Option<String> },
 }
 
-fn checked_diff(root: &Path, path: &str, staged: bool) -> Result<String> {
+fn checked_diff_preview_with_limit(
+    root: &Path,
+    path: &str,
+    staged: bool,
+    char_limit: usize,
+) -> Result<DiffPreview> {
     let change = changes_for(root, Some(path))?
         .into_iter()
         .find(|entry| entry.path == path)
         .context("该文件已无变更")?;
     if change.index == '?' {
-        return run(
+        return run_preview_with_limits(
             root,
             &[
                 "diff",
@@ -744,6 +1158,8 @@ fn checked_diff(root: &Path, path: &str, staged: bool) -> Result<String> {
                 path,
             ],
             true,
+            char_limit,
+            READ_QUERY_TIMEOUT,
         );
     }
     let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
@@ -751,13 +1167,35 @@ fn checked_diff(root: &Path, path: &str, staged: bool) -> Result<String> {
         args.push("--cached");
     }
     args.extend(["--", path]);
-    git(root, &args)
+    run_preview_with_limits(root, &args, false, char_limit, READ_QUERY_TIMEOUT)
 }
 
-fn diff_preview(diff: String) -> serde_json::Value {
-    let mut chars = diff.chars();
-    let text: String = chars.by_ref().take(160_000).collect();
-    serde_json::json!({"text": text, "truncated": chars.next().is_some()})
+fn checked_diff_preview(root: &Path, path: &str, staged: bool) -> Result<DiffPreview> {
+    checked_diff_preview_with_limit(root, path, staged, DIFF_PREVIEW_CHAR_LIMIT)
+}
+
+#[cfg(test)]
+fn checked_diff(root: &Path, path: &str, staged: bool) -> Result<String> {
+    Ok(checked_diff_preview(root, path, staged)?.text)
+}
+
+fn diff_preview_json(preview: DiffPreview) -> serde_json::Value {
+    serde_json::json!({"text": preview.text, "truncated": preview.truncated})
+}
+
+fn read_changes_snapshot(
+    root: &Path,
+    settings: &sync_state::Settings,
+    cache: &mut ReadCache,
+) -> Result<serde_json::Value> {
+    let index = sync_state::index_tree(root)?;
+    let (status, changes) = sync_state::local_status_with_changes(root, settings, Some(cache))?;
+    if index != sync_state::index_tree(root)? {
+        bail!("暂存区正在变化，请刷新后核对改动。");
+    }
+    Ok(serde_json::json!({
+        "changes": changes, "status": status, "index": index,
+    }))
 }
 
 #[tauri::command]
@@ -766,13 +1204,16 @@ pub async fn read_git_project(
     id: String,
     request: Read,
 ) -> Result<serde_json::Value, String> {
-    background(move || {
+    background_read(move || {
         let (mut repo, root) = checked_root(&app, &id)?;
         let root = root.0.as_path();
+        let mut read_cache = ReadCache::default();
         if matches!(request, Read::Overview | Read::Changes) {
-            if let Some((branch, target)) =
-                sync_state::observed_invalid_explicit_target(root, &repo.state.settings)?
-            {
+            if let Some((branch, target)) = sync_state::observed_invalid_explicit_target_cached(
+                root,
+                &repo.state.settings,
+                Some(&mut read_cache),
+            )? {
                 let store = app.state::<SyncStore>();
                 let claimed = store.try_claim(&id, true)?;
                 if let Some(_guard) = claimed {
@@ -789,22 +1230,12 @@ pub async fn read_git_project(
             }
         }
         Ok(match request {
-            Read::Overview => sync_state::overview(root, &repo.state)?,
+            Read::Overview => sync_state::overview_with_cache(root, &repo.state, &mut read_cache)?,
             Read::History { reference, offset } => {
                 serde_json::to_value(history(root, &repo.state, &reference, offset)?)?
             }
-            Read::Changes => {
-                let index = sync_state::index_tree(root)?;
-                let status = sync_state::local_status(root, &repo.state.settings)?;
-                let changes = changes(root)?;
-                if index != sync_state::index_tree(root)? {
-                    bail!("暂存区正在变化，请刷新后核对改动。");
-                }
-                serde_json::json!({
-                    "changes": changes, "status": status, "index": index,
-                })
-            }
-            Read::Diff { path, staged } => diff_preview(checked_diff(root, &path, staged)?),
+            Read::Changes => read_changes_snapshot(root, &repo.state.settings, &mut read_cache)?,
+            Read::Diff { path, staged } => diff_preview_json(checked_diff_preview(root, &path, staged)?),
             Read::CommitFiles { hash } => serde_json::to_value(commit_files(root, &hash)?)?,
             Read::CommitDiff { hash, path } => {
                 validate_hash(&hash)?;
@@ -826,7 +1257,7 @@ pub async fn read_git_project(
                     }
                     args.push(path);
                 }
-                diff_preview(git(root, &args)?)
+                diff_preview_json(run_preview(root, &args, false)?)
             }
         })
     })
@@ -1070,7 +1501,7 @@ pub async fn git_project_file(
     path: Vec<String>,
     action: FileAction,
 ) -> Result<serde_json::Value, String> {
-    background(move || {
+    background_read(move || {
         let (repo, root) = checked_root(&app, &id)?;
         let metadata = git_metadata(&root.0)?;
         let resolved = project_browser::resolve(&root, &path)?;
@@ -1374,5 +1805,160 @@ fn stages_and_syncs_commits_between_worktrees() -> Result<()> {
     assert_eq!(fields.len(), 8);
     assert_eq!(fields[3], "second");
     assert_eq!(fields[7], "first");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn read_changes_runs_single_git_status_and_overview_reuses_remotes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let local = temp.path().join("repo");
+    let r1 = temp.path().join("r1.git");
+    let r2 = temp.path().join("r2.git");
+    fs::create_dir(&local)?;
+    fs::create_dir(&r1)?;
+    fs::create_dir(&r2)?;
+    git(&local, &["init", "--initial-branch=main"])?;
+    git(&r1, &["init", "--bare", "--initial-branch=main"])?;
+    git(&r2, &["init", "--bare", "--initial-branch=main"])?;
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&local, &["config", key, value])?;
+    }
+    fs::write(local.join("tracked.txt"), "base\n")?;
+    git(&local, &["add", "--", "tracked.txt"])?;
+    git(&local, &["commit", "-m", "init"])?;
+    git(&local, &["remote", "add", "origin", r1.to_str().unwrap()])?;
+    git(&local, &["remote", "add", "mirror", r2.to_str().unwrap()])?;
+    git(&local, &["push", "-u", "origin", "main"])?;
+
+    fs::write(local.join("tracked.txt"), "modified\n")?;
+    git(&local, &["add", "--", "tracked.txt"])?;
+    fs::write(local.join("untracked.txt"), "fresh\n")?;
+
+    let settings = sync_state::Settings::default();
+    let (snapshot_res, changes_counts) = test_telemetry::capture(|| {
+        let mut cache = ReadCache::default();
+        read_changes_snapshot(&local, &settings, &mut cache)
+    });
+    let snapshot = snapshot_res?;
+    assert_eq!(
+        changes_counts.get("status").copied().unwrap_or(0),
+        1,
+        "Read::Changes must invoke git status only once, got counts: {changes_counts:?}"
+    );
+    assert_eq!(snapshot["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(snapshot["status"]["changed"], 2);
+    assert_eq!(snapshot["status"]["staged"], 1);
+
+    let state = sync_state::ProjectState::default();
+    let (overview_res, overview_counts) = test_telemetry::capture(|| {
+        let mut cache = ReadCache::default();
+        sync_state::overview_with_cache(&local, &state, &mut cache)
+    });
+    let overview = overview_res?;
+    assert_eq!(
+        overview_counts.get("status").copied().unwrap_or(0),
+        1,
+        "Overview must invoke git status once, got counts: {overview_counts:?}"
+    );
+    // 2 remotes: 1 `git remote` listing + 2 * 2 `get-url` = 5 total `remote` invocations
+    // (previously 1 + 3*2 + extra calls in local_status & upstream = 10+).
+    assert_eq!(
+        overview_counts.get("remote").copied().unwrap_or(0),
+        5,
+        "Overview must reuse valid remotes and cached identities within one read request: {overview_counts:?}"
+    );
+    assert_eq!(overview["remotes"].as_array().unwrap().len(), 2);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_utf8_reader_preserves_multibyte_boundaries_and_truncates_streaming_diff() -> Result<()> {
+    struct TinyChunkReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+    impl IoRead for TinyChunkReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    // 混合 ASCII、3字节中文与 4字节 Emoji，按 2 字节极小分块跨界读取
+    let sample = "a中🚀b文🎉c";
+    let complete = read_bounded_utf8(
+        TinyChunkReader {
+            data: sample.as_bytes(),
+            pos: 0,
+            step: 2,
+        },
+        sample.chars().count(),
+    )?;
+    assert_eq!(complete, BoundedUtf8::Complete(sample.to_owned()));
+
+    let truncated = read_bounded_utf8(
+        TinyChunkReader {
+            data: sample.as_bytes(),
+            pos: 0,
+            step: 2,
+        },
+        4,
+    )?;
+    assert_eq!(truncated, BoundedUtf8::Truncated("a中🚀b".to_owned()));
+
+    let invalid = read_bounded_utf8(&[0xff, 0xfe, 0x00][..], 10)?;
+    assert_eq!(invalid, BoundedUtf8::InvalidUtf8);
+
+    // 真实大提交 diff/show 预览流式提前截断并回收子进程
+    let temp = tempfile::tempdir()?;
+    let local = temp.path().join("big-diff");
+    fs::create_dir(&local)?;
+    git(&local, &["init", "--initial-branch=main"])?;
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&local, &["config", key, value])?;
+    }
+    let big_line = "中文差异行🚀-0123456789abcdef\n";
+    let payload = big_line.repeat(4000);
+    fs::write(local.join("large.txt"), &payload)?;
+    let preview = checked_diff_preview_with_limit(&local, "large.txt", false, 500)?;
+    assert!(preview.truncated);
+    assert_eq!(preview.text.chars().count(), 500);
+    assert!(preview.text.contains("中文差异行🚀"));
+
+    git(&local, &["add", "--", "large.txt"])?;
+    git(&local, &["commit", "-m", "large commit"])?;
+    let hash = git(&local, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let show_preview = run_preview_with_limits(
+        &local,
+        &[
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=fuller",
+            &hash,
+            "--",
+        ],
+        false,
+        600,
+        READ_QUERY_TIMEOUT,
+    )?;
+    assert!(show_preview.truncated);
+    assert_eq!(show_preview.text.chars().count(), 600);
     Ok(())
 }

@@ -501,7 +501,7 @@ pub async fn migrate_sync_remote_project(
 
 #[tauri::command]
 pub async fn read_sync_ignore(app: AppHandle, id: String) -> Result<Option<String>, String> {
-    background(move || {
+    background_read(move || {
         let store = app.state::<SyncStore>();
         let project = SyncStore::get(&store.connect()?, &id)?;
         rules::read(&verified_local(&project)?.0)

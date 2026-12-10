@@ -70,8 +70,10 @@ pub struct Preview {
 
 #[tauri::command]
 pub async fn tool_images_run(job_id: Uuid, request: BatchRequest, progress: Channel<BatchEvent>) -> Result<BatchSummary, String> {
+    let busy = crate::sync::try_acquire_busy_guard("配置正在恢复或应用正在更新，请稍后重试")?;
     let job = JobGuard::start(job_id)?;
     spawn_blocking(move || {
+        let _busy = busy;
         request.validate()?;
         progress.send(BatchEvent::Started).map_err(|_| "无法连接图片任务进度。".to_string())?;
         let mut pending = Vec::new();

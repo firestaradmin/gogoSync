@@ -1,5 +1,5 @@
 use super::engine::{is_internal, FileEntry, Version};
-use crate::backup_webdav::{self, status_error};
+use super::webdav_client::{self as backup_webdav, status_error};
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Response;
 use reqwest::header::{IF_MATCH, LAST_MODIFIED};

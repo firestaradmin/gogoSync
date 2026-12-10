@@ -16,6 +16,7 @@ mod status;
 pub(crate) mod tags;
 mod trash;
 mod webdav;
+pub(crate) mod webdav_client;
 
 use anyhow::{anyhow, bail, Context, Result};
 use engine::{LocalMarker, Report, RunMode};
@@ -32,8 +33,130 @@ use uuid::Uuid;
 const EVENT: &str = "sync-projects-changed";
 const CREDENTIALS: &str = "com.firestaradmin.gogosync.webdav";
 
-// Installation exits the process. Keep the exclusive lock through installer launch.
+// Installation/restore/quit exits or mutates full config. Keep the exclusive lock through those phases.
 pub(crate) static PROJECT_OPERATIONS: RwLock<()> = RwLock::const_new(());
+// Conservative exclusion between file/git sync mutations and batch file toolbox execution.
+// Read-only snapshots/lists only acquire PROJECT_OPERATIONS (read) so unrelated batch jobs never
+// make list/snapshot endpoints falsely report "正在安装更新".
+static WRITE_MUTATION_LOCK: RwLock<()> = RwLock::const_new(());
+
+const FILE_SCHEDULER_MAX_CONCURRENCY: usize = 2;
+
+pub(crate) struct BusyGuard(#[allow(dead_code)] Box<dyn Send + Sync>);
+
+pub(crate) struct BatchWriteGuard(
+    #[allow(dead_code)] Box<dyn Send + Sync>,
+    #[allow(dead_code)] Box<dyn Send + Sync>,
+);
+
+pub(crate) struct SyncOperationGuard(
+    #[allow(dead_code)] Box<dyn Send + Sync>,
+    #[allow(dead_code)] Box<dyn Send + Sync>,
+);
+
+pub(crate) fn try_acquire_busy_guard(
+    busy_message: &'static str,
+) -> std::result::Result<BusyGuard, String> {
+    let guard = PROJECT_OPERATIONS
+        .try_read()
+        .map_err(|_| busy_message.to_owned())?;
+    Ok(BusyGuard(Box::new(guard)))
+}
+
+pub(crate) fn try_acquire_batch_write_guard() -> std::result::Result<BatchWriteGuard, String> {
+    let busy = PROJECT_OPERATIONS
+        .try_read()
+        .map_err(|_| "配置正在恢复或应用正在更新，请稍后重试".to_owned())?;
+    let write = WRITE_MUTATION_LOCK
+        .try_write()
+        .map_err(|_| "同步、配置或另一项批量操作正在进行，请稍后重试".to_owned())?;
+    Ok(BatchWriteGuard(Box::new(busy), Box::new(write)))
+}
+
+pub(crate) fn try_acquire_sync_operation() -> Option<SyncOperationGuard> {
+    let busy = PROJECT_OPERATIONS.try_read().ok()?;
+    let write = WRITE_MUTATION_LOCK.try_read().ok()?;
+    Some(SyncOperationGuard(Box::new(busy), Box::new(write)))
+}
+
+/// 受限总并发与按项目 ID 去重的后台调度执行池（供文件同步与 Git 调度共用）。
+pub(crate) struct BoundedSchedulerPool {
+    max_concurrency: usize,
+    in_flight: std::sync::Arc<Mutex<HashSet<String>>>,
+    wake: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+impl BoundedSchedulerPool {
+    pub(crate) fn new(
+        max_concurrency: usize,
+        wake: Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> Self {
+        Self {
+            max_concurrency: max_concurrency.max(1),
+            in_flight: std::sync::Arc::new(Mutex::new(HashSet::new())),
+            wake,
+        }
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.in_flight
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn try_dispatch(
+        &self,
+        thread_name: &str,
+        id: String,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<bool> {
+        {
+            let mut in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if in_flight.len() >= self.max_concurrency || in_flight.contains(&id) {
+                return Ok(false);
+            }
+            in_flight.insert(id.clone());
+        }
+
+        struct Release {
+            in_flight: std::sync::Arc<Mutex<HashSet<String>>>,
+            id: String,
+            wake: Option<std::sync::mpsc::SyncSender<()>>,
+        }
+
+        impl Drop for Release {
+            fn drop(&mut self) {
+                {
+                    let mut in_flight = self
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    in_flight.remove(&self.id);
+                }
+                if let Some(wake) = &self.wake {
+                    let _ = wake.try_send(());
+                }
+            }
+        }
+
+        let release = Release {
+            in_flight: std::sync::Arc::clone(&self.in_flight),
+            id,
+            wake: self.wake.clone(),
+        };
+        std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let _release = release;
+                work();
+            })?;
+        Ok(true)
+    }
+}
 
 pub struct SyncStore {
     path: PathBuf,
@@ -501,6 +624,24 @@ impl SyncStore {
     }
 
     fn cards(&self) -> Result<Vec<ProjectCard>> {
+        // 先拷贝少量内存运行态并立刻释放互斥锁，再查 SQLite 与反序列化配置/报告。
+        let active_snapshot: HashMap<String, bool> = {
+            let active = self.active.lock().map_err(|_| anyhow!("项目状态不可用"))?;
+            active
+                .iter()
+                .map(|(id, run)| (id.clone(), matches!(run, ActiveRun::Status)))
+                .collect()
+        };
+        let checks_snapshot: HashMap<String, status::Summary> = {
+            let checks = self
+                .file_checks
+                .lock()
+                .map_err(|_| anyhow!("项目状态不可用"))?;
+            checks
+                .iter()
+                .filter_map(|(id, check)| check.summary.clone().map(|summary| (id.clone(), summary)))
+                .collect()
+        };
         let db = self.connect()?;
         let mut statement = db.prepare(
             "SELECT config, pinned, last_attempt, last_report, last_error,
@@ -508,11 +649,6 @@ impl SyncStore {
              ORDER BY pinned DESC, MAX(updated, COALESCE(last_attempt, 0)) DESC, rowid DESC",
         )?;
         let mut rows = statement.query([])?;
-        let active = self.active.lock().map_err(|_| anyhow!("项目状态不可用"))?;
-        let checks = self
-            .file_checks
-            .lock()
-            .map_err(|_| anyhow!("项目状态不可用"))?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
             let project = parse_project(&row.get::<_, String>(0)?)?;
@@ -520,12 +656,11 @@ impl SyncStore {
                 .get::<_, Option<String>>(3)?
                 .map(|json| serde_json::from_str(&json))
                 .transpose()?;
+            let checking_status = active_snapshot.get(&project.id).copied();
             result.push(ProjectCard {
-                running: active.contains_key(&project.id),
-                checking_status: matches!(active.get(&project.id), Some(ActiveRun::Status)),
-                file_status: checks
-                    .get(&project.id)
-                    .and_then(|check| check.summary.clone()),
+                running: checking_status.is_some(),
+                checking_status: checking_status.unwrap_or(false),
+                file_status: checks_snapshot.get(&project.id).cloned(),
                 project,
                 pinned: row.get(1)?,
                 updated: row.get(5)?,
@@ -535,6 +670,43 @@ impl SyncStore {
             });
         }
         Ok(result)
+    }
+
+    fn due_schedule_ids(&self, current_time: u64) -> Result<Vec<String>> {
+        // 轻量调度查询：仅拷贝运行中 ID 并释放锁，再查 id/间隔/开关/上次执行时间，绝不解析完整 last_report。
+        let running_ids: HashSet<String> = {
+            let active = self.active.lock().map_err(|_| anyhow!("项目状态不可用"))?;
+            active.keys().cloned().collect()
+        };
+        let db = self.connect()?;
+        let mut statement = db.prepare(
+            "SELECT id,
+                    COALESCE(json_extract(config, '$.intervalMinutes'), 0),
+                    json_extract(config, '$.autoSyncEnabled'),
+                    last_attempt
+             FROM projects
+             ORDER BY pinned DESC, MAX(updated, COALESCE(last_attempt, 0)) DESC, rowid DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut due_ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if running_ids.contains(&id) {
+                continue;
+            }
+            let interval_minutes: u32 = row.get(1)?;
+            let auto_sync_enabled: Option<bool> = row.get(2)?;
+            let last_attempt: Option<u64> = row.get(3)?;
+            if auto_sync_enabled != Some(false)
+                && interval_minutes > 0
+                && last_attempt.is_none_or(|attempt| {
+                    current_time.saturating_sub(attempt) >= u64::from(interval_minutes) * 60
+                })
+            {
+                due_ids.push(id);
+            }
+        }
+        Ok(due_ids)
     }
 }
 
@@ -1076,25 +1248,39 @@ pub fn start_scheduler(app: AppHandle) -> Result<()> {
     trash::start(app.clone())?;
     std::thread::Builder::new()
         .name("gogosync-scheduler".into())
-        .spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(15));
-            let store = app.state::<SyncStore>();
-            let Ok(cards) = store.cards() else {
-                continue;
-            };
-            for card in cards {
-                if !card.running && card.project.automatic_sync_due(card.last_attempt, now()) {
-                    let Ok(_operation) = PROJECT_OPERATIONS.try_read() else {
+        .spawn(move || {
+            let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let pool = BoundedSchedulerPool::new(FILE_SCHEDULER_MAX_CONCURRENCY, Some(wake_tx));
+            loop {
+                let _ = wake_rx.recv_timeout(Duration::from_secs(15));
+                if pool.active_count() >= FILE_SCHEDULER_MAX_CONCURRENCY {
+                    continue;
+                }
+                let store = app.state::<SyncStore>();
+                let Ok(due_ids) = store.due_schedule_ids(now()) else {
+                    continue;
+                };
+                for id in due_ids {
+                    if pool.active_count() >= FILE_SCHEDULER_MAX_CONCURRENCY {
                         break;
-                    };
-                    let _ = sync(&app, &card.project.id, RunMode::Sync, None, true, None);
+                    }
+                    let app_clone = app.clone();
+                    let worker_id = id.clone();
+                    if let Err(error) = pool.try_dispatch("gogosync-file-sync", id, move || {
+                        let Some(_operation) = try_acquire_sync_operation() else {
+                            return;
+                        };
+                        let _ = sync(&app_clone, &worker_id, RunMode::Sync, None, true, None);
+                    }) {
+                        eprintln!("[sync] 无法启动定时同步任务：{error:#}");
+                    }
                 }
             }
         })?;
     Ok(())
 }
 
-async fn background<T: Send + 'static>(
+async fn background_read<T: Send + 'static>(
     task: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T, String> {
     let operation = PROJECT_OPERATIONS.try_read().map_err(|_| "正在安装更新")?;
@@ -1107,8 +1293,31 @@ async fn background<T: Send + 'static>(
     .map_err(|e| format!("{e:#}"))
 }
 
+async fn background<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T, String> {
+    let operation = PROJECT_OPERATIONS.try_read().map_err(|_| "正在安装更新")?;
+    let write_guard = WRITE_MUTATION_LOCK
+        .try_read()
+        .map_err(|_| "批量文件工具正在执行，请稍后重试")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation;
+        let _write_guard = write_guard;
+        task()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[cfg(test)]
+pub(crate) static GLOBAL_LOCK_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
 #[test]
 fn installation_excludes_background_project_operations() {
+    let _serial = GLOBAL_LOCK_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let (started, running) = std::sync::mpsc::channel();
     let (finish, wait) = std::sync::mpsc::channel();
     let operation = tauri::async_runtime::spawn(background(move || {
@@ -1126,9 +1335,132 @@ fn installation_excludes_background_project_operations() {
     assert_eq!(result.unwrap_err(), "正在安装更新");
 }
 
+#[test]
+fn batch_toolbox_lock_allows_read_snapshots_and_busy_guard_blocks_exclusive() {
+    let _serial = GLOBAL_LOCK_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    // 1. 批量文件工具持写互斥锁期间：只读列表/快照（background_read）不受影响，不再误报「正在安装更新」；
+    //    写操作（background）收到准确的批量工具占用提示，且退出/安装独占锁被阻塞。
+    let batch_guard = try_acquire_batch_write_guard().expect("acquire batch write guard");
+    assert!(PROJECT_OPERATIONS.try_write().is_err());
+    assert_eq!(
+        tauri::async_runtime::block_on(background_read(|| Ok(42))),
+        Ok(42)
+    );
+    assert_eq!(
+        tauri::async_runtime::block_on(background(|| Ok(()))).unwrap_err(),
+        "批量文件工具正在执行，请稍后重试"
+    );
+    assert!(try_acquire_sync_operation().is_none());
+    drop(batch_guard);
+
+    // 2. 图片输出 / 文件校验写入任务登记忙闲守卫期间：退出/安装独占锁被阻塞，读快照仍可放行。
+    let busy_guard =
+        try_acquire_busy_guard("配置正在恢复或应用正在更新，请稍后重试").expect("busy guard");
+    assert!(PROJECT_OPERATIONS.try_write().is_err());
+    assert_eq!(
+        tauri::async_runtime::block_on(background_read(|| Ok(7))),
+        Ok(7)
+    );
+    drop(busy_guard);
+    assert!(PROJECT_OPERATIONS.try_write().is_ok());
+}
+
+#[test]
+fn bounded_scheduler_pool_enforces_concurrency_cap_and_deduplicates_projects() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+
+    let (wake_tx, wake_rx) = mpsc::sync_channel(4);
+    let pool = BoundedSchedulerPool::new(2, Some(wake_tx));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let running_now = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+
+    let spawn_blocking_job = |id: &str| {
+        let started_tx = started_tx.clone();
+        let release_rx = Arc::clone(&release_rx);
+        let running_now = Arc::clone(&running_now);
+        let max_seen = Arc::clone(&max_seen);
+        pool.try_dispatch("test-sched", id.to_owned(), move || {
+            let current = running_now.fetch_add(1, Ordering::SeqCst) + 1;
+            max_seen.fetch_max(current, Ordering::SeqCst);
+            let _ = started_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            running_now.fetch_sub(1, Ordering::SeqCst);
+        })
+        .unwrap()
+    };
+
+    assert!(spawn_blocking_job("proj-a"));
+    // 同一项目按 ID 去重
+    assert!(!spawn_blocking_job("proj-a"));
+    assert!(spawn_blocking_job("proj-b"));
+    // 达到并发上限（2）后拒绝第 3 个项目
+    assert!(!spawn_blocking_job("proj-c"));
+
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(pool.active_count(), 2);
+    assert_eq!(max_seen.load(Ordering::SeqCst), 2);
+
+    // 释放一个任务后应触发唤醒并允许调度第 3 个项目
+    release_tx.send(()).unwrap();
+    wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(spawn_blocking_job("proj-c"));
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    release_tx.send(()).unwrap();
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while pool.active_count() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pool.active_count(), 0);
+    assert!(max_seen.load(Ordering::SeqCst) <= 2);
+}
+
+#[test]
+fn lightweight_file_schedule_query_ignores_last_report_and_skips_running() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = SyncStore::new(dir.path())?;
+    let db = store.connect()?;
+
+    // 插入 4 个项目：到期且含不可解析 last_report、已暂停、未到期、运行中
+    for (id, interval, enabled, last_attempt, bad_report) in [
+        ("due-ok", 10, Some(true), Some(1000i64), Some("{corrupted-last-report")),
+        ("paused", 10, Some(false), Some(1000i64), None),
+        ("not-due", 10, Some(true), Some(1500i64), None),
+        ("running", 10, Some(true), Some(1000i64), None),
+    ] {
+        let cfg = serde_json::json!({
+            "id": id,
+            "name": id,
+            "localPath": dir.path(),
+            "intervalMinutes": interval,
+            "autoSyncEnabled": enabled,
+        });
+        db.execute(
+            "INSERT INTO projects(id, config, updated, last_attempt, last_report) VALUES(?1, ?2, 1, ?3, ?4)",
+            params![id, cfg.to_string(), last_attempt, bad_report],
+        )?;
+    }
+    let _running_guard = store.claim("running")?;
+
+    // 当前时间 1700：1000 + 600 <= 1700 到期，1500 + 600 > 1700 未到期
+    let due_ids = store.due_schedule_ids(1700)?;
+    assert_eq!(due_ids, vec!["due-ok".to_string()]);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn list_sync_projects(app: AppHandle) -> Result<Vec<ProjectCard>, String> {
-    background(move || app.state::<SyncStore>().cards()).await
+    background_read(move || app.state::<SyncStore>().cards()).await
 }
 
 #[tauri::command]
@@ -1139,7 +1471,7 @@ pub async fn test_sync_endpoint(
     input: EndpointInput,
     import_existing: Option<bool>,
 ) -> Result<String, String> {
-    background(move || {
+    background_read(move || {
         let db = app.state::<SyncStore>().connect()?;
         let project = project_id
             .as_deref()
@@ -1590,7 +1922,7 @@ pub async fn list_sync_logs(
     project_id: String,
     before_id: Option<i64>,
 ) -> Result<history::LogPage, String> {
-    background(move || history::list(&app.state::<SyncStore>().connect()?, &project_id, before_id))
+    background_read(move || history::list(&app.state::<SyncStore>().connect()?, &project_id, before_id))
         .await
 }
 
@@ -1600,12 +1932,12 @@ pub async fn get_sync_log(
     project_id: String,
     id: i64,
 ) -> Result<history::LogDetail, String> {
-    background(move || history::detail(&app.state::<SyncStore>().connect()?, &project_id, id)).await
+    background_read(move || history::detail(&app.state::<SyncStore>().connect()?, &project_id, id)).await
 }
 
 #[tauri::command]
 pub async fn get_sync_log_retention(app: AppHandle) -> Result<u32, String> {
-    background(move || history::retention(&app.state::<SyncStore>().connect()?)).await
+    background_read(move || history::retention(&app.state::<SyncStore>().connect()?)).await
 }
 
 #[tauri::command]
@@ -1620,7 +1952,7 @@ pub async fn set_sync_log_retention(app: AppHandle, limit: u32) -> Result<(), St
 
 #[tauri::command]
 pub async fn get_sync_trash_retention(app: AppHandle) -> Result<u32, String> {
-    background(move || trash::retention(&app.state::<SyncStore>().connect()?)).await
+    background_read(move || trash::retention(&app.state::<SyncStore>().connect()?)).await
 }
 
 #[tauri::command]
@@ -1635,7 +1967,7 @@ pub async fn set_sync_trash_retention(app: AppHandle, months: u32) -> Result<(),
 
 #[tauri::command]
 pub async fn open_sync_local_folder(local_path: String) -> Result<(), String> {
-    background(move || {
+    background_read(move || {
         engine::local_path(&local_path)?;
         open_directory(Path::new(&local_path)).context("无法打开本地文件夹")
     })

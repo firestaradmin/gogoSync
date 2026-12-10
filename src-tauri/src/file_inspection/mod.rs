@@ -17,7 +17,9 @@ use uuid::Uuid;
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
 const FINISHING: u8 = 2;
+const SUPERSEDED: u8 = 3;
 const CANCEL_MESSAGE: &str = "操作已取消。";
+const SUPERSEDED_MESSAGE: &str = "已开始新的扫描。";
 
 #[derive(Default, Clone)]
 pub struct DiskUsageState {
@@ -28,7 +30,27 @@ pub struct DiskUsageState {
 #[derive(Default)]
 struct DiskCache {
     latest: Option<Uuid>,
+    latest_status: Option<Arc<AtomicU8>>,
     snapshot: Option<Arc<disk::Snapshot>>,
+}
+
+impl DiskUsageState {
+    /// 登记新的根目录磁盘扫描，并立即通知被替代的旧扫描在下一检查点停止读盘。
+    fn register_disk_scan(&self, job_id: Uuid, status: Arc<AtomicU8>) {
+        let mut cache = self.disk.lock().unwrap();
+        if cache.latest != Some(job_id) {
+            if let Some(previous) = cache.latest_status.as_ref() {
+                let _ = previous.compare_exchange(
+                    RUNNING,
+                    SUPERSEDED,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        cache.latest = Some(job_id);
+        cache.latest_status = Some(status);
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -80,10 +102,17 @@ impl Job {
 
     #[cfg(test)]
     fn for_test() -> Self {
+        Self::for_test_in(&DiskUsageState::default(), Uuid::nil())
+    }
+
+    #[cfg(test)]
+    fn for_test_in(state: &DiskUsageState, id: Uuid) -> Self {
+        let status = Arc::new(AtomicU8::new(RUNNING));
+        state.jobs.lock().unwrap().insert(id, status.clone());
         Self {
-            state: DiskUsageState::default(),
-            id: Uuid::nil(),
-            status: Arc::new(AtomicU8::new(RUNNING)),
+            state: state.clone(),
+            id,
+            status,
             channel: None,
             last_update: Instant::now(),
             progress: InspectionProgress::default(),
@@ -91,16 +120,25 @@ impl Job {
     }
 
     fn checkpoint(&self) -> io::Result<()> {
-        if self.status.load(Ordering::Relaxed) == CANCELLED {
-            return Err(io::Error::other(CANCEL_MESSAGE));
+        match self.status.load(Ordering::Relaxed) {
+            CANCELLED => Err(io::Error::other(CANCEL_MESSAGE)),
+            SUPERSEDED => Err(io::Error::other(SUPERSEDED_MESSAGE)),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn begin_finish(&mut self) -> io::Result<()> {
-        self.status
-            .compare_exchange(RUNNING, FINISHING, Ordering::Relaxed, Ordering::Relaxed)
-            .map_err(|_| io::Error::other(CANCEL_MESSAGE))?;
+        if let Err(actual) =
+            self.status
+                .compare_exchange(RUNNING, FINISHING, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            let message = if actual == SUPERSEDED {
+                SUPERSEDED_MESSAGE
+            } else {
+                CANCEL_MESSAGE
+            };
+            return Err(io::Error::other(message));
+        }
         self.progress.finishing = true;
         self.publish();
         Ok(())
@@ -123,6 +161,10 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         self.state.jobs.lock().unwrap().remove(&self.id);
+        let mut cache = self.state.disk.lock().unwrap();
+        if cache.latest == Some(self.id) {
+            cache.latest_status = None;
+        }
     }
 }
 
@@ -170,8 +212,19 @@ pub async fn inspect_base64_text(
     text: String,
     output_path: Option<std::path::PathBuf>,
 ) -> Result<codecs::Conversion, String> {
+    let busy = if output_path.is_some() {
+        Some(crate::sync::try_acquire_busy_guard(
+            "配置正在恢复或应用正在更新，请稍后重试",
+        )?)
+    } else {
+        None
+    };
     let mut job = Job::start(&state, job_id, progress)?;
-    background(move || codecs::convert_text(direction, text, output_path, &mut job)).await
+    background(move || {
+        let _busy = busy;
+        codecs::convert_text(direction, text, output_path, &mut job)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -183,8 +236,19 @@ pub async fn inspect_base64_file(
     input_path: std::path::PathBuf,
     output_path: Option<std::path::PathBuf>,
 ) -> Result<codecs::Conversion, String> {
+    let busy = if output_path.is_some() {
+        Some(crate::sync::try_acquire_busy_guard(
+            "配置正在恢复或应用正在更新，请稍后重试",
+        )?)
+    } else {
+        None
+    };
     let mut job = Job::start(&state, job_id, progress)?;
-    background(move || codecs::convert_file(direction, input_path, output_path, &mut job)).await
+    background(move || {
+        let _busy = busy;
+        codecs::convert_file(direction, input_path, output_path, &mut job)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -195,7 +259,7 @@ pub async fn inspect_disk_scan(
     path: std::path::PathBuf,
 ) -> Result<disk::DiskPage, String> {
     let mut job = Job::start(&state, job_id, progress)?;
-    job.state.disk.lock().unwrap().latest = Some(job_id);
+    job.state.register_disk_scan(job_id, job.status.clone());
     background(move || {
         let snapshot = Arc::new(disk::scan(path, &mut job)?);
         let page = snapshot.page(job_id, 0, 0)?;
@@ -203,8 +267,9 @@ pub async fn inspect_disk_scan(
         let previous = {
             let mut cache = job.state.disk.lock().unwrap();
             if cache.latest != Some(job_id) {
-                return Err("已开始新的扫描。".into());
+                return Err(SUPERSEDED_MESSAGE.into());
             }
+            cache.latest_status = None;
             cache.snapshot.replace(snapshot)
         };
         drop(previous);

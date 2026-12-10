@@ -20,6 +20,8 @@ use std::{
 
 const LIMIT: usize = 200_000;
 const PAGE_SIZE: usize = 80;
+const INDEX_BLOCK_TARGET: usize = 512;
+const INDEX_BLOCK_MAX: usize = 1024;
 static RENAME: Slot = Slot::new();
 static ORGANIZE: Slot = Slot::new();
 
@@ -156,12 +158,231 @@ impl Entry {
     }
 }
 
+/// 按行号严格升序维护的分块稳定索引，消除工具箱筛选页在互斥锁内全表扫描 20 万行的热点。
+#[derive(Default)]
+struct SortedRowIndex {
+    blocks: Vec<Vec<usize>>,
+    len: usize,
+}
+
+impl SortedRowIndex {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push_sorted(&mut self, index: usize) {
+        if let Some(last) = self.blocks.last_mut() {
+            if last.last().is_none_or(|&tail| index > tail) {
+                last.push(index);
+                self.len += 1;
+                if last.len() >= INDEX_BLOCK_MAX {
+                    let split = last.split_off(INDEX_BLOCK_TARGET);
+                    self.blocks.push(split);
+                }
+                return;
+            }
+        }
+        self.insert(index);
+    }
+
+    fn insert(&mut self, index: usize) {
+        if self.blocks.is_empty() {
+            self.blocks.push(vec![index]);
+            self.len += 1;
+            return;
+        }
+        let block_idx = self
+            .blocks
+            .partition_point(|block| *block.last().unwrap() < index)
+            .min(self.blocks.len() - 1);
+        let block = &mut self.blocks[block_idx];
+        match block.binary_search(&index) {
+            Ok(_) => return,
+            Err(pos) => {
+                block.insert(pos, index);
+                self.len += 1;
+            }
+        }
+        if block.len() >= INDEX_BLOCK_MAX {
+            let split = block.split_off(INDEX_BLOCK_TARGET);
+            self.blocks.insert(block_idx + 1, split);
+        }
+    }
+
+    fn remove(&mut self, index: usize) -> bool {
+        let block_idx = self
+            .blocks
+            .partition_point(|block| *block.last().unwrap() < index);
+        if block_idx >= self.blocks.len() {
+            return false;
+        }
+        let block = &mut self.blocks[block_idx];
+        let Ok(pos) = block.binary_search(&index) else {
+            return false;
+        };
+        block.remove(pos);
+        self.len -= 1;
+        if block.is_empty() {
+            self.blocks.remove(block_idx);
+        }
+        true
+    }
+
+    fn page(&self, offset: usize, limit: usize) -> Vec<usize> {
+        if offset >= self.len || limit == 0 {
+            return Vec::new();
+        }
+        let mut remaining_skip = offset;
+        let mut result = Vec::with_capacity(limit.min(self.len - offset));
+        for block in &self.blocks {
+            if remaining_skip >= block.len() {
+                remaining_skip -= block.len();
+                continue;
+            }
+            let take_end = block.len().min(remaining_skip + (limit - result.len()));
+            result.extend_from_slice(&block[remaining_skip..take_end]);
+            remaining_skip = 0;
+            if result.len() == limit {
+                break;
+            }
+        }
+        result
+    }
+
+    fn take_all(&mut self) -> Vec<Vec<usize>> {
+        self.len = 0;
+        std::mem::take(&mut self.blocks)
+    }
+
+    fn merge_sorted_blocks(&mut self, other_blocks: Vec<Vec<usize>>) {
+        if other_blocks.is_empty() {
+            return;
+        }
+        let other_len: usize = other_blocks.iter().map(Vec::len).sum();
+        if self.len == 0 {
+            self.blocks = other_blocks;
+            self.len = other_len;
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.len + other_len);
+        let mut left = self
+            .blocks
+            .iter()
+            .flat_map(|b| b.iter().copied())
+            .peekable();
+        let mut right = other_blocks
+            .into_iter()
+            .flat_map(Vec::into_iter)
+            .peekable();
+        loop {
+            match (left.peek().copied(), right.peek().copied()) {
+                (Some(l), Some(r)) => {
+                    if l < r {
+                        merged.push(l);
+                        left.next();
+                    } else if r < l {
+                        merged.push(r);
+                        right.next();
+                    } else {
+                        merged.push(l);
+                        left.next();
+                        right.next();
+                    }
+                }
+                (Some(l), None) => {
+                    merged.push(l);
+                    left.next();
+                }
+                (None, Some(r)) => {
+                    merged.push(r);
+                    right.next();
+                }
+                (None, None) => break,
+            }
+        }
+        self.len = merged.len();
+        self.blocks = merged
+            .chunks(INDEX_BLOCK_TARGET)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+    }
+}
+
+#[derive(Default)]
+struct StatusIndices {
+    ready: SortedRowIndex,
+    skipped: SortedRowIndex,
+    failed: SortedRowIndex,
+    done: SortedRowIndex,
+    cancelled: SortedRowIndex,
+}
+
+impl StatusIndices {
+    fn bucket(&self, status: Status) -> &SortedRowIndex {
+        match status {
+            Status::Ready => &self.ready,
+            Status::Skipped => &self.skipped,
+            Status::Failed => &self.failed,
+            Status::Done => &self.done,
+            Status::Cancelled => &self.cancelled,
+        }
+    }
+
+    fn bucket_mut(&mut self, status: Status) -> &mut SortedRowIndex {
+        match status {
+            Status::Ready => &mut self.ready,
+            Status::Skipped => &mut self.skipped,
+            Status::Failed => &mut self.failed,
+            Status::Done => &mut self.done,
+            Status::Cancelled => &mut self.cancelled,
+        }
+    }
+}
+
 struct Report {
+    version: u64,
     phase: Phase,
     error: String,
     rows: Vec<Row>,
     counts: Counts,
+    status_indices: StatusIndices,
     plan: Option<Plan>,
+}
+
+impl Report {
+    fn bump_version(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn page(&self, offset: usize, filter: Option<Status>, cancelling: bool, examined: usize) -> Page {
+        let (visible, rows) = match filter {
+            Some(status) => {
+                let bucket = self.status_indices.bucket(status);
+                let indices = bucket.page(offset, PAGE_SIZE);
+                let rows = indices
+                    .into_iter()
+                    .map(|idx| self.rows[idx].clone())
+                    .collect();
+                (bucket.len(), rows)
+            }
+            None => {
+                let start = offset.min(self.rows.len());
+                let end = (start + PAGE_SIZE).min(self.rows.len());
+                (self.rows.len(), self.rows[start..end].to_vec())
+            }
+        };
+        Page {
+            version: self.version,
+            phase: self.phase,
+            cancelling,
+            examined,
+            total: self.rows.len(),
+            visible,
+            counts: self.counts,
+            error: self.error.clone(),
+            rows,
+        }
+    }
 }
 
 struct Job {
@@ -178,10 +399,12 @@ impl Job {
             cancel: AtomicBool::new(false),
             examined: AtomicUsize::new(0),
             report: Mutex::new(Report {
+                version: 0,
                 phase: Phase::Preparing,
                 error: String::new(),
                 rows: Vec::new(),
                 counts: Counts::default(),
+                status_indices: StatusIndices::default(),
                 plan: None,
             }),
         }
@@ -199,21 +422,35 @@ impl Job {
     }
 
     fn append(&self, rows: Vec<Row>) {
+        if rows.is_empty() {
+            return;
+        }
         let mut report = self.report.lock().unwrap();
-        for row in &rows {
+        let base_index = report.rows.len();
+        for (offset, row) in rows.iter().enumerate() {
             *report.counts.count(row.status) += 1;
+            report
+                .status_indices
+                .bucket_mut(row.status)
+                .push_sorted(base_index + offset);
         }
         report.rows.extend(rows);
+        report.bump_version();
     }
 
     fn update(&self, index: usize, status: Status, message: impl Into<String>) {
         let mut report = self.report.lock().unwrap();
         let previous = report.rows[index].status;
-        *report.counts.count(previous) -= 1;
-        *report.counts.count(status) += 1;
+        if previous != status {
+            *report.counts.count(previous) -= 1;
+            *report.counts.count(status) += 1;
+            report.status_indices.bucket_mut(previous).remove(index);
+            report.status_indices.bucket_mut(status).insert(index);
+        }
         let row = &mut report.rows[index];
         row.status = status;
         row.message = message.into();
+        report.bump_version();
     }
 
     fn finish(&self, result: Result<Option<Plan>, String>) {
@@ -240,15 +477,26 @@ impl Job {
             }
         };
         if let Some((status, message)) = pending {
-            for row in &mut report.rows {
-                if row.status == Status::Ready {
+            let ready_blocks = report.status_indices.ready.take_all();
+            let mut moved_count = 0usize;
+            for block in &ready_blocks {
+                for &idx in block {
+                    let row = &mut report.rows[idx];
                     row.status = status;
                     row.message = message.into();
+                    moved_count += 1;
                 }
             }
-            let ready = std::mem::take(&mut report.counts.ready);
-            *report.counts.count(status) += ready;
+            if moved_count > 0 {
+                report.counts.ready = 0;
+                *report.counts.count(status) += moved_count;
+                report
+                    .status_indices
+                    .bucket_mut(status)
+                    .merge_sorted_blocks(ready_blocks);
+            }
         }
+        report.bump_version();
     }
 }
 
@@ -286,6 +534,7 @@ impl Slot {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
+    version: u64,
     phase: Phase,
     cancelling: bool,
     examined: usize,
@@ -305,35 +554,12 @@ pub fn file_toolbox_page(
 ) -> Result<Page, String> {
     let job = tool.slot().get(&id)?;
     let report = job.report.lock().unwrap();
-    let mut counts = report.counts;
-    let (visible, rows) = match filter {
-        Some(status) => (
-            *counts.count(status),
-            report
-                .rows
-                .iter()
-                .filter(|row| row.status == status)
-                .skip(offset)
-                .take(PAGE_SIZE)
-                .cloned()
-                .collect(),
-        ),
-        None => {
-            let start = offset.min(report.rows.len());
-            let end = (start + PAGE_SIZE).min(report.rows.len());
-            (report.rows.len(), report.rows[start..end].to_vec())
-        }
-    };
-    Ok(Page {
-        phase: report.phase,
-        cancelling: job.cancelled() && report.phase.busy(),
-        examined: job.examined.load(Relaxed),
-        total: report.rows.len(),
-        visible,
-        counts: report.counts,
-        error: report.error.clone(),
-        rows,
-    })
+    Ok(report.page(
+        offset,
+        filter,
+        job.cancelled() && report.phase.busy(),
+        job.examined.load(Relaxed),
+    ))
 }
 
 #[tauri::command]
@@ -391,11 +617,10 @@ pub fn file_toolbox_execute(app: tauri::AppHandle, tool: Tool, id: String) -> Re
     if report.phase != Phase::Ready || report.counts.ready == 0 {
         return Err("没有可执行的预览".into());
     }
-    let operation = crate::sync::PROJECT_OPERATIONS
-        .try_write()
-        .map_err(|_| "同步、配置或另一项批量操作正在进行，请稍后重试")?;
+    let operation = crate::sync::try_acquire_batch_write_guard()?;
     let plan = report.plan.take().ok_or("请重新预览")?;
     report.phase = Phase::Running;
+    report.bump_version();
     drop(report);
     drop(slot);
     tauri::async_runtime::spawn_blocking(move || {
@@ -668,7 +893,7 @@ fn validate_name(name: &str) -> Result<(), String> {
     {
         return Err("名称含有 Windows 不允许的字符，或以空格、点结尾".into());
     }
-    if crate::backup_webdav::validate_segment(name).is_err() {
+    if my_tauri_ui_kit_core::fs_ops::validate_single_segment(name).is_err() {
         return Err("名称是 Windows 保留设备名".into());
     }
     if !crate::sync::project_browser::visible_name(name) {

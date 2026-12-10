@@ -113,24 +113,17 @@ fn file_versions(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, Opti
     Ok(files)
 }
 
-#[cfg(windows)]
 pub(super) fn move_new(source: &Path, target: &Path) -> Result<()> {
-    use windows::Win32::Storage::FileSystem::MoveFileW;
-    let source = super::browser_drag::wide(source);
-    let target = super::browser_drag::wide(target);
-    unsafe {
-        MoveFileW(
-            windows::core::PCWSTR(source.as_ptr()),
-            windows::core::PCWSTR(target.as_ptr()),
-        )?;
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub(super) fn move_new(source: &Path, target: &Path) -> Result<()> {
-    require_new(target)?;
-    Ok(fs::rename(source, target)?)
+    my_tauri_ui_kit_core::fs_ops::move_no_replace(source, target).map_err(|err| match err.code {
+        my_tauri_ui_kit_core::KitErrorCode::Conflict => anyhow::Error::new(err).context(format!(
+            "目标位置已有同名文件或文件夹：{}",
+            target.file_name().unwrap_or_default().to_string_lossy()
+        )),
+        my_tauri_ui_kit_core::KitErrorCode::Unsupported => anyhow::Error::new(err).context(
+            "底层挂载或文件系统不支持原子防覆盖移动，已拒绝可能覆盖目标的移动操作",
+        ),
+        _ => anyhow::Error::new(err),
+    })
 }
 
 fn require_new(path: &Path) -> Result<()> {
@@ -439,5 +432,30 @@ fn edits_and_transfers_without_overwriting_or_leaving_the_project() -> Result<()
         },
     )?;
     assert!(!project.join("target").exists());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn move_new_atomically_refuses_to_overwrite_existing_target() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src.txt");
+    let dst = temp.path().join("dst.txt");
+    fs::write(&src, "incoming")?;
+    fs::write(&dst, "existing")?;
+
+    let err = move_new(&src, &dst).expect_err("must refuse overwriting existing destination");
+    assert_eq!(
+        err.downcast_ref::<my_tauri_ui_kit_core::KitError>()
+            .map(|e| e.code),
+        Some(my_tauri_ui_kit_core::KitErrorCode::Conflict)
+    );
+    assert_eq!(fs::read_to_string(&src)?, "incoming");
+    assert_eq!(fs::read_to_string(&dst)?, "existing");
+
+    let fresh = temp.path().join("fresh.txt");
+    move_new(&src, &fresh)?;
+    assert!(!src.exists());
+    assert_eq!(fs::read_to_string(&fresh)?, "incoming");
     Ok(())
 }

@@ -173,23 +173,21 @@ impl Folder {
         let source = self.path(key)?;
         let destination = self.path(target)?;
         fs::create_dir_all(destination.parent().context("缺少远端目标目录")?)?;
-        if !fs::symlink_metadata(&source)?.is_file() || destination.exists() {
+        if !fs::symlink_metadata(&source)?.is_file() {
             bail!("源文件或远端目标路径已变化");
         }
-        #[cfg(windows)]
-        {
-            use windows::{core::PCWSTR, Win32::Storage::FileSystem::MoveFileW};
-            let source_wide = super::browser_drag::wide(&source);
-            let destination_wide = super::browser_drag::wide(&destination);
-            unsafe {
-                MoveFileW(
-                    PCWSTR(source_wide.as_ptr()),
-                    PCWSTR(destination_wide.as_ptr()),
-                )?;
+        my_tauri_ui_kit_core::fs_ops::move_no_replace(&source, &destination).map_err(|err| {
+            match err.code {
+                my_tauri_ui_kit_core::KitErrorCode::Conflict
+                | my_tauri_ui_kit_core::KitErrorCode::NotFound => {
+                    anyhow::Error::new(err).context("源文件或远端目标路径已变化")
+                }
+                my_tauri_ui_kit_core::KitErrorCode::Unsupported => anyhow::Error::new(err).context(
+                    "底层挂载或文件系统不支持原子防覆盖移动，已拒绝移动，请手动处理冲突或重命名",
+                ),
+                _ => anyhow::Error::new(err),
             }
-        }
-        #[cfg(not(windows))]
-        fs::rename(&source, &destination)?;
+        })?;
         let moved = self
             .read(target)
             .and_then(|file| file.map(sha256).transpose());
@@ -365,4 +363,39 @@ pub(super) fn is_link(metadata: &Metadata) -> bool {
     }
     #[cfg(not(windows))]
     false
+}
+
+#[cfg(test)]
+#[test]
+fn move_file_atomically_refuses_to_overwrite_existing_target() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = Folder(temp.path().to_path_buf());
+    fs::write(temp.path().join("source.txt"), b"source-body")?;
+    fs::write(temp.path().join("occupied.txt"), b"occupied-body")?;
+    let expected = Version {
+        hash: sha256(Box::new(File::open(temp.path().join("source.txt"))?))?,
+        tag: None,
+    };
+
+    let err = folder
+        .move_file("source.txt", "occupied.txt", &expected)
+        .expect_err("must not overwrite existing destination");
+    assert_eq!(
+        err.downcast_ref::<my_tauri_ui_kit_core::KitError>()
+            .map(|e| e.code),
+        Some(my_tauri_ui_kit_core::KitErrorCode::Conflict)
+    );
+    assert_eq!(fs::read(temp.path().join("source.txt"))?, b"source-body");
+    assert_eq!(
+        fs::read(temp.path().join("occupied.txt"))?,
+        b"occupied-body"
+    );
+
+    folder.move_file("source.txt", "nested/moved.txt", &expected)?;
+    assert!(!temp.path().join("source.txt").exists());
+    assert_eq!(
+        fs::read(temp.path().join("nested/moved.txt"))?,
+        b"source-body"
+    );
+    Ok(())
 }

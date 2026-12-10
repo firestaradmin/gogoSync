@@ -2,13 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    // 在 Linux 上设置 WebKit 环境变量以解决 DMA-BUF 渲染问题
-    // 某些 Linux 系统（如 Debian 13.2、Nvidia GPU）上 WebKitGTK 的 DMA-BUF 渲染器可能导致白屏/黑屏
+    // 在 Linux 上按需处理 WebKitGTK + NVIDIA 显式同步兼容问题
     // 参考: https://github.com/tauri-apps/tauri/issues/9394
     #[cfg(target_os = "linux")]
     {
-        std::env::set_var("GDK_BACKEND", "wayland");
-        // 检测是否需要设置 NVIDIA 显式同步禁用标志
+        // 不无条件覆盖 GDK_BACKEND，尊重用户与桌面会话的默认后端选择（X11 / Wayland）
         if should_disable_explicit_sync() {
             // 设置环境变量，对整个进程生效
             std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");

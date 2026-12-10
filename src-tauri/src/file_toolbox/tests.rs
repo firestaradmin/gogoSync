@@ -1831,3 +1831,91 @@ fn organize_case_equivalent_parent_dirs_share_planned_directory_and_succeed() {
         );
     }
 }
+
+#[test]
+fn status_index_pagination_matches_linear_scan_across_appends_updates_and_cancel() {
+    let job = Job::new();
+    let total_rows = 2_600usize;
+    let mut batch = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let mut row = Row::new(
+            Path::new(&format!("src-{idx:05}.txt")),
+            Some(Path::new(&format!("dst-{idx:05}.txt"))),
+            Some(idx as u64),
+        );
+        if idx % 17 == 0 {
+            row = row.with(Status::Skipped, "skip");
+        } else if idx % 19 == 0 {
+            row = row.with(Status::Failed, "pre-fail");
+        }
+        batch.push(row);
+    }
+    job.append(batch);
+    let v_after_append = job.report.lock().unwrap().version;
+    assert!(v_after_append > 0);
+
+    // 乱序更新状态，跨越多块边界触发分块插入/删除
+    for idx in (0..total_rows).step_by(3).rev() {
+        let next = if idx % 6 == 0 {
+            Status::Done
+        } else if idx % 9 == 0 {
+            Status::Failed
+        } else {
+            Status::Skipped
+        };
+        job.update(idx, next, format!("updated-{idx}"));
+    }
+    let v_after_updates = job.report.lock().unwrap().version;
+    assert!(v_after_updates > v_after_append);
+
+    let assert_matches_linear = |job: &Job| {
+        let report = job.report.lock().unwrap();
+        for filter in [
+            None,
+            Some(Status::Ready),
+            Some(Status::Skipped),
+            Some(Status::Failed),
+            Some(Status::Done),
+            Some(Status::Cancelled),
+        ] {
+            let expected_all: Vec<&Row> = match filter {
+                Some(status) => report
+                    .rows
+                    .iter()
+                    .filter(|row| row.status == status)
+                    .collect(),
+                None => report.rows.iter().collect(),
+            };
+            for offset in [0, PAGE_SIZE, PAGE_SIZE * 5, expected_all.len().saturating_sub(10), expected_all.len() + 10] {
+                let page = report.page(offset, filter, false, total_rows);
+                assert_eq!(page.version, report.version);
+                assert_eq!(page.visible, expected_all.len(), "filter={filter:?}");
+                let expected_slice: Vec<(&str, Status, &str)> = expected_all
+                    .iter()
+                    .skip(offset)
+                    .take(PAGE_SIZE)
+                    .map(|row| (row.source.as_str(), row.status, row.message.as_str()))
+                    .collect();
+                let actual_slice: Vec<(&str, Status, &str)> = page
+                    .rows
+                    .iter()
+                    .map(|row| (row.source.as_str(), row.status, row.message.as_str()))
+                    .collect();
+                assert_eq!(
+                    actual_slice, expected_slice,
+                    "mismatch for filter={filter:?}, offset={offset}"
+                );
+            }
+        }
+    };
+
+    assert_matches_linear(&job);
+
+    // 模拟取消：所有剩余 Ready 行合并归入 Cancelled，仍须保持行号升序与计数一致
+    job.cancel.store(true, Relaxed);
+    job.finish(Ok(None));
+    let v_after_cancel = job.report.lock().unwrap().version;
+    assert!(v_after_cancel > v_after_updates);
+    assert_eq!(job.report.lock().unwrap().counts.ready, 0);
+    assert_matches_linear(&job);
+}

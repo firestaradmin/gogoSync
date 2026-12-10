@@ -2237,3 +2237,65 @@ fn linked_worktrees_share_an_operation_lock_and_protected_metadata() -> Result<(
         .is_err());
     Ok(())
 }
+
+#[test]
+fn lightweight_git_schedule_query_ignores_status_json_and_running_repos() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    for (id, settings, last_attempt, last_check, status) in [
+        (
+            "due-sync",
+            serde_json::json!({"autoSync": true, "syncMinutes": 10, "autoRefresh": true, "refreshMinutes": 5}),
+            Some(1000i64),
+            Some(1000i64),
+            Some("{corrupted-status-blob"),
+        ),
+        (
+            "due-refresh",
+            serde_json::json!({"autoSync": false, "syncMinutes": 10, "autoRefresh": true, "refreshMinutes": 5}),
+            None,
+            Some(1200i64),
+            Some("{also-corrupted"),
+        ),
+        (
+            "not-due",
+            serde_json::json!({"autoSync": true, "syncMinutes": 10, "autoRefresh": true, "refreshMinutes": 5}),
+            Some(1500i64),
+            Some(1500i64),
+            None,
+        ),
+        (
+            "running",
+            serde_json::json!({"autoSync": true, "syncMinutes": 10, "autoRefresh": false, "refreshMinutes": 5}),
+            Some(1000i64),
+            None,
+            None,
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO repositories(id, name, path, root) VALUES(?1, ?1, ?1, ?1)",
+            [id],
+        )?;
+        db.execute(
+            "INSERT INTO repository_state(id, settings, updated, last_attempt, last_check, status) VALUES(?1, ?2, 1, ?3, ?4, ?5)",
+            params![id, settings.to_string(), last_attempt, last_check, status],
+        )?;
+    }
+
+    let running: std::collections::HashSet<String> = ["running".to_string()].into_iter().collect();
+    let due = due_schedule_entries(&db, &running, 1700)?;
+    assert_eq!(
+        due,
+        vec![
+            ScheduledGitWork {
+                id: "due-sync".into(),
+                mode: Some(Mode::Sync),
+            },
+            ScheduledGitWork {
+                id: "due-refresh".into(),
+                mode: None,
+            },
+        ]
+    );
+    Ok(())
+}

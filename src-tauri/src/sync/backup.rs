@@ -1,5 +1,6 @@
 use super::{history, parse_project, tags, trash, webdav::WebDav, Project, RemoteKind, SyncStore};
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use my_tauri_ui_kit_core::tauri_shell::backup::BackupProfile;
 use rusqlite::{params, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path};
@@ -7,6 +8,45 @@ use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 pub const LEGACY_PREFIX: Option<&str> = Some("gogosync");
+
+/// gogoSync 业务配置备份扩展点（实现 Kit `BackupProfile`，将同步项目、标签及保留期纳入快照）。
+#[derive(Default)]
+pub struct GogoSyncBackupProfile;
+
+impl BackupProfile for GogoSyncBackupProfile {
+    fn legacy_prefix(&self) -> Option<&str> {
+        LEGACY_PREFIX
+    }
+
+    fn filter_label(&self) -> &str {
+        "gogoSync 配置备份"
+    }
+
+    fn capture(&self, app: &AppHandle) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let extra = capture(app)?;
+        match serde_json::to_value(extra)? {
+            serde_json::Value::Object(map) => Ok(map),
+            _ => Err(anyhow!("配置备份扩展字段不是有效的 JSON 对象")),
+        }
+    }
+
+    fn validate(&self, extra: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+        let parsed: Extra = serde_json::from_value(serde_json::Value::Object(extra.clone()))
+            .context("无法识别此配置备份")?;
+        validate(&parsed)
+    }
+
+    fn apply(
+        &self,
+        app: &AppHandle,
+        extra: serde_json::Map<String, serde_json::Value>,
+        write_settings: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let parsed: Extra = serde_json::from_value(serde_json::Value::Object(extra))
+            .context("无法识别此配置备份")?;
+        apply(app, parsed, || write_settings())
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct ProjectConfig {
@@ -227,6 +267,16 @@ mod tests {
         assert_eq!(trash::retention(&db)?, 6);
         let count: u32 = db.query_row("SELECT count(*) FROM project_tags", [], |row| row.get(0))?;
         assert_eq!(count, 2);
+
+        // 验证 GogoSyncBackupProfile trait 接线（legacy_prefix / filter_label / validate）
+        let profile = GogoSyncBackupProfile;
+        assert_eq!(profile.legacy_prefix(), Some("gogosync"));
+        assert!(!profile.filter_label().is_empty());
+        let extra_map = serde_json::to_value(&snapshot)?
+            .as_object()
+            .cloned()
+            .expect("extra json object");
+        profile.validate(&extra_map)?;
         Ok(())
     }
 }

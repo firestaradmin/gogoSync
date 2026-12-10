@@ -126,7 +126,7 @@ fn apply(db: &mut Connection, edit: TagEdit) -> Result<Vec<Tag>> {
 
 #[tauri::command]
 pub async fn list_sync_tags(app: AppHandle) -> Result<Vec<Tag>, String> {
-    background(move || list(&app.state::<SyncStore>().connect()?)).await
+    background_read(move || list(&app.state::<SyncStore>().connect()?)).await
 }
 
 #[tauri::command]

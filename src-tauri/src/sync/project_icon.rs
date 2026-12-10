@@ -239,7 +239,7 @@ pub async fn read_sync_project_icon(
     id: String,
     hash: String,
 ) -> Result<Option<String>, String> {
-    background(move || {
+    background_read(move || {
         let store = app.state::<SyncStore>();
         let project = SyncStore::get(&store.connect()?, &id)?;
         let Some(path) = project.icon.path()? else {

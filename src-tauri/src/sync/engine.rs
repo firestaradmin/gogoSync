@@ -351,7 +351,7 @@ impl Remote {
             Self::Filesystem(root, _) => fs::symlink_metadata(&root.0)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             Self::Dav(dav) => dav.check_root().is_err_and(|error| {
-                error.downcast_ref::<crate::backup_webdav::WebDavStatus>()
+                error.downcast_ref::<super::webdav_client::WebDavStatus>()
                     .is_some_and(|response| response.status == reqwest::StatusCode::NOT_FOUND)
             }),
         }
@@ -538,7 +538,7 @@ fn probe(
             if id.is_none() {
                 if let Remote::Dav(dav) = &remote {
                     dav.check_root().map_err(|error| {
-                        if error.downcast_ref::<crate::backup_webdav::WebDavStatus>()
+                        if error.downcast_ref::<super::webdav_client::WebDavStatus>()
                             .is_some_and(|response| response.status == reqwest::StatusCode::NOT_FOUND)
                         {
                             error.context(RemotePathMissing)
@@ -1721,7 +1721,7 @@ pub fn is_internal(name: &str) -> bool {
     name.eq_ignore_ascii_case(CONTROL) || name.to_ascii_lowercase().starts_with(".gogosync-tmp-")
 }
 
-pub use crate::backup_webdav::validate_segment;
+pub use super::webdav_client::validate_segment;
 
 fn check_case(paths: &BTreeSet<&String>) -> Result<()> {
     let mut names = BTreeMap::new();

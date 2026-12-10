@@ -2,148 +2,64 @@ mod file_inspection;
 mod file_toolbox;
 mod sync;
 mod tool_images;
+
+use std::sync::Arc;
+
+use my_tauri_ui_kit_core::{
+    tauri_shell::{
+        self,
+        backup::{self as config_backup, BackupState},
+        desktop::{self, TrayConfig},
+        startup, CapabilityStatus, ShellHooks, ShellState,
+    },
+    KitError, KitResult,
+};
 use sync::git_projects;
-#[cfg(desktop)]
-#[path = "../../my-tauri-ui-kit/templates/window-tray/tray.rs"]
-mod tray;
-use sync::PROJECT_OPERATIONS;
-use sync::backup as backup_profile;
-#[path = "../../my-tauri-ui-kit/templates/config-backup/backup.rs"]
-mod config_backup;
-#[path = "../../my-tauri-ui-kit/templates/config-backup/webdav.rs"]
-mod backup_webdav;
-#[path = "../../my-tauri-ui-kit/templates/windows-startup/startup.rs"]
-mod startup;
-#[cfg(windows)]
-#[path = "../../my-tauri-ui-kit/templates/github-release/updater.rs"]
-mod updates;
-
-use std::fs;
 use tauri::Manager;
-use tauri_plugin_window_state::StateFlags;
 
-const SETTINGS_FILE: &str = "settings.json";
+struct GogoSyncShellHooks;
 
-fn settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("failed to get app data dir: {e}"))?;
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create app data dir: {e}"))?;
-    Ok(dir.join(SETTINGS_FILE))
-}
-
-#[tauri::command]
-fn load_settings(app: tauri::AppHandle) -> Result<String, String> {
-    let path = settings_path(&app)?;
-    match fs::read_to_string(&path) {
-        Ok(content) => Ok(content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("failed to read settings: {e}")),
+impl ShellHooks for GogoSyncShellHooks {
+    fn acquire_mutation_guard(&self) -> KitResult<Box<dyn Send + Sync>> {
+        let guard = sync::PROJECT_OPERATIONS
+            .try_read()
+            .map_err(|_| KitError::busy("配置正在恢复或应用正在更新"))?;
+        Ok(Box::new(guard))
     }
-}
 
-#[tauri::command]
-fn save_settings(app: tauri::AppHandle, settings: String) -> Result<(), String> {
-    let _operation = sync::PROJECT_OPERATIONS
-        .try_read()
-        .map_err(|_| "配置正在恢复或应用正在更新")?;
-    let path = settings_path(&app)?;
-    serde_json::from_str::<serde_json::Value>(&settings)
-        .map_err(|e| format!("settings is not valid JSON: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    let backup = path.with_extension("json.bak");
-    fs::write(&tmp, settings).map_err(|e| format!("failed to write temporary settings: {e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(&backup);
-        fs::rename(&path, &backup).map_err(|e| format!("failed to stage settings backup: {e}"))?;
+    fn acquire_exclusive_operation(&self) -> KitResult<Box<dyn Send + Sync>> {
+        let guard = sync::PROJECT_OPERATIONS
+            .try_write()
+            .map_err(|_| KitError::busy("同步、工具箱或后台任务正在执行，请完成后再试"))?;
+        Ok(Box::new(guard))
     }
-    if let Err(err) = fs::rename(&tmp, &path) {
-        let _ = fs::rename(&backup, &path);
-        return Err(format!("failed to replace settings: {err}"));
-    }
-    let _ = fs::remove_file(&backup);
-    crate::config_backup::changed(&app);
-    Ok(())
-}
 
-#[tauri::command]
-fn save_wallpaper(
-    app: tauri::AppHandle,
-    data: Vec<u8>,
-    extension: String,
-    old_name: Option<String>,
-) -> Result<String, String> {
-    let _operation = sync::PROJECT_OPERATIONS
-        .try_read()
-        .map_err(|_| "配置正在恢复或应用正在更新")?;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("failed to get app data dir: {e}"))?
-        .join("wallpapers");
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create wallpaper dir: {e}"))?;
-    let ext = extension
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect::<String>();
-    let ext = if ext.is_empty() {
-        "img".to_string()
-    } else {
-        ext
-    };
-    let name = format!(
-        "wallpaper-{}.{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-        ext
-    );
-    fs::write(dir.join(&name), data).map_err(|e| format!("failed to save wallpaper: {e}"))?;
-    if let Some(old) =
-        old_name.filter(|name| !name.is_empty() && !name.contains('/') && !name.contains('\\'))
-    {
-        if old != name {
-            let _ = fs::remove_file(dir.join(old));
+    fn on_settings_changed(&self, app: &tauri::AppHandle) {
+        config_backup::changed(app);
+    }
+
+    fn native_drag_available(&self) -> CapabilityStatus {
+        #[cfg(windows)]
+        {
+            CapabilityStatus::available()
+        }
+        #[cfg(not(windows))]
+        {
+            CapabilityStatus::unavailable("拖出到系统文件管理器目前仅支持 Windows")
         }
     }
-    Ok(name)
-}
 
-#[tauri::command]
-fn delete_wallpaper(app: tauri::AppHandle, name: String) -> Result<(), String> {
-    let _operation = sync::PROJECT_OPERATIONS
-        .try_read()
-        .map_err(|_| "配置正在恢复或应用正在更新")?;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("failed to get app data dir: {e}"))?
-        .join("wallpapers");
-    if !name.contains('/') && !name.contains('\\') {
-        let _ = fs::remove_file(dir.join(name));
+    fn updater_capability(&self, app: &tauri::AppHandle) -> CapabilityStatus {
+        #[cfg(windows)]
+        {
+            tauri_shell::updater::capability_status(app)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = app;
+            CapabilityStatus::unavailable("当前平台暂未提供自动更新")
+        }
     }
-    Ok(())
-}
-
-#[tauri::command]
-fn resolve_wallpaper(app: tauri::AppHandle, name: String) -> Result<String, String> {
-    if name.contains('/') || name.contains('\\') {
-        return Err("invalid wallpaper name".into());
-    }
-    let path = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("failed to get app data dir: {e}"))?
-        .join("wallpapers")
-        .join(name);
-    if !path.is_file() {
-        return Err("wallpaper not found".into());
-    }
-    Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -151,19 +67,27 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
-/// 在系统文件管理器中显示 settings.json 所在目录
+#[cfg(desktop)]
 #[tauri::command]
-fn open_settings_dir(app: tauri::AppHandle) -> Result<(), String> {
-    let path = settings_path(&app)?;
-    let dir = path
-        .parent()
-        .ok_or_else(|| "failed to get settings dir".to_string())?;
-    tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|error| error.to_string())
+fn notify_tray_sync_result(app: tauri::AppHandle, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title("gogoSync · 同步所有项目")
+        .body(body)
+        .show()
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn is_debug_build() -> bool {
-    cfg!(debug_assertions) || tauri::is_dev()
+fn updates_supported(app: tauri::AppHandle) -> bool {
+    #[cfg(windows)]
+    return tauri_shell::updater::configured(&app);
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        false
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -172,20 +96,30 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
-            if cfg!(windows) && args.iter().skip(1).any(|arg| arg == startup::STARTUP_ARGUMENT) {
+            if cfg!(windows)
+                && args
+                    .iter()
+                    .skip(1)
+                    .any(|arg| arg == startup::STARTUP_ARGUMENT)
+            {
                 return;
             }
-            if let Err(error) = tray::reveal_main_window(app.clone()) {
+            if let Err(error) = desktop::focus_main_window(app, desktop::DEFAULT_MAIN_LABEL) {
                 eprintln!("[single-instance] {error}");
             }
         }))
         .plugin(tauri_plugin_notification::init())
-        .on_window_event(tray::keep_main_window);
+        .on_window_event(desktop::keep_main_window);
     #[cfg(windows)]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(updates::UpdateState::default());
+        .manage(tauri_shell::updater::UpdateState::default());
+
     builder
+        .manage(ShellState::new(Arc::new(GogoSyncShellHooks)))
+        .manage(BackupState::new(Arc::new(
+            sync::backup::GogoSyncBackupProfile,
+        )))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(file_inspection::DiskUsageState::default())
@@ -193,50 +127,49 @@ pub fn run() {
         // - 尺寸：由下方 setup 每次强制为默认值，避免历史尺寸越变越大
         // - 装饰：始终跟随 tauri.conf.json 的 decorations:false（自定义标题栏），
         //   避免恢复出原生标题栏
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(StateFlags::POSITION)
-                .with_denylist(&["tray-popup"])
-                .build(),
-        )
+        .plugin(desktop::window_state_plugin(&[desktop::POPUP_LABEL]))
         .setup(|app| {
             let store = sync::SyncStore::new(&app.path().app_data_dir()?)
                 .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             app.manage(store);
-            app.manage(config_backup::BackupState::default());
             config_backup::start(app.handle().clone())?;
             sync::start_scheduler(app.handle().clone())
                 .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             git_projects::sync_state::start_scheduler(app.handle().clone())
                 .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
             // 所有平台均使用自定义标题栏（tauri.conf.json 中 decorations: false）。
-            // Linux 下由组件自研拖拽（startDragging）移动窗口，与 clash-verge-rev 方案一致，
-            // 避免 Tauri 在 Wayland 上原生标题栏的兼容问题。
-            //
-            // Windows：补回 Aero Snap 所需窗口样式（拖到屏幕顶/边触发系统半屏/最大化）
-            #[cfg(target_os = "windows")]
-            enable_window_snap(app.handle());
+            // Windows 下补回 Aero Snap 所需窗口样式（拖到屏幕顶/边触发系统半屏/最大化）。
+            desktop::enable_window_snap(app.handle(), desktop::DEFAULT_MAIN_LABEL);
             #[cfg(desktop)]
             {
-                let tray_ready = match tray::setup(
+                let tray_ready = match desktop::setup_tray(
                     app.handle(),
-                    &[("tray-sync-all-requested", "同步所有项目")],
-                    Some("tray-popup.html"),
+                    TrayConfig {
+                        main_label: desktop::DEFAULT_MAIN_LABEL,
+                        actions: &[("tray-sync-all-requested", "同步所有项目")],
+                        popup_page: Some("tray-popup.html"),
+                    },
                 ) {
                     Ok(()) => true,
                     Err(error) => {
-                        eprintln!("[tray] 无法创建系统托盘：{error}");
+                        eprintln!(
+                            "[tray] 无法创建系统托盘：{}",
+                            my_tauri_ui_kit_core::redact_sensitive(&error.to_string())
+                        );
                         false
                     }
                 };
+                let shell_state = app.state::<ShellState>();
                 if !tray_ready
-                    || !startup::should_start_silently(|| load_settings(app.handle().clone()))
+                    || !startup::should_start_silently(|| {
+                        tauri_shell::load_settings_blocking(app.handle(), &shell_state)
+                    })
                 {
-                    tray::reveal_main_window(app.handle().clone())?;
+                    desktop::focus_main_window(app.handle(), desktop::DEFAULT_MAIN_LABEL)?;
                 }
             }
             #[cfg(not(desktop))]
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window(desktop::DEFAULT_MAIN_LABEL) {
                 window.show()?;
             }
             Ok(())
@@ -268,7 +201,8 @@ pub fn run() {
             git_projects::git_project_file,
             git_projects::edit_git_project_files,
             git_projects::drag_git_project_files,
-            is_debug_build,
+            tauri_shell::is_debug_build,
+            tauri_shell::get_platform_capabilities,
             config_backup::get_backup_settings,
             config_backup::save_backup_settings,
             config_backup::list_config_backups,
@@ -279,26 +213,26 @@ pub fn run() {
             config_backup::pick_config_backup_directory,
             startup::get_startup_enabled,
             #[cfg(desktop)]
-            tray::tray_available,
+            desktop::tray_available,
             #[cfg(desktop)]
-            tray::hide_main_window,
+            desktop::hide_main_window,
             #[cfg(desktop)]
-            tray::reveal_main_window,
+            desktop::reveal_main_window,
             #[cfg(desktop)]
-            tray::hide_tray_popup,
+            desktop::hide_tray_popup,
             #[cfg(desktop)]
-            quit_application,
+            desktop::quit_application,
             #[cfg(desktop)]
             notify_tray_sync_result,
             #[cfg(windows)]
             startup::set_startup_enabled,
             updates_supported,
             #[cfg(windows)]
-            updates::check_update,
+            tauri_shell::updater::check_update,
             #[cfg(windows)]
-            updates::download_update,
+            tauri_shell::updater::download_update,
             #[cfg(windows)]
-            updates::install_update,
+            tauri_shell::updater::install_update,
             sync::list_sync_projects,
             sync::tags::list_sync_tags,
             sync::tags::edit_sync_tag,
@@ -334,87 +268,66 @@ pub fn run() {
             sync::set_sync_trash_retention,
             sync::open_sync_local_folder,
             greet,
-            load_settings,
-            save_settings,
-            save_wallpaper,
-            delete_wallpaper,
-            resolve_wallpaper,
-            open_settings_dir
+            tauri_shell::load_settings,
+            tauri_shell::save_settings,
+            tauri_shell::save_wallpaper,
+            tauri_shell::delete_wallpaper,
+            tauri_shell::resolve_wallpaper,
+            tauri_shell::open_settings_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
 
-#[cfg(desktop)]
-#[tauri::command]
-fn quit_application(app: tauri::AppHandle) -> Result<(), String> {
-    tray::quit_when_idle(app, &PROJECT_OPERATIONS)
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-fn notify_tray_sync_result(app: tauri::AppHandle, body: String) -> Result<(), String> {
-    use tauri_plugin_notification::NotificationExt;
-    app.notification()
-        .builder()
-        .title("gogoSync · 同步所有项目")
-        .body(body)
-        .show()
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn updates_supported(app: tauri::AppHandle) -> bool {
-    #[cfg(windows)]
-    return updates::configured(&app);
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        false
-    }
-}
-
-/// Windows：为无边框窗口补回 Aero Snap 所需的窗口样式。
-///
-/// `decorations: false` 会剥掉 `WS_THICKFRAME`/`WS_MAXIMIZEBOX`，而系统 Snap
-/// （拖到屏幕顶=最大化、左右缘=半屏、Win+方向键）在原生移动循环里是按这些
-/// 样式门控的——不补样式则 `startDragging()` 只能移动窗口、不会触发 snap
-/// （见 tauri#2665）。补回样式后，前端组件自研拖拽（utils/window-drag.js →
-/// startDragging → WM_NCLBUTTONDOWN/HTCAPTION 模态循环）自动获得完整 snap。
-/// 拖拽区仍是 WebView 客户区，不引入非客户区吞事件问题。
-///
-/// 注：若实测窗口外缘出现 DWM 1px 边框线（Win10 上 WS_THICKFRAME 的副作用），
-/// 可再加 `DwmSetWindowAttribute(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED)`
-/// 隐藏（需补 `Win32_Graphics_Dwm` feature）。
-#[cfg(target_os = "windows")]
-fn enable_window_snap(app: &tauri::AppHandle) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use my_tauri_ui_kit_core::{
+        tauri_shell::{load_settings_from_store, save_settings_to_store},
+        JsonConfigStore, KitErrorCode,
     };
-    let Some(win) = app.get_webview_window("main") else {
-        return;
-    };
-    let Ok(hwnd) = win.hwnd() else {
-        return;
-    };
-    let hwnd = hwnd.0 as _; // tauri HWND → windows-sys HWND（适配 isize/*mut c_void 差异）
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_STYLE,
-            style | ((WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX) as isize),
+
+    #[test]
+    fn shell_hooks_enforce_raii_rw_exclusion_and_settings_recovery() {
+        let _serial = sync::GLOBAL_LOCK_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let hooks = GogoSyncShellHooks;
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonConfigStore::new(dir.path().join("settings.json"));
+
+        // 1. 正常保存两版配置并触发 .bak 备份
+        save_settings_to_store(&store, &hooks, r#"{"theme":"dark","v":1}"#).unwrap();
+        save_settings_to_store(&store, &hooks, r#"{"theme":"light","v":2}"#).unwrap();
+
+        // 2. 模拟主文件损坏，读取自动从 .bak 恢复
+        std::fs::write(store.path(), b"{broken-json").unwrap();
+        let recovered = load_settings_from_store(&store, &hooks).unwrap();
+        assert_eq!(recovered, r#"{"theme":"dark","v":1}"#);
+
+        // 3. RAII 守卫与独占操作双向互斥
+        let shared = hooks.acquire_mutation_guard().expect("shared guard");
+        assert_eq!(
+            hooks.acquire_exclusive_operation().err().unwrap().code,
+            KitErrorCode::Busy
         );
-        // 通知系统窗口样式已变更（否则样式修改不生效）
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        drop(shared);
+
+        let exclusive = hooks
+            .acquire_exclusive_operation()
+            .expect("exclusive guard");
+        assert_eq!(
+            hooks.acquire_mutation_guard().err().unwrap().code,
+            KitErrorCode::Busy
         );
+        assert_eq!(
+            save_settings_to_store(&store, &hooks, r#"{"theme":"dark","v":3}"#)
+                .unwrap_err()
+                .code,
+            KitErrorCode::Busy
+        );
+        drop(exclusive);
+
+        assert!(save_settings_to_store(&store, &hooks, r#"{"theme":"dark","v":3}"#).is_ok());
     }
 }

@@ -1,5 +1,12 @@
-use super::{changes, current_branch, git, remotes, verify_remote, Action, Repository, EVENT};
-use crate::sync::{background, now, SyncStore, PROJECT_OPERATIONS};
+#[cfg(test)]
+use super::remotes;
+use super::{
+    changes, current_branch, git, remotes_cached, verify_remote, Action, Change, ReadCache,
+    Repository, EVENT,
+};
+use crate::sync::{
+    background, now, try_acquire_sync_operation, BoundedSchedulerPool, SyncStore,
+};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -24,21 +31,36 @@ pub(super) struct TargetIdentity {
     fingerprint: String,
 }
 
-pub(super) fn remote_identity(root: &Path, remote: &str) -> Result<TargetIdentity> {
+pub(super) fn remote_identity_from_addresses(fetch: &str, push: &str) -> TargetIdentity {
     use sha2::{Digest, Sha256};
-    let (fetch, push) = super::remote_addresses(root, remote)?;
     let mut digest = Sha256::new();
     digest.update(fetch.as_bytes());
     digest.update([0]);
     digest.update(push.as_bytes());
-    Ok(TargetIdentity {
-        fetch_url: super::clean_remote_url(&fetch),
+    TargetIdentity {
+        fetch_url: super::clean_remote_url(fetch),
         fingerprint: format!("{:x}", digest.finalize()),
-    })
+    }
+}
+
+pub(super) fn remote_identity(root: &Path, remote: &str) -> Result<TargetIdentity> {
+    let (fetch, push) = super::remote_addresses(root, remote)?;
+    Ok(remote_identity_from_addresses(&fetch, &push))
 }
 
 fn target_identity(root: &Path, target: &Target) -> Result<TargetIdentity> {
     remote_identity(root, &target.remote)
+}
+
+fn target_identity_cached(
+    root: &Path,
+    target: &Target,
+    cache: Option<&mut ReadCache>,
+) -> Result<TargetIdentity> {
+    match cache {
+        Some(cache) => cache.remote_identity(root, &target.remote),
+        None => target_identity(root, target),
+    }
 }
 
 impl Target {
@@ -275,21 +297,29 @@ pub(super) fn read_state(db: &Connection, id: &str) -> Result<ProjectState> {
 }
 
 pub(super) fn list(app: &AppHandle, db: &Connection) -> Result<Vec<Repository>> {
+    // 先拷贝运行状态并释放互斥锁，再查库并解析每条记录的 settings / status JSON。
+    let active_snapshot: std::collections::HashMap<String, bool> = {
+        let store = app.state::<SyncStore>();
+        let active = store
+            .active
+            .lock()
+            .map_err(|_| anyhow::anyhow!("项目状态不可用"))?;
+        active
+            .iter()
+            .map(|(id, run)| (id.clone(), matches!(run, crate::sync::ActiveRun::Status)))
+            .collect()
+    };
     let mut statement = db.prepare(
         "SELECT r.id,r.name,r.path,s.settings,s.pinned,s.updated,s.last_attempt,s.status,s.last_check
          FROM repositories r LEFT JOIN repository_state s ON r.id=s.id
          ORDER BY s.pinned DESC, MAX(COALESCE(s.updated,0), COALESCE(s.last_attempt,0)) DESC, r.name COLLATE NOCASE, r.path",
     )?;
-    let active = app.state::<SyncStore>();
-    let active = active
-        .active
-        .lock()
-        .map_err(|_| anyhow::anyhow!("项目状态不可用"))?;
     let rows = statement.query_map([], |row| {
         let id: String = row.get(0)?;
         let mut state = row_state(row, 3)?;
-        state.running = active.contains_key(&id);
-        state.checking = matches!(active.get(&id), Some(crate::sync::ActiveRun::Status));
+        let checking = active_snapshot.get(&id).copied();
+        state.running = checking.is_some();
+        state.checking = checking.unwrap_or(false);
         state.updated = state.updated.max(state.last_attempt.unwrap_or_default());
         Ok(Repository {
             id,
@@ -299,6 +329,54 @@ pub(super) fn list(app: &AppHandle, db: &Connection) -> Result<Vec<Repository>> 
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ScheduledGitWork {
+    id: String,
+    mode: Option<Mode>,
+}
+
+fn due_schedule_entries(
+    db: &Connection,
+    running_ids: &std::collections::HashSet<String>,
+    current_time: u64,
+) -> Result<Vec<ScheduledGitWork>> {
+    // 轻量调度查询：仅读取 id、开关、间隔与上次执行时间，绝不解析完整 status/targets JSON。
+    let mut statement = db.prepare(
+        "SELECT r.id,
+                COALESCE(json_extract(s.settings, '$.autoSync'), 0),
+                COALESCE(json_extract(s.settings, '$.syncMinutes'), 30),
+                COALESCE(json_extract(s.settings, '$.autoRefresh'), 0),
+                COALESCE(json_extract(s.settings, '$.refreshMinutes'), 10),
+                s.last_attempt,
+                s.last_check
+         FROM repositories r LEFT JOIN repository_state s ON r.id=s.id
+         ORDER BY s.pinned DESC, MAX(COALESCE(s.updated,0), COALESCE(s.last_attempt,0)) DESC, r.name COLLATE NOCASE, r.path",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut due_work = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if running_ids.contains(&id) {
+            continue;
+        }
+        let auto_sync: bool = row.get(1)?;
+        let sync_minutes: u32 = row.get(2)?;
+        let auto_refresh: bool = row.get(3)?;
+        let refresh_minutes: u32 = row.get(4)?;
+        let last_attempt: Option<u64> = row.get(5)?;
+        let last_check: Option<u64> = row.get(6)?;
+        let mode = if auto_sync && due(last_attempt, sync_minutes, current_time) {
+            Some(Mode::Sync)
+        } else if auto_refresh && due(last_check, refresh_minutes, current_time) {
+            None
+        } else {
+            continue;
+        };
+        due_work.push(ScheduledGitWork { id, mode });
+    }
+    Ok(due_work)
 }
 
 pub(super) fn notify(app: &AppHandle) {
@@ -342,7 +420,11 @@ fn requires_confirmed_identity(settings: &Settings, branch: &str) -> bool {
             || (settings.auto_sync && settings.scheduled_branch.as_deref() == Some(branch)))
 }
 
-fn git_upstream_target(root: &Path, branch: &str) -> Result<Option<Target>> {
+fn git_upstream_target_cached(
+    root: &Path,
+    branch: &str,
+    cache: Option<&mut ReadCache>,
+) -> Result<Option<Target>> {
     if branch.is_empty() {
         return Ok(None);
     }
@@ -362,7 +444,11 @@ fn git_upstream_target(root: &Path, branch: &str) -> Result<Option<Target>> {
     let Ok(remote) = config("remote") else {
         return Ok(None);
     };
-    if verify_remote(root, &remote).is_err() {
+    let remote_ok = match cache {
+        Some(cache) => cache.verify_remote(root, &remote).is_ok(),
+        None => verify_remote(root, &remote).is_ok(),
+    };
+    if !remote_ok {
         return Ok(None);
     }
     let Ok(merge) = config("merge") else {
@@ -383,7 +469,16 @@ fn git_upstream_target(root: &Path, branch: &str) -> Result<Option<Target>> {
         }))
 }
 
-fn resolve_target(root: &Path, branch: &str, settings: &Settings) -> Result<ResolvedTarget> {
+fn git_upstream_target(root: &Path, branch: &str) -> Result<Option<Target>> {
+    git_upstream_target_cached(root, branch, None)
+}
+
+fn resolve_target_cached(
+    root: &Path,
+    branch: &str,
+    settings: &Settings,
+    cache: Option<&mut ReadCache>,
+) -> Result<ResolvedTarget> {
     if branch.is_empty() {
         return Ok(ResolvedTarget::None);
     }
@@ -393,7 +488,11 @@ fn resolve_target(root: &Path, branch: &str, settings: &Settings) -> Result<Reso
         ));
     }
     if let Some(target) = settings.targets.get(branch) {
-        if verify_remote(root, &target.remote).is_err()
+        let remote_ok = match cache {
+            Some(cache) => cache.verify_remote(root, &target.remote).is_ok(),
+            None => verify_remote(root, &target.remote).is_ok(),
+        };
+        if !remote_ok
             || target.branch.is_empty()
             || target.branch.contains(['\r', '\n', '\0'])
             || git(root, &["check-ref-format", &target.reference()]).is_err()
@@ -404,8 +503,12 @@ fn resolve_target(root: &Path, branch: &str, settings: &Settings) -> Result<Reso
         }
         return Ok(ResolvedTarget::Valid(target.clone()));
     }
-    Ok(git_upstream_target(root, branch)?
+    Ok(git_upstream_target_cached(root, branch, cache)?
         .map_or(ResolvedTarget::None, ResolvedTarget::Valid))
+}
+
+fn resolve_target(root: &Path, branch: &str, settings: &Settings) -> Result<ResolvedTarget> {
+    resolve_target_cached(root, branch, settings, None)
 }
 
 fn configured_target(root: &Path, branch: &str, settings: &Settings) -> Result<Option<Target>> {
@@ -444,19 +547,23 @@ fn operation_in_progress(root: &Path) -> Result<Option<&'static str>> {
     Ok(None)
 }
 
-pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
+pub(super) fn local_status_with_changes(
+    root: &Path,
+    settings: &Settings,
+    mut cache: Option<&mut ReadCache>,
+) -> Result<(Status, Vec<Change>)> {
     let mut status = Status::new();
     status.branch = current_branch(root)?;
     status.head = head(root);
     let mut confirmation_message = None;
-    match resolve_target(root, &status.branch, settings)? {
+    match resolve_target_cached(root, &status.branch, settings, cache.as_deref_mut())? {
         ResolvedTarget::None => {}
         ResolvedTarget::NeedsReconfigure(reason) => {
             status.remote_error = Some(reason.clone());
             confirmation_message = Some(reason);
         }
         ResolvedTarget::Valid(target) => {
-            match target_identity(root, &target) {
+            match target_identity_cached(root, &target, cache.as_deref_mut()) {
                 Ok(identity) => {
                     if requires_confirmed_identity(settings, &status.branch) {
                         match settings.confirmed_identities.get(&status.branch) {
@@ -492,16 +599,16 @@ pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
             status.target = Some(target);
         }
     }
-    let changes = changes(root)?;
-    status.changed = changes.len();
-    status.staged = changes
+    let change_list = changes(root)?;
+    status.changed = change_list.len();
+    status.staged = change_list
         .iter()
         .filter(|entry| !matches!(entry.index, ' ' | '?'))
         .count();
     if let Some(operation) = operation_in_progress(root)? {
         status.phase = Phase::InProgress;
         status.message = Some(format!("请在 Git 中完成或取消 {operation}，然后刷新。"));
-    } else if changes.iter().any(|entry| {
+    } else if change_list.iter().any(|entry| {
         entry.index == 'U'
             || entry.worktree == 'U'
             || matches!((entry.index, entry.worktree), ('A', 'A') | ('D', 'D'))
@@ -532,7 +639,11 @@ pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
     } else if status.changed > 0 {
         status.phase = Phase::Dirty;
     }
-    Ok(status)
+    Ok((status, change_list))
+}
+
+pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
+    local_status_with_changes(root, settings, None).map(|(status, _)| status)
 }
 
 fn valid_hash(hash: &str) -> bool {
@@ -733,7 +844,7 @@ fn check(root: &Path, settings: &Settings) -> Status {
     status
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Mode {
     Sync,
@@ -930,22 +1041,30 @@ fn due(last: Option<u64>, minutes: u32, time: u64) -> bool {
     last.is_none_or(|last| time.saturating_sub(last) >= u64::from(minutes) * 60)
 }
 
-pub(super) fn observed_invalid_explicit_target(
+pub(super) fn observed_invalid_explicit_target_cached(
     root: &Path,
     settings: &Settings,
+    cache: Option<&mut ReadCache>,
 ) -> Result<Option<(String, Target)>> {
     let branch = current_branch(root)?;
     let Some(target) = settings.targets.get(&branch) else {
         return Ok(None);
     };
     if matches!(
-        resolve_target(root, &branch, settings)?,
+        resolve_target_cached(root, &branch, settings, cache)?,
         ResolvedTarget::NeedsReconfigure(_)
     ) {
         Ok(Some((branch, target.clone())))
     } else {
         Ok(None)
     }
+}
+
+pub(super) fn observed_invalid_explicit_target(
+    root: &Path,
+    settings: &Settings,
+) -> Result<Option<(String, Target)>> {
+    observed_invalid_explicit_target_cached(root, settings, None)
 }
 
 pub(super) fn persist_observed_invalidation(
@@ -1319,57 +1438,53 @@ pub async fn set_git_project_pinned(
     .await
 }
 
+const GIT_SCHEDULER_MAX_CONCURRENCY: usize = 3;
+
 pub(crate) fn start_scheduler(app: AppHandle) -> Result<()> {
     std::thread::Builder::new()
         .name("gogosync-git-scheduler".into())
         .spawn(move || {
-            let mut workers =
-                std::collections::BTreeMap::<String, std::thread::JoinHandle<()>>::new();
+            let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let pool = BoundedSchedulerPool::new(GIT_SCHEDULER_MAX_CONCURRENCY, Some(wake_tx));
             loop {
-                std::thread::sleep(Duration::from_secs(15));
+                let _ = wake_rx.recv_timeout(Duration::from_secs(15));
+                if pool.active_count() >= GIT_SCHEDULER_MAX_CONCURRENCY {
+                    continue;
+                }
+                let running_ids: std::collections::HashSet<String> = {
+                    let store = app.state::<SyncStore>();
+                    let Ok(active) = store.active.lock() else {
+                        continue;
+                    };
+                    active.keys().cloned().collect()
+                };
                 let Ok(db) = super::database(&app) else {
                     continue;
                 };
-                let Ok(projects) = list(&app, &db) else {
+                let Ok(due_work) = due_schedule_entries(&db, &running_ids, now()) else {
                     continue;
                 };
-                for repo in projects {
-                    workers.retain(|_, worker| !worker.is_finished());
-                    if workers.contains_key(&repo.id) {
-                        continue;
+                drop(db);
+                for work in due_work {
+                    if pool.active_count() >= GIT_SCHEDULER_MAX_CONCURRENCY {
+                        break;
                     }
-                    if repo.state.running {
-                        continue;
-                    }
-                    let state = repo.state;
-                    let mode = if state.settings.auto_sync
-                        && due(state.last_attempt, state.settings.sync_minutes, now())
-                    {
-                        Some(Mode::Sync)
-                    } else if state.settings.auto_refresh
-                        && due(state.last_check, state.settings.refresh_minutes, now())
-                    {
-                        None
-                    } else {
-                        continue;
-                    };
-                    let app = app.clone();
-                    let id = repo.id;
-                    let worker_id = id.clone();
-                    match std::thread::Builder::new()
-                        .name("gogosync-git-project".into())
-                        .spawn(move || {
-                            let Ok(_operation) = PROJECT_OPERATIONS.try_read() else {
+                    let app_clone = app.clone();
+                    let worker_id = work.id.clone();
+                    let mode = work.mode;
+                    if let Err(error) =
+                        pool.try_dispatch("gogosync-git-project", work.id, move || {
+                            let Some(_operation) = try_acquire_sync_operation() else {
                                 return;
                             };
-                            if let Err(error) = run_project(&app, &worker_id, mode, true, None) {
+                            if let Err(error) =
+                                run_project(&app_clone, &worker_id, mode, true, None)
+                            {
                                 eprintln!("[git] 定时任务失败：{error:#}");
                             }
-                        }) {
-                        Ok(worker) => {
-                            workers.insert(id, worker);
-                        }
-                        Err(error) => eprintln!("[git] 无法启动定时任务：{error:#}"),
+                        })
+                    {
+                        eprintln!("[git] 无法启动定时任务：{error:#}");
                     }
                 }
             }
@@ -1377,8 +1492,12 @@ pub(crate) fn start_scheduler(app: AppHandle) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::Value> {
-    let mut local = local_status(root, &state.settings)?;
+pub(super) fn overview_with_cache(
+    root: &Path,
+    state: &ProjectState,
+    cache: &mut ReadCache,
+) -> Result<serde_json::Value> {
+    let (mut local, _) = local_status_with_changes(root, &state.settings, Some(cache))?;
     if let Some(saved) = state.status.as_ref().filter(|saved| {
         local.branch == saved.branch
             && local.head == saved.head
@@ -1393,8 +1512,8 @@ pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::
     }) {
         local = saved.clone();
     }
-    let upstream = git_upstream_target(root, &local.branch)?.map(|target| {
-        match target_identity(root, &target) {
+    let upstream = git_upstream_target_cached(root, &local.branch, Some(cache))?.map(|target| {
+        match target_identity_cached(root, &target, Some(cache)) {
             Ok(identity) => serde_json::json!({
                 "target": target,
                 "identity": identity,
@@ -1408,9 +1527,15 @@ pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::
         }
     });
     Ok(serde_json::json!({
-        "branch": local.branch, "branches": super::branches(root)?, "remotes": remotes(root)?,
+        "branch": local.branch, "branches": super::branches(root)?, "remotes": remotes_cached(root, cache)?,
         "upstream": upstream, "status": local, "settings": state.settings,
     }))
+}
+
+#[cfg(test)]
+pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::Value> {
+    let mut cache = ReadCache::default();
+    overview_with_cache(root, state, &mut cache)
 }
 
 pub(super) fn after_mutation(root: &Path, db: &mut Connection, id: &str) -> Result<()> {
