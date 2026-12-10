@@ -930,38 +930,68 @@ fn due(last: Option<u64>, minutes: u32, time: u64) -> bool {
     last.is_none_or(|last| time.saturating_sub(last) >= u64::from(minutes) * 60)
 }
 
-pub(super) fn needs_invalidation_persist(root: &Path, settings: &Settings) -> Result<bool> {
+pub(super) fn observed_invalid_explicit_target(
+    root: &Path,
+    settings: &Settings,
+) -> Result<Option<(String, Target)>> {
     let branch = current_branch(root)?;
-    Ok(settings.targets.contains_key(&branch)
-        && matches!(
-            resolve_target(root, &branch, settings)?,
-            ResolvedTarget::NeedsReconfigure(_)
-        ))
+    let Some(target) = settings.targets.get(&branch) else {
+        return Ok(None);
+    };
+    if matches!(
+        resolve_target(root, &branch, settings)?,
+        ResolvedTarget::NeedsReconfigure(_)
+    ) {
+        Ok(Some((branch, target.clone())))
+    } else {
+        Ok(None)
+    }
 }
 
-pub(super) fn persist_invalidated_target(
-    db: &Connection,
+pub(super) fn persist_observed_invalidation(
+    db: &mut Connection,
+    id: &str,
+    root: &Path,
+    branch: &str,
+    observed_target: &Target,
+) -> Result<Option<Settings>> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut current = read_state(&tx, id)?.settings;
+    if current.targets.get(branch) != Some(observed_target) {
+        return Ok(None);
+    }
+    if !matches!(
+        resolve_target(root, branch, &current)?,
+        ResolvedTarget::NeedsReconfigure(_)
+    ) {
+        return Ok(None);
+    }
+    current.targets.remove(branch);
+    current.confirmed_identities.remove(branch);
+    current.invalid_targets.insert(branch.to_owned());
+    tx.execute(
+        "INSERT INTO repository_state(id,settings) VALUES(?1,?2)
+         ON CONFLICT(id) DO UPDATE SET settings=excluded.settings",
+        params![id, serde_json::to_string(&current)?],
+    )?;
+    tx.commit()?;
+    Ok(Some(current))
+}
+
+fn persist_invalidated_target(
+    db: &mut Connection,
     id: &str,
     root: &Path,
     settings: &mut Settings,
 ) -> Result<bool> {
-    let branch = current_branch(root)?;
-    if settings.targets.contains_key(&branch)
-        && matches!(
-            resolve_target(root, &branch, settings)?,
-            ResolvedTarget::NeedsReconfigure(_)
-        )
-    {
-        settings.targets.remove(&branch);
-        settings.confirmed_identities.remove(&branch);
-        settings.invalid_targets.insert(branch);
-        db.execute(
-            "INSERT INTO repository_state(id,settings) VALUES(?1,?2)
-             ON CONFLICT(id) DO UPDATE SET settings=excluded.settings",
-            params![id, serde_json::to_string(settings)?],
-        )?;
+    let Some((branch, target)) = observed_invalid_explicit_target(root, settings)? else {
+        return Ok(false);
+    };
+    if let Some(updated) = persist_observed_invalidation(db, id, root, &branch, &target)? {
+        *settings = updated;
         return Ok(true);
     }
+    *settings = read_state(db, id)?.settings;
     Ok(false)
 }
 
@@ -994,7 +1024,7 @@ fn scheduled_sync(root: &Path, settings: &Settings, mode: Mode) -> Result<Status
 
 fn run_repo_operation(
     root: &Path,
-    db: &Connection,
+    db: &mut Connection,
     id: &str,
     mode: Option<Mode>,
     scheduled: bool,
@@ -1026,7 +1056,7 @@ fn run_project(
         }
         bail!("项目正在执行，请稍后重试");
     };
-    let db = super::database(app)?;
+    let mut db = super::database(app)?;
     let state = read_state(&db, id)?;
     if scheduled
         && !match mode {
@@ -1055,7 +1085,7 @@ fn run_project(
                 };
                 return Ok(Some(run_repo_operation(
                     &root.0,
-                    &db,
+                    &mut db,
                     id,
                     mode,
                     scheduled,
@@ -1148,7 +1178,7 @@ fn apply_edit(root: &Path, db: &mut Connection, id: &str, edit: Edit) -> Result<
     if current_branch(root)? != edit.branch {
         bail!("当前分支已改变，请重新打开编辑项目。");
     }
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut state = read_state(&tx, id)?;
     let next_scheduled_branch = if edit.auto_sync {
         let branch = edit
@@ -1169,17 +1199,25 @@ fn apply_edit(root: &Path, db: &mut Connection, id: &str, edit: Edit) -> Result<
         if edit.branch.is_empty() {
             bail!("请先检出本地分支。");
         }
-        verify_remote(root, &target.remote)?;
-        git(root, &["check-ref-format", &target.reference()]).context("请输入有效的远端分支名称")?;
-        let actual = target_identity(root, &target)
-            .context("所选远端的地址身份无法核验，请在 Git 中修正远端配置后重试。")?;
-        verify_expected_identity(edit.expected_identity.as_ref(), &actual)?;
-        state.settings.targets.insert(edit.branch.clone(), target);
-        state.settings.invalid_targets.remove(&edit.branch);
-        state
-            .settings
-            .confirmed_identities
-            .insert(edit.branch.clone(), actual.fingerprint);
+        let keeping_existing_target = state.settings.targets.get(&edit.branch) == Some(&target);
+        if keeping_existing_target && !edit.auto_sync && edit.expected_identity.is_none() {
+            // Allow saving (e.g. disabling auto-sync) while keeping the existing explicit target
+            // untouched when its remote identity is currently unverifiable. Preserve existing
+            // confirmed_identities and invalid_targets without forging or clearing confirmation.
+        } else {
+            verify_remote(root, &target.remote)?;
+            git(root, &["check-ref-format", &target.reference()])
+                .context("请输入有效的远端分支名称")?;
+            let actual = target_identity(root, &target)
+                .context("所选远端的地址身份无法核验，请在 Git 中修正远端配置后重试。")?;
+            verify_expected_identity(edit.expected_identity.as_ref(), &actual)?;
+            state.settings.targets.insert(edit.branch.clone(), target);
+            state.settings.invalid_targets.remove(&edit.branch);
+            state
+                .settings
+                .confirmed_identities
+                .insert(edit.branch.clone(), actual.fingerprint);
+        }
     } else if !edit.branch.is_empty() {
         let scheduled_here =
             edit.auto_sync && next_scheduled_branch.as_deref() == Some(edit.branch.as_str());
@@ -1369,7 +1407,7 @@ pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::
     }))
 }
 
-pub(super) fn after_mutation(root: &Path, db: &Connection, id: &str) -> Result<()> {
+pub(super) fn after_mutation(root: &Path, db: &mut Connection, id: &str) -> Result<()> {
     let mut state = read_state(db, id)?;
     let _ = persist_invalidated_target(db, id, root, &mut state.settings);
     touch(db, id, local_status(root, &state.settings).ok())
@@ -1377,7 +1415,7 @@ pub(super) fn after_mutation(root: &Path, db: &Connection, id: &str) -> Result<(
 
 pub(super) fn commit_and_sync(
     root: &Path,
-    db: &Connection,
+    db: &mut Connection,
     id: &str,
     message: String,
     expected_branch: String,

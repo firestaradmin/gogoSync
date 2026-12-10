@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildAddGitProjectArgs,
   buildAddRemoteAction,
+  canSaveGitProjectEdit,
   createChangesStatusController,
   gitChangesCommitState,
   gitNeedsAction,
@@ -208,4 +209,126 @@ test('changes view controller keeps open commit modal scope, enabled state, and 
   assert.equal(submission?.expected.targetIdentity.fetchUrl, 'https://example.invalid/repo-b.git');
   assert.equal(submission?.expected.targetIdentity.fingerprint, differentStatusB.targetIdentity.fingerprint);
   assert.equal(gitChangesCommitState(differentStatusB, 2).commitSyncDisabled, false);
+});
+
+test('failed commit redraw keeps detached/drifted modal disabled, blocks stale snapshot, and preserves typed draft', () => {
+  const statusA = {
+    phase: 'dirty',
+    branch: 'topic',
+    head: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    target: { remote: 'origin', branch: 'release' },
+    targetIdentity: {
+      fetchUrl: 'https://example.invalid/repo-a.git',
+      fingerprint: '1'.repeat(64),
+    },
+    remoteError: null,
+  };
+  const statusB = {
+    ...statusA,
+    target: { remote: 'origin', branch: 'other' },
+    targetIdentity: {
+      fetchUrl: 'https://example.invalid/repo-b.git',
+      fingerprint: '2'.repeat(64),
+    },
+  };
+  const onModalUpdate = (modal, modalState) => {
+    modal.scopeEl.textContent = modalState.scopeText;
+    modal.saveEl.disabled = modalState.saveDisabled;
+    if (modalState.noticeText) modal.statusEl.textContent = modalState.noticeText;
+  };
+  const c1 = createChangesStatusController({
+    initialStatus: statusA,
+    stagedCount: 1,
+    index: 'idx-1',
+    onModalUpdate,
+  });
+  const modal = {
+    sync: true,
+    scopeEl: { textContent: '' },
+    statusEl: { textContent: '' },
+    saveEl: { disabled: false },
+    messageEl: { value: 'user draft to keep' },
+    isConnected: () => true,
+  };
+  c1.openModal(modal);
+  assert.equal(c1.getModalSubmission(modal)?.expectedIndex, 'idx-1');
+
+  // Commit fails -> refresh(true) disposes c1 before form finally runs.
+  c1.dispose();
+  assert.equal(c1.getModalSubmission(modal), null);
+  // Simulate form catch setting backend error, then finally resetting save.disabled=false and calling refreshModal.
+  modal.statusEl.textContent = '当前分支或同步目标已改变，请重新核对改动。';
+  modal.saveEl.disabled = false;
+  assert.equal(c1.refreshModal(modal, { preserveStatus: true }), false);
+  assert.equal(modal.saveEl.disabled, true);
+  assert.equal(modal.statusEl.textContent, '当前分支或同步目标已改变，请重新核对改动。');
+  assert.equal(modal.messageEl.value, 'user draft to keep');
+
+  // New controller c2 loads drifted statusB and adopts the still-open modal.
+  const c2 = createChangesStatusController({
+    initialStatus: statusB,
+    stagedCount: 1,
+    index: 'idx-1',
+    onModalUpdate,
+  });
+  c2.adoptModal(modal);
+  assert.equal(modal.saveEl.disabled, true);
+  assert.equal(c2.getModalSubmission(modal), null);
+  modal.saveEl.disabled = false;
+  assert.equal(c2.refreshModal(modal, { preserveStatus: true }), false);
+  assert.equal(modal.saveEl.disabled, true);
+  assert.equal(modal.messageEl.value, 'user draft to keep');
+
+  // If a redraw reloads the exact same statusA + index (no drift), retry stays allowed with matching snapshot.
+  const c3 = createChangesStatusController({
+    initialStatus: statusA,
+    stagedCount: 1,
+    index: 'idx-1',
+    onModalUpdate,
+  });
+  c3.adoptModal(modal);
+  assert.equal(modal.saveEl.disabled, false);
+  assert.equal(c3.getModalSubmission(modal)?.expected.targetIdentity.fingerprint, statusA.targetIdentity.fingerprint);
+  assert.equal(modal.messageEl.value, 'user draft to keep');
+});
+
+test('edit form allows disabling autoSync while keeping an existing unverifiable explicit target', () => {
+  const overview = {
+    branch: 'topic',
+    settings: {
+      targets: { topic: { remote: 'backup', branch: 'release' } },
+      invalidTargets: [],
+      autoSync: true,
+      scheduledBranch: 'topic',
+    },
+    remotes: [
+      { name: 'backup', url: '[无法安全显示的 Git 地址]', identity: null },
+    ],
+    upstream: null,
+  };
+  const baseEdit = {
+    name: 'Repo',
+    branch: 'topic',
+    target: { remote: 'backup', branch: 'release' },
+    expectedIdentity: null,
+    scheduledBranch: 'topic',
+  };
+  assert.equal(canSaveGitProjectEdit(overview, { ...baseEdit, autoSync: true }), false);
+  assert.equal(canSaveGitProjectEdit(overview, { ...baseEdit, autoSync: false }), true);
+  assert.equal(
+    canSaveGitProjectEdit(overview, {
+      ...baseEdit,
+      target: { remote: 'backup', branch: 'other' },
+      autoSync: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canSaveGitProjectEdit(overview, {
+      ...baseEdit,
+      expectedIdentity: { fetchUrl: 'https://example.invalid/repo.git', fingerprint: 'a'.repeat(64) },
+      autoSync: true,
+    }),
+    true,
+  );
 });

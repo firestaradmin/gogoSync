@@ -769,12 +769,23 @@ pub async fn read_git_project(
     background(move || {
         let (mut repo, root) = checked_root(&app, &id)?;
         let root = root.0.as_path();
-        if matches!(request, Read::Overview | Read::Changes)
-            && sync_state::needs_invalidation_persist(root, &repo.state.settings)?
-        {
-            let db = database(&app)?;
-            if sync_state::persist_invalidated_target(&db, &id, root, &mut repo.state.settings)? {
-                sync_state::notify(&app);
+        if matches!(request, Read::Overview | Read::Changes) {
+            if let Some((branch, target)) =
+                sync_state::observed_invalid_explicit_target(root, &repo.state.settings)?
+            {
+                let store = app.state::<SyncStore>();
+                let claimed = store.try_claim(&id, true)?;
+                if let Some(_guard) = claimed {
+                    let mut db = database(&app)?;
+                    if let Some(updated) = sync_state::persist_observed_invalidation(
+                        &mut db, &id, root, &branch, &target,
+                    )? {
+                        repo.state.settings = updated;
+                        sync_state::notify(&app);
+                    } else {
+                        repo.state = sync_state::read_state(&db, &id)?;
+                    }
+                }
             }
         }
         Ok(match request {
@@ -981,7 +992,7 @@ pub async fn manage_git_project(
         let guard = store.claim(&id)?;
         sync_state::notify(&app);
         let result = (|| {
-            let db = database(&app)?;
+            let mut db = database(&app)?;
             if matches!(action, Action::Remove) {
                 db.execute("DELETE FROM repositories WHERE id = ?1", [&id])?;
                 return Ok(None);
@@ -1001,7 +1012,7 @@ pub async fn manage_git_project(
                 } => {
                     return sync_state::commit_and_sync(
                         root,
-                        &db,
+                        &mut db,
                         &id,
                         message,
                         expected_branch,
@@ -1033,7 +1044,7 @@ pub async fn manage_git_project(
                 }
                 action => operation(root, action)?,
             }
-            sync_state::after_mutation(root, &db, &id)?;
+            sync_state::after_mutation(root, &mut db, &id)?;
             Ok(None)
         })();
         drop(guard);
@@ -1215,7 +1226,8 @@ pub async fn edit_git_project_files(
         let result = super::operation_progress(&app, &id, "preparing", None, |progress| {
             browser_edit::apply(&root, edit, Some(progress))
         });
-        let updated = database(&app).and_then(|db| sync_state::after_mutation(&root.0, &db, &id));
+        let updated =
+            database(&app).and_then(|mut db| sync_state::after_mutation(&root.0, &mut db, &id));
         drop(repository_guard);
         drop(guard);
         sync_state::notify(&app);

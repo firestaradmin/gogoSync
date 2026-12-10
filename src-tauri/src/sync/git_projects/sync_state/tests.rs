@@ -494,7 +494,7 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
     // Step 1: explicit remote disappears; scheduled sync observes it and persists invalidation.
     git(local, &["remote", "remove", "backup"])?;
     let before_local = head(local);
-    let tick1 = run_repo_operation(local, &db, "git-reused", Some(Mode::Sync), true, None)?;
+    let tick1 = run_repo_operation(local, &mut db, "git-reused", Some(Mode::Sync), true, None)?;
     assert_eq!(tick1.phase, Phase::ConfirmTarget, "{tick1:?}");
     let persisted = read_state(&db, "git-reused")?;
     assert!(!persisted.settings.targets.contains_key("topic"));
@@ -505,7 +505,7 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
         local,
         &["remote", "add", "backup", replacement.to_str().unwrap()],
     )?;
-    let tick2 = run_repo_operation(local, &db, "git-reused", Some(Mode::Sync), true, None)?;
+    let tick2 = run_repo_operation(local, &mut db, "git-reused", Some(Mode::Sync), true, None)?;
     assert_eq!(tick2.phase, Phase::ConfirmTarget, "{tick2:?}");
     assert_eq!(head(local), before_local);
     assert!(!local.join("replacement.txt").exists());
@@ -555,7 +555,7 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
         local,
         &["remote", "set-url", "backup", replacement.to_str().unwrap()],
     )?;
-    let swapped = run_repo_operation(local, &db, "git-reused", Some(Mode::Sync), true, None)?;
+    let swapped = run_repo_operation(local, &mut db, "git-reused", Some(Mode::Sync), true, None)?;
     assert_eq!(swapped.phase, Phase::ConfirmTarget, "{swapped:?}");
     assert_eq!(head(local), before_local);
     assert!(!local.join("replacement.txt").exists());
@@ -581,7 +581,7 @@ fn recreated_explicit_remote_after_invalidation_still_requires_confirmation() ->
             refresh_minutes: 10,
         },
     )?;
-    let synced = run_repo_operation(local, &db, "git-reused", Some(Mode::Sync), true, None)?;
+    let synced = run_repo_operation(local, &mut db, "git-reused", Some(Mode::Sync), true, None)?;
     assert_eq!(synced.phase, Phase::Equal, "{synced:?}");
     assert_eq!(head(local).as_deref(), Some(replacement_tip.as_str()));
     assert_eq!(
@@ -656,7 +656,7 @@ fn unbound_and_stale_edit_identity_blocks_scheduled_writes_until_confirmed() -> 
         [legacy_without_binding.to_string()],
     )?;
     let unbound_tick =
-        run_repo_operation(local, &db, "git-unbound", Some(Mode::Sync), true, None)?;
+        run_repo_operation(local, &mut db, "git-unbound", Some(Mode::Sync), true, None)?;
     assert_eq!(unbound_tick.phase, Phase::ConfirmTarget, "{unbound_tick:?}");
     assert_eq!(head(local), before_local);
     assert!(!local.join("incoming-a.txt").exists());
@@ -737,7 +737,7 @@ fn unbound_and_stale_edit_identity_blocks_scheduled_writes_until_confirmed() -> 
         ],
     )?;
     let still_blocked =
-        run_repo_operation(local, &db, "git-unbound", Some(Mode::Sync), true, None)?;
+        run_repo_operation(local, &mut db, "git-unbound", Some(Mode::Sync), true, None)?;
     assert_eq!(
         still_blocked.phase,
         Phase::ConfirmTarget,
@@ -808,10 +808,315 @@ fn unbound_and_stale_edit_identity_blocks_scheduled_writes_until_confirmed() -> 
         confirmed.settings.confirmed_identities.get("topic"),
         Some(&fresh_snapshot.fingerprint)
     );
-    let synced = run_repo_operation(local, &db, "git-unbound", Some(Mode::Sync), true, None)?;
+    let synced = run_repo_operation(local, &mut db, "git-unbound", Some(Mode::Sync), true, None)?;
     assert_eq!(synced.phase, Phase::Equal, "{synced:?}");
     assert_eq!(head(local).as_deref(), Some(replacement_tip.as_str()));
     assert_eq!(fs::read_to_string(local.join("incoming-b.txt"))?, "from-b");
+    Ok(())
+}
+
+#[test]
+fn stale_read_invalidation_does_not_overwrite_concurrent_edit() -> Result<()> {
+    let repos = Repositories::new()?;
+    let local = &repos.local;
+    git(
+        local,
+        &["remote", "add", "backup", repos.remote.to_str().unwrap()],
+    )?;
+    let mut db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('git-race','Race','path','root')",
+        [],
+    )?;
+    let initial_settings = serde_json::json!({
+        "targets": {
+            "topic": { "remote": "backup", "branch": "release" },
+            "other": { "remote": "upstream", "branch": "release" }
+        },
+        "autoSync": true,
+        "scheduledBranch": "topic",
+        "syncMinutes": 5,
+        "autoRefresh": false,
+        "refreshMinutes": 10
+    });
+    db.execute(
+        "INSERT INTO repository_state(id,settings) VALUES('git-race',?1)",
+        [initial_settings.to_string()],
+    )?;
+
+    // Reader takes a stale snapshot while backup is missing.
+    git(local, &["remote", "remove", "backup"])?;
+    let stale_settings = read_state(&db, "git-race")?.settings;
+    let (observed_branch, observed_target) =
+        observed_invalid_explicit_target(local, &stale_settings)?
+            .expect("expected missing explicit target");
+
+    // Concurrent edit saves a new explicit target and disables autoSync before reader writes.
+    let upstream_identity = remote_identity(local, "upstream")?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-race",
+        Edit {
+            name: "Race".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "upstream".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(upstream_identity.clone()),
+            auto_sync: false,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 15,
+            auto_refresh: true,
+            refresh_minutes: 20,
+        },
+    )?;
+
+    // Stale reader tries to persist invalidation; CAS must skip without overwriting new settings.
+    assert!(persist_observed_invalidation(
+        &mut db,
+        "git-race",
+        local,
+        &observed_branch,
+        &observed_target,
+    )?
+    .is_none());
+    let preserved = read_state(&db, "git-race")?.settings;
+    assert_eq!(
+        preserved.targets.get("topic"),
+        Some(&Target {
+            remote: "upstream".into(),
+            branch: "release".into(),
+        })
+    );
+    assert_eq!(
+        preserved.confirmed_identities.get("topic"),
+        Some(&upstream_identity.fingerprint)
+    );
+    assert!(preserved.invalid_targets.is_empty());
+    assert!(!preserved.auto_sync);
+    assert_eq!(preserved.sync_minutes, 15);
+    assert!(preserved.auto_refresh);
+    assert_eq!(preserved.refresh_minutes, 20);
+    assert_eq!(
+        preserved.targets.get("other"),
+        Some(&Target {
+            remote: "upstream".into(),
+            branch: "release".into(),
+        })
+    );
+
+    // When the latest DB still holds the same missing target while another field changed
+    // concurrently (e.g. autoSync turned off), persisting invalidation preserves the new fields.
+    db.execute(
+        "UPDATE repository_state SET settings=?2 WHERE id=?1",
+        params![
+            "git-race",
+            serde_json::json!({
+                "targets": {
+                    "topic": { "remote": "backup", "branch": "release" },
+                    "other": { "remote": "upstream", "branch": "release" }
+                },
+                "autoSync": false,
+                "scheduledBranch": "topic",
+                "syncMinutes": 25,
+                "autoRefresh": true,
+                "refreshMinutes": 10
+            })
+            .to_string()
+        ],
+    )?;
+    let updated = persist_observed_invalidation(
+        &mut db,
+        "git-race",
+        local,
+        &observed_branch,
+        &observed_target,
+    )?
+    .expect("expected targeted invalidation");
+    assert!(!updated.targets.contains_key("topic"));
+    assert!(updated.invalid_targets.contains("topic"));
+    assert!(!updated.auto_sync);
+    assert_eq!(updated.sync_minutes, 25);
+    assert!(updated.auto_refresh);
+    assert!(updated.targets.contains_key("other"));
+    Ok(())
+}
+
+#[test]
+fn unverifiable_explicit_remote_allows_disabling_auto_sync_without_forging_confirmation()
+-> Result<()> {
+    let repos = Repositories::new()?;
+    let local = &repos.local;
+    let replacement = repos.directory.path().join("replacement-c.git");
+    git(
+        repos.directory.path(),
+        &[
+            "clone",
+            "--bare",
+            "--",
+            repos.remote.to_str().unwrap(),
+            replacement.to_str().unwrap(),
+        ],
+    )?;
+    git(
+        local,
+        &["remote", "add", "backup", repos.remote.to_str().unwrap()],
+    )?;
+    let initial_identity = remote_identity(local, "backup")?;
+    let mut db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('git-disable','Disable','path','root')",
+        [],
+    )?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-disable",
+        Edit {
+            name: "Disable".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(initial_identity.clone()),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )?;
+
+    // Remote becomes unverifiable (two fetch URLs).
+    git(
+        local,
+        &[
+            "config",
+            "--add",
+            "remote.backup.url",
+            replacement.to_str().unwrap(),
+        ],
+    )?;
+
+    // Keeping autoSync=true while unverifiable is still rejected.
+    assert!(apply_edit(
+        local,
+        &mut db,
+        "git-disable",
+        Edit {
+            name: "Disable".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: None,
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )
+    .is_err());
+
+    // Disabling autoSync while keeping the existing explicit target succeeds and preserves old binding.
+    apply_edit(
+        local,
+        &mut db,
+        "git-disable",
+        Edit {
+            name: "Disable".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: None,
+            auto_sync: false,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )?;
+    let disabled = read_state(&db, "git-disable")?.settings;
+    assert!(!disabled.auto_sync);
+    assert_eq!(
+        disabled.targets.get("topic"),
+        Some(&Target {
+            remote: "backup".into(),
+            branch: "release".into(),
+        })
+    );
+    assert_eq!(
+        disabled.confirmed_identities.get("topic"),
+        Some(&initial_identity.fingerprint)
+    );
+
+    // Restoring a DIFFERENT single URL still fails identity confirmation and blocks re-enabling
+    // autoSync without a matching expected_identity.
+    git(
+        local,
+        &[
+            "config",
+            "--replace-all",
+            "remote.backup.url",
+            replacement.to_str().unwrap(),
+        ],
+    )?;
+    assert_eq!(local_status(local, &disabled)?.phase, Phase::ConfirmTarget);
+    assert!(apply_edit(
+        local,
+        &mut db,
+        "git-disable",
+        Edit {
+            name: "Disable".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(initial_identity),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )
+    .is_err());
+    let fresh_identity = remote_identity(local, "backup")?;
+    apply_edit(
+        local,
+        &mut db,
+        "git-disable",
+        Edit {
+            name: "Disable".into(),
+            branch: "topic".into(),
+            target: Some(Target {
+                remote: "backup".into(),
+                branch: "release".into(),
+            }),
+            expected_identity: Some(fresh_identity.clone()),
+            auto_sync: true,
+            scheduled_branch: Some("topic".into()),
+            sync_minutes: 5,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        },
+    )?;
+    let reenabled = read_state(&db, "git-disable")?.settings;
+    assert!(reenabled.auto_sync);
+    assert_eq!(
+        reenabled.confirmed_identities.get("topic"),
+        Some(&fresh_identity.fingerprint)
+    );
     Ok(())
 }
 
@@ -822,7 +1127,7 @@ fn invalidated_explicit_target_never_falls_back_to_git_upstream() -> Result<()> 
     repos.publish_other("remote-change.txt")?;
     let before_local = head(local);
     let before_remote = repos.remote_tip();
-    let db = Connection::open_in_memory()?;
+    let mut db = Connection::open_in_memory()?;
     super::super::initialize(&db)?;
     db.execute(
         "INSERT INTO repositories VALUES('git-migrated','Migrated','path','root')",
@@ -894,7 +1199,7 @@ fn invalidated_explicit_target_never_falls_back_to_git_upstream() -> Result<()> 
     };
     assert!(commit_and_sync(
         local,
-        &db,
+        &mut db,
         "git-migrated",
         "blocked".into(),
         "topic".into(),
@@ -1023,7 +1328,7 @@ fn unverifiable_target_identity_blocks_fast_forward_and_writes_while_keeping_com
     assert_eq!(overview_json["status"]["phase"], "confirmTarget");
 
     // Dirty worktree still allows read-only refresh and commit-only, while refusing commit-and-sync.
-    let db = Connection::open_in_memory()?;
+    let mut db = Connection::open_in_memory()?;
     super::super::initialize(&db)?;
     db.execute(
         "INSERT INTO repositories VALUES('git-unverified','Unverified','path','root')",
@@ -1038,7 +1343,7 @@ fn unverifiable_target_identity_blocks_fast_forward_and_writes_while_keeping_com
     let index = index_tree(local)?;
     assert!(commit_and_sync(
         local,
-        &db,
+        &mut db,
         "git-unverified",
         "blocked".into(),
         "topic".into(),
@@ -1306,7 +1611,7 @@ fn confirmation_blocks_target_and_url_changes_including_absent_target() -> Resul
     for change in ["branch", "url", "pushurl", "absent"] {
         let repos = Repositories::new()?;
         let local = &repos.local;
-        let db = Connection::open_in_memory()?;
+        let mut db = Connection::open_in_memory()?;
         super::super::initialize(&db)?;
         db.execute(
             "INSERT INTO repositories VALUES('test','Test','path','root')",
@@ -1354,7 +1659,7 @@ fn confirmation_blocks_target_and_url_changes_including_absent_target() -> Resul
         }
         let error = commit_and_sync(
             local,
-            &db,
+            &mut db,
             "test",
             "reviewed".into(),
             "topic".into(),
@@ -1402,7 +1707,7 @@ fn removed_remote_does_not_hide_staged_changes_or_block_local_commit_review() ->
 fn commit_hook_target_change_preserves_commit_and_refuses_sync() -> Result<()> {
     let repos = Repositories::new()?;
     let local = &repos.local;
-    let db = Connection::open_in_memory()?;
+    let mut db = Connection::open_in_memory()?;
     super::super::initialize(&db)?;
     db.execute(
         "INSERT INTO repositories VALUES('test','Test','path','root')",
@@ -1424,7 +1729,7 @@ fn commit_hook_target_change_preserves_commit_and_refuses_sync() -> Result<()> {
     }
     let status = commit_and_sync(
         local,
-        &db,
+        &mut db,
         "test",
         "reviewed".into(),
         "topic".into(),
@@ -1536,7 +1841,7 @@ fn offline_and_deleted_branch_never_use_cached_tip_to_write() -> Result<()> {
 fn rejected_push_preserves_reviewed_commit_for_retry() -> Result<()> {
     let repos = Repositories::new()?;
     let local = &repos.local;
-    let db = Connection::open_in_memory()?;
+    let mut db = Connection::open_in_memory()?;
     super::super::initialize(&db)?;
     db.execute(
         "INSERT INTO repositories VALUES('git-test','Test','path','root')",
@@ -1560,7 +1865,7 @@ fn rejected_push_preserves_reviewed_commit_for_retry() -> Result<()> {
     let index = index_tree(local)?;
     let status = commit_and_sync(
         local,
-        &db,
+        &mut db,
         "git-test",
         "reviewed".into(),
         "topic".into(),

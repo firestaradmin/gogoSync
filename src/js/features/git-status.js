@@ -106,6 +106,31 @@ export function resolveEditCandidateIdentity(overview, source, remoteName) {
   return overview.upstream?.identity ?? null;
 }
 
+export function canSaveGitProjectEdit(overview, selected) {
+  if (!overview || !selected?.name) return false;
+  const branch = overview.branch ?? "";
+  const existingTarget = branch && Object.hasOwn(overview.settings?.targets ?? {}, branch)
+    ? overview.settings.targets[branch]
+    : null;
+  const invalidExplicit = Boolean(branch && overview.settings?.invalidTargets?.includes(branch));
+  if (selected.target) {
+    if (!selected.target.remote || !selected.target.branch) return false;
+    if (selected.expectedIdentity) return true;
+    const keepingExistingTarget = Boolean(
+      existingTarget
+      && existingTarget.remote === selected.target.remote
+      && existingTarget.branch === selected.target.branch,
+    );
+    return keepingExistingTarget && !selected.autoSync;
+  }
+  const upstream = overview.upstream ?? null;
+  const scheduledHere = Boolean(
+    selected.autoSync && (selected.scheduledBranch || branch) === branch,
+  );
+  if (upstream && !upstream.identity && (scheduledHere || invalidExplicit)) return false;
+  return true;
+}
+
 export function sameCommitExpectation(a, b, sync) {
   if ((a?.branch ?? "") !== (b?.branch ?? "")) return false;
   if ((a?.head ?? null) !== (b?.head ?? null)) return false;
@@ -120,25 +145,31 @@ export function sameCommitExpectation(a, b, sync) {
 export function createChangesStatusController({
   initialStatus,
   stagedCount,
+  index = null,
   onButtons,
   onNotice,
   onModalUpdate,
 }) {
   let currentStatus = initialStatus;
+  const currentIndex = index;
   let activeModal = null;
+  let disposed = false;
 
   function modalStateFor(modal, nextStatus, pageState) {
     const openedStatus = modal.openedStatus;
     const openedState = gitChangesCommitState(openedStatus, stagedCount);
-    const same = sameCommitExpectation(openedStatus, nextStatus, modal.sync);
+    const sameIndex = modal.openedIndex == null || currentIndex == null || modal.openedIndex === currentIndex;
+    const same = sameIndex && sameCommitExpectation(openedStatus, nextStatus, modal.sync);
     if (!same) {
       return {
         drifted: true,
         saveDisabled: true,
         scopeText: modal.sync ? openedState.commitSyncScope : openedState.commitScope,
-        noticeText: modal.sync
-          ? `当前分支或同步目标已变为 ${gitTarget(nextStatus)} · ${nextStatus?.targetIdentity?.fetchUrl ?? "未设置地址"}，请关闭并重新打开确认框核对后再提交。`
-          : "当前分支或 HEAD 已改变，请关闭并重新打开确认框核对改动后再提交。",
+        noticeText: !sameIndex
+          ? "暂存区已改变，请关闭并重新打开确认框核对改动后再提交。"
+          : modal.sync
+            ? `当前分支或同步目标已变为 ${gitTarget(nextStatus)} · ${nextStatus?.targetIdentity?.fetchUrl ?? "未设置地址"}，请关闭并重新打开确认框核对后再提交。`
+            : "当前分支或 HEAD 已改变，请关闭并重新打开确认框核对改动后再提交。",
       };
     }
     const saveDisabled = modal.sync ? pageState.commitSyncDisabled : pageState.commitDisabled;
@@ -151,6 +182,7 @@ export function createChangesStatusController({
   }
 
   function apply(nextStatus) {
+    if (disposed) return gitChangesCommitState(currentStatus, stagedCount);
     currentStatus = nextStatus;
     const state = gitChangesCommitState(currentStatus, stagedCount);
     onButtons?.(state);
@@ -168,16 +200,48 @@ export function createChangesStatusController({
   return {
     getStatus: () => currentStatus,
     getState: () => gitChangesCommitState(currentStatus, stagedCount),
+    isDisposed: () => disposed,
     apply,
     openModal(modal) {
+      if (disposed) {
+        if (modal?.saveEl) modal.saveEl.disabled = true;
+        return null;
+      }
       modal.openedStatus = currentStatus;
+      modal.openedIndex = currentIndex;
       activeModal = modal;
       const state = gitChangesCommitState(currentStatus, stagedCount);
       onModalUpdate?.(activeModal, modalStateFor(activeModal, currentStatus, state), state, currentStatus);
       return currentStatus;
     },
+    adoptModal(modal) {
+      if (disposed || !modal?.openedStatus) {
+        if (modal?.saveEl) modal.saveEl.disabled = true;
+        return null;
+      }
+      activeModal = modal;
+      const state = gitChangesCommitState(currentStatus, stagedCount);
+      onModalUpdate?.(activeModal, modalStateFor(activeModal, currentStatus, state), state, currentStatus);
+      return currentStatus;
+    },
+    refreshModal(modal, { preserveStatus = false } = {}) {
+      if (disposed || !modal || activeModal !== modal || (modal.isConnected && !modal.isConnected())) {
+        if (modal?.saveEl) modal.saveEl.disabled = true;
+        return false;
+      }
+      const state = gitChangesCommitState(currentStatus, stagedCount);
+      const modalState = modalStateFor(modal, currentStatus, state);
+      if (preserveStatus) {
+        if (modal.saveEl) modal.saveEl.disabled = modalState.saveDisabled;
+        if (modal.scopeEl) modal.scopeEl.textContent = modalState.scopeText;
+      } else {
+        onModalUpdate?.(modal, modalState, state, currentStatus);
+      }
+      return !modalState.saveDisabled;
+    },
     getModalSubmission(modal) {
-      if (!modal?.openedStatus) return null;
+      if (disposed || !modal?.openedStatus || activeModal !== modal) return null;
+      if (modal.isConnected && !modal.isConnected()) return null;
       const state = gitChangesCommitState(currentStatus, stagedCount);
       const modalState = modalStateFor(modal, currentStatus, state);
       if (modalState.saveDisabled || modalState.drifted) return null;
@@ -185,6 +249,7 @@ export function createChangesStatusController({
       return {
         expectedBranch: snapshot.branch,
         expectedHead: snapshot.head,
+        expectedIndex: modal.openedIndex,
         expected: {
           branch: snapshot.branch,
           target: snapshot.target,
@@ -193,7 +258,15 @@ export function createChangesStatusController({
       };
     },
     closeModal(modal) {
-      if (!modal || activeModal === modal) activeModal = null;
+      if (!modal || activeModal === modal) {
+        if (activeModal?.saveEl) activeModal.saveEl.disabled = true;
+        activeModal = null;
+      }
+    },
+    dispose() {
+      disposed = true;
+      if (activeModal?.saveEl) activeModal.saveEl.disabled = true;
+      activeModal = null;
     },
   };
 }
