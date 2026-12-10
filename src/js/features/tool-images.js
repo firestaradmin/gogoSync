@@ -53,9 +53,11 @@ function fileName(path) {
   return splitPathParts(path).name || path;
 }
 
-function isSupportedImagePath(path) {
-  const ext = fileName(path).split(".").pop()?.toLowerCase() ?? "";
-  return IMAGE_EXTENSIONS.has(ext);
+export function isSupportedImagePath(path) {
+  const name = fileName(path);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return IMAGE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
 }
 
 function stepperValueString(el) {
@@ -660,7 +662,7 @@ export function bindEvents(container = document) {
 
   function addRows(paths) {
     const filtered = [...new Set(paths)].filter((p) => !files.has(p));
-    const valid = filtered.filter((p) => isSupportedImagePath(p) || !p.includes("."));
+    const valid = filtered.filter((p) => isSupportedImagePath(p));
     const rejected = filtered.length - valid.length;
     const remaining = MAX_FILES - files.size;
     for (const path of valid.slice(0, remaining)) files.set(path, {});

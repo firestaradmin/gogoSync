@@ -43,6 +43,10 @@ function setActiveTarget(next) {
   }
 }
 
+export function resolveDropTarget(position, active, finder = findDropTarget) {
+  return position != null ? finder(position) : active;
+}
+
 function handleDragDropEvent(event) {
   const payload = event?.payload;
   if (!payload) return;
@@ -51,7 +55,7 @@ function handleDragDropEvent(event) {
     return;
   }
   if (payload.type === "drop") {
-    const target = findDropTarget(payload.position) ?? activeTarget;
+    const target = resolveDropTarget(payload.position, activeTarget);
     setActiveTarget(null);
     if (target && isDroppableReady(target) && typeof target.acceptPaths === "function") {
       target.acceptPaths(Array.isArray(payload.paths) ? payload.paths : []);

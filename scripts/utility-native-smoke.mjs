@@ -87,16 +87,24 @@ for (const [mode, values, expected] of renameCases) {
   const paths = [put(join(folder, '中文.txt'), 'one'), put(join(folder, '中稿.txt'), 'two')];
   const result = await evaluate(async (paths, mode, values) => {
     await __smokeNavigate('batch-rename');
+    const clearBtn = document.querySelector('[data-clear-files]');
+    if (clearBtn && !clearBtn.disabled) clearBtn.click();
     const field = key => document.querySelector(`[data-field="${key}"]`);
     for (const [key, value] of Object.entries({ mode, ...values })) {
       const ctrl = field(key);
       ctrl.value = value;
       ctrl.dispatchEvent(new Event('change', { bubbles: true }));
     }
+    window.__smokeChoose = [paths[0]];
+    __smokePickPathField(document.querySelector('[data-pick="paths"]'));
+    await __smokeWait(() => document.querySelector('[data-pick="paths"]').value.includes('1')
+      && !document.querySelector('[data-pick="paths"]').disabled);
+    // P2-1: picking again appends & deduplicates rather than replacing existing selection
     window.__smokeChoose = paths;
     __smokePickPathField(document.querySelector('[data-pick="paths"]'));
     await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('预览就绪')
       && !document.querySelector('[data-rescan]').disabled
+      && document.querySelector('[data-pick="paths"]').value.includes(String(paths.length))
       && [...document.querySelectorAll('[data-table] .gs-cell-file')].some(node => node.title === paths[0]));
     const preview = document.querySelector('[data-table]').innerText;
     if (mode === 'remove') {
@@ -122,6 +130,8 @@ for (const [mode, values, expected] of renameCases) {
   const paths = [put(join(folder, 'straße.txt'), 'sharp-s'), put(join(folder, 'strasse.txt'), 'double-s')];
   const result = await evaluate(async paths => {
     await __smokeNavigate('batch-rename');
+    const clearBtn = document.querySelector('[data-clear-files]');
+    if (clearBtn && !clearBtn.disabled) clearBtn.click();
     const field = key => document.querySelector(`[data-field="${key}"]`);
     field('mode').value = 'prefix';
     field('mode').dispatchEvent(new Event('change', { bubbles: true }));
@@ -148,6 +158,8 @@ for (const forbidden of ['.git', '.gogosync', '.gogosync-tmp-abc']) {
   const target = put(join(folder, 'plain.txt'), 'keep');
   const result = await evaluate(async (paths, forbidden) => {
     await __smokeNavigate('batch-rename');
+    const clearBtn = document.querySelector('[data-clear-files]');
+    if (clearBtn && !clearBtn.disabled) clearBtn.click();
     const field = key => document.querySelector(`[data-field="${key}"]`);
     const preserve = field('preserveExtension');
     preserve.checked = false;
@@ -158,10 +170,16 @@ for (const forbidden of ['.git', '.gogosync', '.gogosync-tmp-abc']) {
     field('find').dispatchEvent(new Event('change', { bubbles: true }));
     field('replacement').value = forbidden;
     field('replacement').dispatchEvent(new Event('change', { bubbles: true }));
+    window.__smokeChoose = [paths[0]];
+    __smokePickPathField(document.querySelector('[data-pick="paths"]'));
+    await __smokeWait(() => document.querySelector('[data-pick="paths"]').value.includes('1')
+      && !document.querySelector('[data-pick="paths"]').disabled);
+    // P2-1: picking again appends & deduplicates rather than replacing existing selection
     window.__smokeChoose = paths;
     __smokePickPathField(document.querySelector('[data-pick="paths"]'));
     await __smokeWait(() => document.querySelector('[data-status]').textContent.includes('预览就绪')
       && !document.querySelector('[data-rescan]').disabled
+      && document.querySelector('[data-pick="paths"]').value.includes(String(paths.length))
       && [...document.querySelectorAll('[data-table] .gs-cell-file')].some(node => node.title === paths[0]));
     const rows = document.querySelector('[data-table]').innerText;
     const executeDisabled = document.querySelector('[data-execute]').disabled;

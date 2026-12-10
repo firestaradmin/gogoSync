@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { syncVerificationModeDisabled } from "../src/js/features/file-verification.js";
+import { isSupportedImagePath } from "../src/js/features/tool-images.js";
+import { resolveDropTarget } from "../src/js/features/toolbox-drop.js";
 import {
   clearRecentTasks,
   formatBytes,
@@ -9,6 +12,7 @@ import {
   loadRecentTasks,
   MAX_RECENT_TASKS,
   recordToolboxTask,
+  TOOLBOX_HISTORY_KEY,
 } from "../src/js/features/toolbox-history.js";
 import {
   appendSafeHighlightedSegments,
@@ -242,4 +246,90 @@ test("appendSafeHighlightedSegments writes strictly via DOM textContent without 
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test("P0-1 regression: recordToolboxTask wraps toast content in a plain text DOM node to block HTML/XSS injection", () => {
+  const storage = createMemoryStorage();
+  const prevDoc = globalThis.document;
+  const shown = [];
+  globalThis.document = {
+    createElement(tag) {
+      return { tag, textContent: "", children: [], innerHTML: "" };
+    },
+  };
+  try {
+    const xssPayload = '替换 “<img src=x onerror=alert(1)>” → “<b>safe</b>”';
+    recordToolboxTask({
+      tool: "batch-rename",
+      title: "批量重命名",
+      detail: xssPayload,
+      summary: "2 个文件",
+      badges: [{ tone: "success", label: "完成 2" }],
+    }, {
+      storage,
+      notify: true,
+      toastContent: xssPayload,
+      toastShow: (payload) => shown.push(payload),
+    });
+    assert.equal(shown.length, 1);
+    assert.equal(typeof shown[0].content, "object");
+    assert.equal(shown[0].content.tag, "span");
+    assert.equal(shown[0].content.textContent, xssPayload);
+    assert.equal(shown[0].content.children.length, 0);
+    assert.equal(shown[0].content.innerHTML, "");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("P1-1 regression: syncVerificationModeDisabled toggles HTML disabled attribute on ui-segmented-control", () => {
+  const attrs = new Set();
+  const fakeSegmented = {
+    toggleAttribute(name, force) {
+      if (force) attrs.add(name);
+      else attrs.delete(name);
+      return attrs.has(name);
+    },
+    hasAttribute(name) {
+      return attrs.has(name);
+    },
+  };
+  syncVerificationModeDisabled(fakeSegmented, true);
+  assert.equal(fakeSegmented.hasAttribute("disabled"), true);
+  syncVerificationModeDisabled(fakeSegmented, false);
+  assert.equal(fakeSegmented.hasAttribute("disabled"), false);
+});
+
+test("P2-2 regression: resolveDropTarget does not fall back to stale activeTarget when drop has explicit coordinates in empty space", () => {
+  const stale = { id: "previous-field" };
+  const fresh = { id: "current-field" };
+  assert.equal(resolveDropTarget({ x: 500, y: 500 }, stale, () => null), null);
+  assert.equal(resolveDropTarget({ x: 100, y: 100 }, stale, () => fresh), fresh);
+  assert.equal(resolveDropTarget(null, stale, () => null), stale);
+  assert.equal(resolveDropTarget(undefined, stale, () => null), stale);
+});
+
+test("P2-3 regression: isSupportedImagePath rejects extensionless directory paths and unsupported extensions", () => {
+  assert.equal(isSupportedImagePath("D:\\Photos\\sunset.jpg"), true);
+  assert.equal(isSupportedImagePath("D:\\Photos\\banner.PNG"), true);
+  assert.equal(isSupportedImagePath("/tmp/pic.webp"), true);
+  assert.equal(isSupportedImagePath("D:\\Photos\\sample.jpeg"), true);
+  assert.equal(isSupportedImagePath("D:\\Photos"), false);
+  assert.equal(isSupportedImagePath("/tmp/my-folder"), false);
+  assert.equal(isSupportedImagePath("D:\\my.folder\\sub"), false);
+  assert.equal(isSupportedImagePath("D:\\Photos\\.png"), false);
+  assert.equal(isSupportedImagePath("D:\\Photos\\live.heic"), false);
+});
+
+test("P2-4 regression: toolbox-history enforces icon class whitelist when deserializing localStorage", () => {
+  const storage = createMemoryStorage();
+  storage.setItem(TOOLBOX_HISTORY_KEY, JSON.stringify([
+    { id: "1", tool: "batch-rename", title: "A", icon: "ri-edit-2-line injected-class" },
+    { id: "2", tool: "unknown-tool", title: "B", icon: "<script>alert(1)</script>" },
+    { id: "3", tool: "unknown-tool", title: "C", icon: "ri-shield-check-line" },
+  ]));
+  const tasks = loadRecentTasks(storage);
+  assert.equal(tasks[0].icon, "ri-edit-2-line");
+  assert.equal(tasks[1].icon, "ri-tools-line");
+  assert.equal(tasks[2].icon, "ri-shield-check-line");
 });

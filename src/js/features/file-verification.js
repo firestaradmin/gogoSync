@@ -159,6 +159,10 @@ const markup = `
   </section>
 `;
 
+export function syncVerificationModeDisabled(modeControl, locked) {
+  modeControl?.toggleAttribute?.("disabled", Boolean(locked));
+}
+
 export function loadFileVerification(container) {
   container.innerHTML = markup;
   const root = container.querySelector('[data-workbench="file-verification"]');
@@ -270,7 +274,7 @@ export function loadFileVerification(container) {
   function setControls(busy = runner.busy) {
     const locked = !supported || busy || choosing;
     const hashing = modeControl.value === "hash";
-    modeControl.disabled = busy || choosing;
+    syncVerificationModeDisabled(modeControl, busy || choosing);
     for (const control of root.querySelectorAll("[data-lock]")) {
       control.toggleAttribute("disabled", locked);
     }

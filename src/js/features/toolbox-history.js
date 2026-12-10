@@ -91,6 +91,16 @@ function normalizeBadges(badges) {
     }));
 }
 
+const VALID_ICON_CLASS = /^ri-[a-z0-9-]+$/;
+
+function sanitizeIconClass(rawIcon, fallback) {
+  if (typeof rawIcon === "string") {
+    const trimmed = rawIcon.trim();
+    if (VALID_ICON_CLASS.test(trimmed)) return trimmed;
+  }
+  return fallback;
+}
+
 function normalizeTask(raw) {
   if (!raw || typeof raw !== "object") return null;
   const tool = typeof raw.tool === "string" ? raw.tool : "";
@@ -99,11 +109,12 @@ function normalizeTask(raw) {
   const detail = typeof raw.detail === "string" ? raw.detail.trim() : "";
   const summary = typeof raw.summary === "string" ? raw.summary.trim() : "";
   const timestamp = Number(raw.timestamp);
+  const icon = meta?.icon ?? sanitizeIconClass(raw.icon, "ri-tools-line");
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : `${tool || "task"}-${Number.isFinite(timestamp) ? timestamp : Date.now()}`,
     tool,
     route: typeof raw.route === "string" && raw.route ? raw.route : (meta?.route ?? "toolbox"),
-    icon: typeof raw.icon === "string" && raw.icon ? raw.icon : (meta?.icon ?? "ri-tools-line"),
+    icon,
     title: title.slice(0, 120),
     detail: detail.slice(0, 240),
     summary: summary.slice(0, 80),
@@ -147,6 +158,7 @@ export function recordToolboxTask(entry, {
   toastTitle,
   toastContent,
   onView,
+  toastShow,
 } = {}) {
   const normalized = normalizeTask({
     ...entry,
@@ -160,17 +172,24 @@ export function recordToolboxTask(entry, {
   emitHistoryChange();
 
   if (notify && typeof document !== "undefined") {
-    void import("my-tauri-ui-kit/src/components/toast.js").then(({ UiToast }) => {
-      UiToast?.show?.({
-        type: toastType,
-        title: toastTitle || normalized.title,
-        content: toastContent || normalized.detail,
-        position: "top-right",
-        duration: 4500,
-        closable: true,
-        actions: typeof onView === "function" ? [{ label: "查看", onClick: onView }] : [],
-      });
-    }).catch(() => {});
+    const contentNode = document.createElement("span");
+    contentNode.textContent = String(toastContent || normalized.detail || "");
+    const payload = {
+      type: toastType,
+      title: toastTitle || normalized.title,
+      content: contentNode,
+      position: "top-right",
+      duration: 4500,
+      closable: true,
+      actions: typeof onView === "function" ? [{ label: "查看", onClick: onView }] : [],
+    };
+    if (typeof toastShow === "function") {
+      toastShow(payload);
+    } else {
+      void import("my-tauri-ui-kit/src/components/toast.js").then(({ UiToast }) => {
+        UiToast?.show?.(payload);
+      }).catch(() => {});
+    }
   }
   return normalized;
 }

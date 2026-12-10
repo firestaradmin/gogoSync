@@ -594,7 +594,7 @@ export function createBatchView({
         const isFiles = key === "paths";
         const paths = await pickToolPaths({ directory: !isFiles, multiple: isFiles });
         if (paths.length && connected()) {
-          values[key] = isFiles ? paths : paths[0];
+          values[key] = isFiles ? [...new Set([...(values[key] ?? []), ...paths])] : paths[0];
           const fieldEl = editable.find((item) => item.dataset.field === key);
           if (fieldEl && !isFiles) fieldEl.value = paths[0];
           picked = true;
