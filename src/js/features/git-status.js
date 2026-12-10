@@ -1,6 +1,7 @@
 const states = {
   unchecked: ["待检查远端", "ri-question-line", "neutral", "刷新可核对本地与远端分支。"],
   noTarget: ["未设置同步目标", "ri-settings-3-line", "warning", "编辑项目，为当前分支选择远端和分支。"],
+  confirmTarget: ["同步目标需确认", "ri-error-warning-line", "warning", "原同步目标无效或远端地址身份无法核验，请在编辑项目中重新确认。"],
   detached: ["当前为分离 HEAD", "ri-git-branch-line", "warning", "检出本地分支后再同步。"],
   unborn: ["等待首个提交", "ri-git-commit-line", "warning", "先创建本地提交，或在 Git 中检出现有分支。"],
   inProgress: ["有 Git 操作待处理", "ri-git-merge-line", "warning", "完成当前 Git 操作后刷新。"],
@@ -23,7 +24,9 @@ export function gitOutcome(status, working, staleMinutes = 10) {
   const [label, icon, tone, action] = working
     ? [working, "ri-loader-4-line ui-spin", "neutral", "等待当前 Git 操作完成。"]
     : states[phase] ?? states.unchecked;
-  return { label, icon, tone, action: [status?.message || action, status?.remoteError].filter(Boolean).join("\n") };
+  const details = [status?.message || action, status?.remoteError]
+    .filter((value, index, list) => Boolean(value) && list.indexOf(value) === index);
+  return { label, icon, tone, action: details.join("\n") };
 }
 
 export function gitTarget(status) {
@@ -43,10 +46,29 @@ export function gitWorking(repo) {
 }
 
 export function gitNeedsAction(status) {
-  return ["dirty", "noTarget", "inProgress", "diverged", "detached", "missingBranch", "unborn", "failed"].includes(status?.phase);
+  return ["dirty", "noTarget", "confirmTarget", "inProgress", "diverged", "detached", "missingBranch", "unborn", "failed"].includes(status?.phase);
 }
 
 export function gitResultText(status) {
   const { label, action } = gitOutcome(status);
   return status.message || status.remoteError ? `${label} · ${action}` : label;
+}
+
+export function buildAddGitProjectArgs({ mode, name, directory, url }) {
+  const trimmedName = String(name ?? "").trim();
+  const rawUrl = String(url ?? "");
+  if (!directory) throw new Error("请选择本地目录。");
+  if (mode === "clone" && (!trimmedName || !rawUrl.trim())) {
+    throw new Error("请填写文件夹名称和远端地址。");
+  }
+  return { mode, name: trimmedName, directory, url: mode === "clone" ? rawUrl : null };
+}
+
+export function buildAddRemoteAction({ name, url }) {
+  const trimmedName = String(name ?? "").trim();
+  const rawUrl = String(url ?? "");
+  if (!trimmedName || !rawUrl.trim()) {
+    throw new Error("请填写远端名称和远端地址。");
+  }
+  return { kind: "addRemote", name: trimmedName, url: rawUrl };
 }

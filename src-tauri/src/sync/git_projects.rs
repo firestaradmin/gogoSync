@@ -360,7 +360,7 @@ fn single_record(output: &str) -> Result<&str> {
 
 fn remote_addresses(root: &Path, remote: &str) -> Result<(String, String)> {
     verify_remote(root, remote)?;
-    let fetch = git(root, &["remote", "get-url", "--", remote])?;
+    let fetch = git(root, &["remote", "get-url", "--all", "--", remote])?;
     let push = git(root, &["remote", "get-url", "--push", "--all", "--", remote])?;
     Ok((single_record(&fetch)?.into(), single_record(&push)?.into()))
 }
@@ -383,22 +383,117 @@ fn checked_root(app: &AppHandle, id: &str) -> Result<(Repository, Folder)> {
     Ok((repo, root))
 }
 
+enum ParsedRemote {
+    LocalPath(String),
+    Uri { display: String, has_sensitive: bool },
+    Scp { display: String },
+}
+
+fn valid_scp_host(host: &str, require_qualified: bool) -> bool {
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        || host
+            .split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+    {
+        return false;
+    }
+    if require_qualified {
+        host.contains('.') || host.eq_ignore_ascii_case("localhost")
+    } else {
+        true
+    }
+}
+
+fn parse_remote_address(url: &str) -> Option<ParsedRemote> {
+    if url.trim().is_empty() || url.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    if Path::new(url).is_absolute() {
+        return Some(ParsedRemote::LocalPath(url.to_owned()));
+    }
+    if url.contains("://") {
+        if url.bytes().next().is_some_and(|b| b <= 0x20)
+            || url.bytes().last().is_some_and(|b| b <= 0x20)
+            || url.contains('\t')
+        {
+            return None;
+        }
+        let mut parsed = reqwest::Url::parse(url).ok()?;
+        let prefix = format!("{}://", parsed.scheme());
+        if !url
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(&prefix))
+            || !matches!(parsed.scheme(), "http" | "https" | "ssh" | "git" | "file")
+            || parsed.cannot_be_a_base()
+            || (parsed.scheme() != "file" && parsed.host_str().is_none())
+        {
+            return None;
+        }
+        let has_sensitive = !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || url.contains(['?', '#']);
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return Some(ParsedRemote::Uri {
+            display: parsed.into(),
+            has_sensitive,
+        });
+    }
+    if url.contains("::") {
+        return None;
+    }
+    if let Some((authority, path)) = url.split_once(':') {
+        if path.trim().is_empty() || path.contains([':', '?', '#', '@']) {
+            return None;
+        }
+        let host = if let Some((user, host)) = authority.split_once('@') {
+            if user.is_empty()
+                || user.starts_with('-')
+                || !user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !valid_scp_host(host, false)
+            {
+                return None;
+            }
+            host
+        } else {
+            if !valid_scp_host(authority, true) {
+                return None;
+            }
+            authority
+        };
+        return Some(ParsedRemote::Scp {
+            display: format!("{host}:{path}"),
+        });
+    }
+    if !url.contains(['@', '?', '#']) {
+        return Some(ParsedRemote::LocalPath(url.to_owned()));
+    }
+    None
+}
+
 fn remote_url(value: &str) -> Result<&str> {
-    let url = value;
-    if url.is_empty() || url.contains(['\r', '\n']) {
+    if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) {
         bail!("请输入有效的 Git 远端地址");
     }
-    if display_remote_url(url).is_none() {
-        bail!("应用仅支持本地路径、标准 Git/SSH/HTTP 地址；其他地址请在 Git 中配置。");
-    }
-    if let Ok(parsed) = reqwest::Url::parse(url) {
-        if parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some()
-            || !parsed.username().is_empty()
-        {
+    match parse_remote_address(value) {
+        Some(ParsedRemote::Uri {
+            has_sensitive: true,
+            ..
+        }) => {
             bail!("地址不可包含用户名、密码、查询或片段；请通过 Git 配置认证。");
         }
+        Some(_) => Ok(value),
+        None => bail!("应用仅支持本地路径、标准 Git/SSH/HTTP 地址；其他地址请在 Git 中配置。"),
     }
-    Ok(url)
 }
 
 fn clean_remote_url(url: &str) -> String {
@@ -406,26 +501,10 @@ fn clean_remote_url(url: &str) -> String {
 }
 
 fn display_remote_url(url: &str) -> Option<String> {
-    if url.contains(['\r', '\n', '\0']) { return None; }
-    if Path::new(url).is_absolute() { return Some(url.to_owned()); }
-    if let Ok(mut parsed) = reqwest::Url::parse(url) {
-        let prefix = format!("{}://", parsed.scheme());
-        if !url.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(&prefix))
-            || !matches!(parsed.scheme(), "http" | "https" | "ssh" | "git" | "file") || parsed.cannot_be_a_base()
-            || (parsed.scheme() != "file" && parsed.host_str().is_none()) { return None; }
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        return Some(parsed.into());
+    match parse_remote_address(url)? {
+        ParsedRemote::LocalPath(path) => Some(path),
+        ParsedRemote::Uri { display, .. } | ParsedRemote::Scp { display } => Some(display),
     }
-    let address = url.rsplit_once('@').map_or(url, |(_, value)| value);
-    if let Some((host, path)) = address.split_once(':') {
-        if !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-            && !path.is_empty() && !path.contains([':', '?', '#', '@']) { return Some(format!("{host}:{path}")); }
-    }
-    if !url.is_empty() && !url.contains([':', '@', '?', '#']) { return Some(url.to_owned()); }
-    None
 }
 
 fn branches(root: &Path) -> Result<Vec<Branch>> {
@@ -501,10 +580,13 @@ fn remotes(root: &Path) -> Result<Vec<Remote>> {
         .lines()
         .filter(|name| safe_remote_name(name))
         .map(|name| {
-            let url = git(root, &["remote", "get-url", "--", name])?;
+            let url = git(root, &["remote", "get-url", "--all", "--", name])
+                .ok()
+                .and_then(|output| single_record(&output).ok().map(clean_remote_url))
+                .unwrap_or_else(|| "[无法安全显示的 Git 地址]".into());
             Ok(Remote {
                 name: name.into(),
-                url: single_record(&url).map(clean_remote_url).unwrap_or_else(|_| "[无法安全显示的 Git 地址]".into()),
+                url,
             })
         })
         .collect()
@@ -743,10 +825,11 @@ fn operation(root: &Path, action: Action) -> Result<()> {
     match action {
         Action::Remove | Action::CommitReviewed { .. } => unreachable!(),
         Action::AddRemote { name, url } => {
-            git(
-                root,
-                &["remote", "add", "--", name.trim(), remote_url(&url)?],
-            )?;
+            let name = name.trim();
+            if !safe_remote_name(name) {
+                bail!("远端名称仅支持字母、数字及 . _ - /，且不能以 - 开头。");
+            }
+            git(root, &["remote", "add", "--", name, remote_url(&url)?])?;
         }
         Action::Fetch { remote } => {
             verify_remote(root, &remote)?;

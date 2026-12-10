@@ -3,7 +3,11 @@ use crate::sync::{background, now, SyncStore, PROJECT_OPERATIONS};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -39,11 +43,11 @@ impl Target {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(super) struct Settings {
-    #[serde(deserialize_with = "read_targets")]
+struct RawSettings {
     targets: BTreeMap<String, Target>,
+    invalid_targets: BTreeSet<String>,
     auto_sync: bool,
     scheduled_branch: Option<String>,
     sync_minutes: u32,
@@ -51,12 +55,61 @@ pub(super) struct Settings {
     refresh_minutes: u32,
 }
 
-fn read_targets<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<BTreeMap<String, Target>, D::Error> {
-    let mut targets = BTreeMap::<String, Target>::deserialize(deserializer)?;
-    targets.retain(|_, target| super::safe_remote_name(&target.remote));
-    Ok(targets)
+impl Default for RawSettings {
+    fn default() -> Self {
+        Self {
+            targets: BTreeMap::new(),
+            invalid_targets: BTreeSet::new(),
+            auto_sync: false,
+            scheduled_branch: None,
+            sync_minutes: 30,
+            auto_refresh: false,
+            refresh_minutes: 10,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Settings {
+    targets: BTreeMap<String, Target>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    invalid_targets: BTreeSet<String>,
+    auto_sync: bool,
+    scheduled_branch: Option<String>,
+    sync_minutes: u32,
+    auto_refresh: bool,
+    refresh_minutes: u32,
+}
+
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = RawSettings::deserialize(deserializer)?;
+        let mut targets = BTreeMap::new();
+        let mut invalid_targets = raw.invalid_targets;
+        for (branch, target) in raw.targets {
+            if super::safe_remote_name(&target.remote)
+                && !target.branch.is_empty()
+                && !target.branch.contains(['\r', '\n', '\0'])
+            {
+                invalid_targets.remove(&branch);
+                targets.insert(branch, target);
+            } else if !branch.is_empty() && !branch.contains(['\r', '\n', '\0']) {
+                invalid_targets.insert(branch);
+            }
+        }
+        Ok(Self {
+            targets,
+            invalid_targets,
+            auto_sync: raw.auto_sync,
+            scheduled_branch: raw.scheduled_branch,
+            sync_minutes: raw.sync_minutes,
+            auto_refresh: raw.auto_refresh,
+            refresh_minutes: raw.refresh_minutes,
+        })
+    }
 }
 
 pub(super) fn sanitized_settings(json: &str) -> Result<String> {
@@ -69,6 +122,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             targets: BTreeMap::new(),
+            invalid_targets: BTreeSet::new(),
             auto_sync: false,
             scheduled_branch: None,
             sync_minutes: 30,
@@ -98,6 +152,7 @@ pub(super) struct ProjectState {
 enum Phase {
     Unchecked,
     NoTarget,
+    ConfirmTarget,
     Detached,
     Unborn,
     InProgress,
@@ -154,6 +209,12 @@ impl Status {
     fn fail(&mut self, error: anyhow::Error) {
         self.phase = Phase::Failed;
         self.message = Some(format!("{error:#}"));
+    }
+
+    fn needs_target_confirmation(&self) -> bool {
+        self.phase == Phase::ConfirmTarget
+            || self.remote_error.is_some()
+            || (self.target.is_some() && self.target_identity.is_none())
     }
 }
 
@@ -247,14 +308,32 @@ fn save_check(db: &Connection, id: &str, status: &Status, sync: bool) -> Result<
     Ok(())
 }
 
-fn configured_target(root: &Path, branch: &str, settings: &Settings) -> Result<Option<Target>> {
-    if let Some(target) = settings.targets.get(branch) {
-        return Ok(verify_remote(root, &target.remote)
-            .ok()
-            .map(|_| target.clone()));
-    }
+enum ResolvedTarget {
+    None,
+    NeedsReconfigure(String),
+    Valid(Target),
+}
+
+fn resolve_target(root: &Path, branch: &str, settings: &Settings) -> Result<ResolvedTarget> {
     if branch.is_empty() {
-        return Ok(None);
+        return Ok(ResolvedTarget::None);
+    }
+    if settings.invalid_targets.contains(branch) {
+        return Ok(ResolvedTarget::NeedsReconfigure(
+            "原显式同步目标已失效，请在编辑项目中重新确认或配置同步目标。".into(),
+        ));
+    }
+    if let Some(target) = settings.targets.get(branch) {
+        if verify_remote(root, &target.remote).is_err()
+            || target.branch.is_empty()
+            || target.branch.contains(['\r', '\n', '\0'])
+            || git(root, &["check-ref-format", &target.reference()]).is_err()
+        {
+            return Ok(ResolvedTarget::NeedsReconfigure(
+                "已配置的显式同步目标当前不可用，请在编辑项目中重新确认或配置同步目标。".into(),
+            ));
+        }
+        return Ok(ResolvedTarget::Valid(target.clone()));
     }
     // Read the branch config even when the tracking ref was pruned or has never been fetched.
     let config = |key: &str| -> Result<String> {
@@ -270,13 +349,13 @@ fn configured_target(root: &Path, branch: &str, settings: &Settings) -> Result<O
         })
     };
     let Ok(remote) = config("remote") else {
-        return Ok(None);
+        return Ok(ResolvedTarget::None);
     };
     if verify_remote(root, &remote).is_err() {
-        return Ok(None);
+        return Ok(ResolvedTarget::None);
     }
     let Ok(merge) = config("merge") else {
-        return Ok(None);
+        return Ok(ResolvedTarget::None);
     };
     Ok(merge
         .strip_prefix("refs/heads/")
@@ -287,10 +366,19 @@ fn configured_target(root: &Path, branch: &str, settings: &Settings) -> Result<O
                 && remote != "."
                 && !remote.contains('\n')
         })
-        .map(|name| Target {
-            remote,
-            branch: name.into(),
+        .map_or(ResolvedTarget::None, |name| {
+            ResolvedTarget::Valid(Target {
+                remote,
+                branch: name.into(),
+            })
         }))
+}
+
+fn configured_target(root: &Path, branch: &str, settings: &Settings) -> Result<Option<Target>> {
+    Ok(match resolve_target(root, branch, settings)? {
+        ResolvedTarget::Valid(target) => Some(target),
+        ResolvedTarget::None | ResolvedTarget::NeedsReconfigure(_) => None,
+    })
 }
 
 pub(super) fn head(root: &Path) -> Option<String> {
@@ -326,11 +414,25 @@ pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
     let mut status = Status::new();
     status.branch = current_branch(root)?;
     status.head = head(root);
-    status.target = configured_target(root, &status.branch, settings)?;
-    if let Some(target) = &status.target {
-        match target_identity(root, target) {
-            Ok(identity) => status.target_identity = Some(identity),
-            Err(error) => status.remote_error = Some(format!("{error:#}")),
+    let mut confirmation_message = None;
+    match resolve_target(root, &status.branch, settings)? {
+        ResolvedTarget::None => {}
+        ResolvedTarget::NeedsReconfigure(reason) => {
+            status.remote_error = Some(reason.clone());
+            confirmation_message = Some(reason);
+        }
+        ResolvedTarget::Valid(target) => {
+            match target_identity(root, &target) {
+                Ok(identity) => status.target_identity = Some(identity),
+                Err(error) => {
+                    status.remote_error = Some(format!("{error:#}"));
+                    confirmation_message = Some(
+                        "同步目标的远端地址身份无法核验，请在 Git 或编辑项目中重新确认配置。"
+                            .into(),
+                    );
+                }
+            }
+            status.target = Some(target);
         }
     }
     let changes = changes(root)?;
@@ -351,6 +453,13 @@ pub(super) fn local_status(root: &Path, settings: &Settings) -> Result<Status> {
         status.message = Some("请先在 Git 中解决冲突。".into());
     } else if status.branch.is_empty() {
         status.phase = Phase::Detached;
+    } else if let Some(message) = confirmation_message {
+        status.phase = if status.changed > 0 {
+            Phase::Dirty
+        } else {
+            status.message = Some(message);
+            Phase::ConfirmTarget
+        };
     } else if status.target.is_none() {
         status.phase = if status.changed > 0 {
             Phase::Dirty
@@ -485,12 +594,18 @@ fn check(root: &Path, settings: &Settings) -> Status {
         }
     };
     status.checked_at = Some(now());
-    if matches!(status.phase, Phase::InProgress | Phase::Detached) {
+    if matches!(
+        status.phase,
+        Phase::InProgress | Phase::Detached | Phase::ConfirmTarget
+    ) {
         return status;
     }
     let Some(target) = &status.target else {
         return status;
     };
+    if status.target_identity.is_none() {
+        return status;
+    }
     let result = (|| {
         status.remote_head = verified_tip(root, target)?;
         status.verified_at = Some(now());
@@ -581,22 +696,30 @@ fn synchronized(
         || (checked.phase == Phase::MissingBranch
             && checked.head.is_some()
             && matches!(mode, Mode::Publish));
-    if !(pull || push) {
+    if !(pull || push) || checked.target_identity.is_none() || checked.needs_target_confirmation() {
         return checked;
     }
     let work = (|| {
+        let target = checked.target.as_ref().context("请先设置同步目标。")?;
+        let identity = checked
+            .target_identity
+            .as_ref()
+            .context("同步目标身份无法核验，请先确认远端配置。")?;
         let current = local_status(root, settings)?;
         if current.branch != checked.branch
             || current.head != checked.head
-            || current.target != checked.target
-            || current.target_identity != checked.target_identity
+            || current.target.as_ref() != Some(target)
+            || current.target_identity.as_ref() != Some(identity)
             || current.phase == Phase::InProgress
+            || current.needs_target_confirmation()
             || current.changed != 0
         {
             bail!("工作区或同步目标已改变，请刷新并重试。");
         }
-        let target = checked.target.as_ref().context("请先设置同步目标。")?;
         if pull {
+            if target_identity(root, target)? != *identity {
+                bail!("远端地址已改变，请重新核对同步目标。");
+            }
             let hash = checked.remote_head.as_deref().context("远端分支不可用")?;
             git(
                 root,
@@ -637,14 +760,14 @@ fn synchronized(
                 bail!("此远端的跟踪规则会写入本地分支或其他引用，请在 Git 中调整 fetch 规则。");
             }
             let local = checked.head.as_deref().context("请先创建本地提交")?;
-            let identity = checked.target_identity.as_ref().context("远端身份不可用")?;
             let before_push = local_status(root, settings)?;
             if before_push.branch != checked.branch
-                || before_push.target != checked.target
-                || before_push.target_identity != checked.target_identity
+                || before_push.target.as_ref() != Some(target)
+                || before_push.target_identity.as_ref() != Some(identity)
                 || before_push.head != checked.head
                 || before_push.changed != 0
                 || before_push.phase == Phase::InProgress
+                || before_push.needs_target_confirmation()
             {
                 bail!("工作区或同步目标已改变，请刷新并重试。");
             }
@@ -724,7 +847,7 @@ fn conditional_push(
 }
 
 fn with_previous(mut status: Status, previous: Option<Status>) -> Status {
-    if status.verified_at.is_none() {
+    if status.verified_at.is_none() && status.target.is_some() && status.target_identity.is_some() {
         if let Some(previous) = previous.filter(|value| {
             value.target == status.target
                 && value.target_identity == status.target_identity
@@ -738,6 +861,26 @@ fn with_previous(mut status: Status, previous: Option<Status>) -> Status {
 
 fn due(last: Option<u64>, minutes: u32, time: u64) -> bool {
     last.is_none_or(|last| time.saturating_sub(last) >= u64::from(minutes) * 60)
+}
+
+fn scheduled_sync(root: &Path, settings: &Settings, mode: Mode) -> Result<Status> {
+    let branch = current_branch(root)?;
+    if settings.scheduled_branch.as_deref() != Some(&branch) {
+        return Ok(check(root, settings));
+    }
+    let local = local_status(root, settings)?;
+    if local.target.is_none()
+        || local.target_identity.is_none()
+        || local.needs_target_confirmation()
+    {
+        return Ok(check(root, settings));
+    }
+    let expected = Expected {
+        target: local.target,
+        target_identity: local.target_identity,
+        branch,
+    };
+    Ok(synchronized(root, settings, mode, Some(&expected)))
 }
 
 fn run_project(
@@ -782,26 +925,8 @@ fn run_project(
                     bail!("同一 Git 仓库的另一工作区正在执行，请稍后重试。");
                 };
                 match mode {
-                    Some(mode) => {
-                        let expected = if scheduled {
-                            let branch = current_branch(&root.0)?;
-                            if state.settings.scheduled_branch.as_deref() != Some(&branch) {
-                                let status =
-                                    with_previous(check(&root.0, &state.settings), state.status);
-                                save_check(&db, id, &status, true)?;
-                                return Ok(Some(status));
-                            }
-                            Some(Expected {
-                                target: configured_target(&root.0, &branch, &state.settings)?,
-                                target_identity: local_status(&root.0, &state.settings)?
-                                    .target_identity,
-                                branch,
-                            })
-                        } else {
-                            expected
-                        };
-                        synchronized(&root.0, &state.settings, mode, expected.as_ref())
-                    }
+                    Some(mode) if scheduled => scheduled_sync(&root.0, &state.settings, mode)?,
+                    Some(mode) => synchronized(&root.0, &state.settings, mode, expected.as_ref()),
                     None => check(&root.0, &state.settings),
                 }
             }
@@ -841,9 +966,12 @@ pub async fn run_git_project_sync(
     mode: Mode,
     expected: Option<Expected>,
 ) -> Result<Status, String> {
-    if matches!(mode, Mode::Publish) && expected.as_ref().is_none_or(|value| value.target.is_none())
+    if matches!(mode, Mode::Publish)
+        && expected
+            .as_ref()
+            .is_none_or(|value| value.target.is_none() || value.target_identity.is_none())
     {
-        return Err("请先确认要发布的分支。".into());
+        return Err("请先确认要发布的分支和远端地址。".into());
     }
     background(move || run_project(&app, &id, Some(mode), false, expected)?.context("没有同步结果"))
         .await
@@ -883,8 +1011,10 @@ pub async fn edit_git_project(app: AppHandle, id: String, edit: Edit) -> Result<
             verify_remote(&root.0, &target.remote)?;
             git(&root.0, &["check-ref-format", &target.reference()]).context("请输入有效的远端分支名称")?;
             state.settings.targets.insert(edit.branch.clone(), target);
+            state.settings.invalid_targets.remove(&edit.branch);
         } else {
             state.settings.targets.remove(&edit.branch);
+            state.settings.invalid_targets.remove(&edit.branch);
         }
         state.settings.auto_sync = edit.auto_sync;
         if edit.auto_sync {
@@ -995,9 +1125,12 @@ pub(super) fn overview(root: &Path, state: &ProjectState) -> Result<serde_json::
             && local.head == saved.head
             && local.target == saved.target
             && local.target_identity == saved.target_identity
+            && local.remote_error == saved.remote_error
             && local.changed == saved.changed
             && local.staged == saved.staged
-            && local.phase != Phase::InProgress
+            && !matches!(local.phase, Phase::InProgress | Phase::ConfirmTarget)
+            && !matches!(saved.phase, Phase::ConfirmTarget)
+            && !local.needs_target_confirmation()
     }) {
         local = saved.clone();
     }
@@ -1032,6 +1165,9 @@ pub(super) fn commit_and_sync(
         || current.target_identity != expected.target_identity
     {
         bail!("当前分支或同步目标已改变，请重新核对改动。");
+    }
+    if current.needs_target_confirmation() {
+        bail!("同步目标无效或身份无法核验，请先在编辑项目中重新确认同步目标，或使用「仅提交」。");
     }
     verify_commit(
         root,

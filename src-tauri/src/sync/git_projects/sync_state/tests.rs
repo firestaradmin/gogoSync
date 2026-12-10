@@ -247,6 +247,27 @@ fn address_records_preserve_significant_bytes_and_require_single_destination() -
         ],
     )?;
     assert!(super::super::remote_addresses(&repos.local, "upstream").is_err());
+    // Multiple fetch URLs must also be rejected even when pushurl is unique.
+    git(
+        &repos.local,
+        &[
+            "config",
+            "--replace-all",
+            "remote.upstream.pushurl",
+            repos.remote.to_str().unwrap(),
+        ],
+    )?;
+    assert!(super::super::remote_addresses(&repos.local, "upstream").is_ok());
+    git(
+        &repos.local,
+        &[
+            "config",
+            "--add",
+            "remote.upstream.url",
+            repos.other.to_str().unwrap(),
+        ],
+    )?;
+    assert!(super::super::remote_addresses(&repos.local, "upstream").is_err());
     Ok(())
 }
 
@@ -279,9 +300,9 @@ fn unresolved_remote_names_stay_out_of_status_and_safe_local_review_survives() -
     let settings = serde_json::json!({"targets":{"topic":{"remote":fictional,"branch":"release"}}});
     let cleaned = sanitized_settings(&settings.to_string())?;
     assert!(!cleaned.contains("fictional-value"));
-    assert!(serde_json::from_str::<Settings>(&cleaned)?
-        .targets
-        .is_empty());
+    let parsed: Settings = serde_json::from_str(&cleaned)?;
+    assert!(parsed.targets.is_empty());
+    assert!(parsed.invalid_targets.contains("topic"));
     Ok(())
 }
 
@@ -291,25 +312,355 @@ fn unsupported_addresses_use_fixed_display_and_shared_input_policy() -> Result<(
         "fixture-helper::fixture-input",
         "fixture:opaque",
         "https:opaque",
+        "https:org/repo.git",
         "unknown://example.invalid/path",
+        "C:relative/repo.git",
+        "-host.invalid:repo.git",
+        "-user@example.invalid:repo.git",
+        "user:pass@example.invalid:repo.git",
+        "example.invalid:repo.git?token=fixture",
+        "example.invalid:repo.git#fragment",
+        "https://example.invalid/repo.git ",
+        " https://example.invalid/repo.git",
+        "   ",
     ] {
         assert_eq!(
             super::super::clean_remote_url(address),
-            "[无法安全显示的 Git 地址]"
+            "[无法安全显示的 Git 地址]",
+            "{address}"
         );
-        assert!(super::super::remote_url(address).is_err());
+        assert!(super::super::remote_url(address).is_err(), "{address}");
     }
-    for address in [
-        "https://example.invalid/repo.git",
-        "repo.git",
-        "git@example.invalid:path/repo.git",
+    for (address, expected_display) in [
+        (
+            "https://example.invalid/repo.git",
+            "https://example.invalid/repo.git",
+        ),
+        ("repo.git", "repo.git"),
+        ("repo.git ", "repo.git "),
+        (" repo.git", " repo.git"),
+        ("repo.git\u{a0}", "repo.git\u{a0}"),
+        (
+            "git@example.invalid:path/repo.git",
+            "example.invalid:path/repo.git",
+        ),
+        ("git@my-host:repo.git", "my-host:repo.git"),
+        (
+            "git@example.invalid:org/repo.git ",
+            "example.invalid:org/repo.git ",
+        ),
+        (
+            "example.invalid:path/repo.git",
+            "example.invalid:path/repo.git",
+        ),
+        (
+            "git.example.invalid:org/repo.git",
+            "git.example.invalid:org/repo.git",
+        ),
+        ("192.0.2.1:team/repo.git", "192.0.2.1:team/repo.git"),
+        ("localhost:repo.git", "localhost:repo.git"),
+        (
+            "example.invalid:org/repo.git ",
+            "example.invalid:org/repo.git ",
+        ),
     ] {
-        assert!(super::super::remote_url(address).is_ok());
-        assert_ne!(
+        assert_eq!(super::super::remote_url(address)?, address, "{address}");
+        assert_eq!(
             super::super::clean_remote_url(address),
-            "[无法安全显示的 Git 地址]"
+            expected_display,
+            "{address}"
         );
     }
+    assert!(
+        super::super::remote_url("https://fixture-user@example.invalid/repo.git").is_err()
+    );
+    assert_eq!(
+        super::super::clean_remote_url("https://fixture-user@example.invalid/repo.git"),
+        "https://example.invalid/repo.git"
+    );
+    let repos = Repositories::new()?;
+    let spaced = repos.directory.path().join("spaced-remote.git ");
+    super::super::operation(
+        &repos.local,
+        Action::AddRemote {
+            name: "scp-no-user".into(),
+            url: "example.invalid:team/repo.git".into(),
+        },
+    )?;
+    super::super::operation(
+        &repos.local,
+        Action::AddRemote {
+            name: "spaced-local".into(),
+            url: spaced.to_str().unwrap().into(),
+        },
+    )?;
+    assert_eq!(
+        super::super::remote_addresses(&repos.local, "scp-no-user")?.0,
+        "example.invalid:team/repo.git"
+    );
+    assert_eq!(
+        super::super::remote_addresses(&repos.local, "spaced-local")?.0,
+        spaced.to_str().unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn invalidated_explicit_target_never_falls_back_to_git_upstream() -> Result<()> {
+    let repos = Repositories::new()?;
+    let local = &repos.local;
+    repos.publish_other("remote-change.txt")?;
+    let before_local = head(local);
+    let before_remote = repos.remote_tip();
+    let db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('git-migrated','Migrated','path','root')",
+        [],
+    )?;
+    let legacy_settings = serde_json::json!({
+        "targets": {
+            "topic": { "remote": "中文远端", "branch": "custom" },
+            "kept": { "remote": "upstream", "branch": "release" }
+        },
+        "autoSync": true,
+        "scheduledBranch": "topic",
+        "syncMinutes": 5,
+        "autoRefresh": false,
+        "refreshMinutes": 10
+    });
+    db.execute(
+        "INSERT INTO repository_state(id,settings) VALUES('git-migrated',?1)",
+        [legacy_settings.to_string()],
+    )?;
+    db.pragma_update(None, "user_version", 1)?;
+    db.execute("UPDATE credential_cleanup SET phase=0 WHERE id=1", [])?;
+    super::super::initialize(&db)?;
+
+    let state = read_state(&db, "git-migrated")?;
+    assert!(!state.settings.targets.contains_key("topic"));
+    assert_eq!(
+        state.settings.targets.get("kept"),
+        Some(&Target {
+            remote: "upstream".into(),
+            branch: "release".into(),
+        })
+    );
+    assert!(state.settings.invalid_targets.contains("topic"));
+    assert!(state.settings.auto_sync);
+    assert_eq!(state.settings.scheduled_branch.as_deref(), Some("topic"));
+
+    let checked = check(local, &state.settings);
+    assert_eq!(checked.phase, Phase::ConfirmTarget, "{checked:?}");
+    assert!(checked.target.is_none() && checked.target_identity.is_none());
+    assert!(checked.remote_error.is_some());
+    assert!(checked.remote_head.is_none());
+
+    let scheduled_result = scheduled_sync(local, &state.settings, Mode::Sync)?;
+    assert_eq!(
+        scheduled_result.phase,
+        Phase::ConfirmTarget,
+        "{scheduled_result:?}"
+    );
+    for mode in [Mode::Sync, Mode::Pull, Mode::Push] {
+        let result = synchronized(local, &state.settings, mode, None);
+        assert_eq!(result.phase, Phase::ConfirmTarget, "{result:?}");
+    }
+    assert_eq!(head(local), before_local);
+    assert_eq!(repos.remote_tip(), before_remote);
+    assert!(!local.join("remote-change.txt").exists());
+
+    // Local commit-only review stays usable while commit-and-sync refuses unconfirmed targets.
+    fs::write(local.join("local-only.txt"), "reviewed")?;
+    git(local, &["add", "local-only.txt"])?;
+    let dirty = local_status(local, &state.settings)?;
+    assert_eq!(dirty.phase, Phase::Dirty);
+    assert!(dirty.remote_error.is_some());
+    let index = index_tree(local)?;
+    let expected = Expected {
+        branch: dirty.branch.clone(),
+        target: dirty.target.clone(),
+        target_identity: dirty.target_identity.clone(),
+    };
+    assert!(commit_and_sync(
+        local,
+        &db,
+        "git-migrated",
+        "blocked".into(),
+        "topic".into(),
+        before_local.clone(),
+        index.clone(),
+        expected,
+    )
+    .is_err());
+    assert_eq!(head(local), before_local);
+    verify_commit(local, &state.settings, "topic", before_local.as_deref(), &index)?;
+    super::super::operation(
+        local,
+        Action::Commit {
+            message: "commit only".into(),
+        },
+    )?;
+    assert_ne!(head(local), before_local);
+    assert_eq!(repos.remote_tip(), before_remote);
+
+    // A syntactically valid explicit target whose remote was deleted must not fall back either.
+    let mut removed_target = Settings::default();
+    removed_target.targets.insert(
+        "topic".into(),
+        Target {
+            remote: "deleted-remote".into(),
+            branch: "custom".into(),
+        },
+    );
+    let removed_status = synchronized(local, &removed_target, Mode::Sync, None);
+    assert_eq!(removed_status.phase, Phase::ConfirmTarget, "{removed_status:?}");
+    assert_eq!(repos.remote_tip(), before_remote);
+    Ok(())
+}
+
+#[test]
+fn unverifiable_target_identity_blocks_fast_forward_and_writes_while_keeping_commit_only()
+-> Result<()> {
+    let repos = Repositories::new()?;
+    let local = &repos.local;
+    let settings = Settings::default();
+    repos.publish_other("incoming.txt")?;
+    let before_local = head(local);
+    let before_remote = repos.remote_tip();
+
+    // Configure an ambiguous fetch URL set alongside a single push URL.
+    git(
+        local,
+        &[
+            "config",
+            "remote.upstream.pushurl",
+            repos.remote.to_str().unwrap(),
+        ],
+    )?;
+    git(
+        local,
+        &[
+            "config",
+            "--add",
+            "remote.upstream.url",
+            repos.other.to_str().unwrap(),
+        ],
+    )?;
+
+    let local_view = local_status(local, &settings)?;
+    assert_eq!(local_view.phase, Phase::ConfirmTarget, "{local_view:?}");
+    assert_eq!(
+        local_view.target,
+        Some(Target {
+            remote: "upstream".into(),
+            branch: "release".into(),
+        })
+    );
+    assert!(local_view.target_identity.is_none());
+    assert!(local_view.remote_error.is_some());
+
+    let listed = remotes(local)?;
+    assert_eq!(
+        listed.iter().find(|r| r.name == "upstream").unwrap().url,
+        "[无法安全显示的 Git 地址]"
+    );
+
+    let refreshed = check(local, &settings);
+    assert_eq!(refreshed.phase, Phase::ConfirmTarget, "{refreshed:?}");
+    assert!(refreshed.remote_head.is_none() && refreshed.behind.is_none());
+
+    let unverified_expected = Expected {
+        branch: "topic".into(),
+        target: local_view.target.clone(),
+        target_identity: None,
+    };
+    let mut scheduled_settings = settings.clone();
+    scheduled_settings.auto_sync = true;
+    scheduled_settings.scheduled_branch = Some("topic".into());
+    let scheduled_result = scheduled_sync(local, &scheduled_settings, Mode::Sync)?;
+    assert_eq!(
+        scheduled_result.phase,
+        Phase::ConfirmTarget,
+        "{scheduled_result:?}"
+    );
+    for (mode, expected) in [
+        (Mode::Sync, None),
+        (Mode::Pull, None),
+        (Mode::Pull, Some(&unverified_expected)),
+        (Mode::Push, Some(&unverified_expected)),
+    ] {
+        let result = synchronized(local, &settings, mode, expected);
+        assert_eq!(result.phase, Phase::ConfirmTarget, "{result:?}");
+    }
+    assert_eq!(head(local), before_local);
+    assert!(!local.join("incoming.txt").exists());
+
+    // Overview must not mask the unverified identity with an older cached Behind status.
+    let mut stale = Status::new();
+    stale.phase = Phase::Behind;
+    stale.branch = "topic".into();
+    stale.head = before_local.clone();
+    stale.target = local_view.target.clone();
+    let overview_json = overview(
+        local,
+        &ProjectState {
+            settings: settings.clone(),
+            status: Some(stale),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(overview_json["status"]["phase"], "confirmTarget");
+
+    // Dirty worktree still allows read-only refresh and commit-only, while refusing commit-and-sync.
+    let db = Connection::open_in_memory()?;
+    super::super::initialize(&db)?;
+    db.execute(
+        "INSERT INTO repositories VALUES('git-unverified','Unverified','path','root')",
+        [],
+    )?;
+    fs::write(local.join("note.txt"), "local work")?;
+    git(local, &["add", "note.txt"])?;
+    let dirty_refresh = check(local, &settings);
+    assert_eq!(dirty_refresh.phase, Phase::Dirty);
+    assert!(dirty_refresh.remote_error.is_some());
+    assert!(dirty_refresh.remote_head.is_none());
+    let index = index_tree(local)?;
+    assert!(commit_and_sync(
+        local,
+        &db,
+        "git-unverified",
+        "blocked".into(),
+        "topic".into(),
+        before_local.clone(),
+        index.clone(),
+        unverified_expected,
+    )
+    .is_err());
+    assert_eq!(head(local), before_local);
+    verify_commit(local, &settings, "topic", before_local.as_deref(), &index)?;
+    super::super::operation(
+        local,
+        Action::Commit {
+            message: "local commit".into(),
+        },
+    )?;
+    assert_ne!(head(local), before_local);
+    assert_eq!(repos.remote_tip(), before_remote);
+
+    // Restoring a single fetch+push URL makes normal sync work again (diverged here due to local commit).
+    git(
+        local,
+        &[
+            "config",
+            "--replace-all",
+            "remote.upstream.url",
+            repos.remote.to_str().unwrap(),
+        ],
+    )?;
+    let restored = check(local, &settings);
+    assert_eq!(restored.phase, Phase::Diverged, "{restored:?}");
+    assert!(restored.target_identity.is_some());
     Ok(())
 }
 

@@ -4,7 +4,7 @@ import { UiContextMenu } from "my-tauri-ui-kit";
 import { createCommitGraph } from "../components/commit-graph.js";
 import "../../css/features/git-commit-graph.css";
 import * as files from "./file-browser.js";
-import { gitChecked, gitCountSummary, gitOutcome, gitProjectsChanged, gitResultText, gitTarget, gitWorking } from "./git-status.js";
+import { buildAddGitProjectArgs, buildAddRemoteAction, gitChecked, gitCountSummary, gitOutcome, gitProjectsChanged, gitResultText, gitTarget, gitWorking } from "./git-status.js";
 
 const core = () => window.__TAURI__?.core;
 const invoke = (command, args) => core().invoke(command, args);
@@ -133,8 +133,8 @@ export function renderCard(repo, from, feedback, refresh) {
       if (!card.closest("body") && !document.querySelector(`[data-git-card="${CSS.escape(repo.id)}"]`)) return;
       feedback(`${repo.name} · ${gitResultText(result)}`, result.phase === "failed");
       if (!preview && result.phase === "dirty") openRepository(repo, from, "changes");
-      else if (!preview && result.phase === "noTarget") openEdit(repo, from);
-      else if (!preview && ["detached", "unborn", "diverged", "inProgress", "missingBranch"].includes(result.phase)) {
+      else if (!preview && (result.phase === "noTarget" || (result.phase === "confirmTarget" && !result.target))) openEdit(repo, from);
+      else if (!preview && ["confirmTarget", "detached", "unborn", "diverged", "inProgress", "missingBranch"].includes(result.phase)) {
         openRepository(repo, from);
       }
     } catch (error) {
@@ -247,13 +247,13 @@ export function bindEvents({ add: beginAdd = false } = {}) {
     <label><span data-directory-label>仓库根目录</span><div class="git-path-picker">
       <ui-input data-directory readonly></ui-input><ui-button data-browse>浏览</ui-button>
     </div></label>`, async body => {
-    const mode = field(body, "mode").value;
-    const name = field(body, "name").value.trim();
-    const directory = field(body, "directory").value;
-    const url = field(body, "url").value.trim();
-    if (!directory) throw new Error("请选择本地目录。");
-    if (mode === "clone" && (!name || !url)) throw new Error("请填写文件夹名称和远端地址。");
-    const repo = await invoke("add_git_project", { mode, name, directory, url: url || null });
+    const payload = buildAddGitProjectArgs({
+      mode: field(body, "mode").value,
+      name: field(body, "name").value,
+      directory: field(body, "directory").value,
+      url: field(body, "url").value,
+    });
+    const repo = await invoke("add_git_project", payload);
     await refresh();
     return () => { if (page.isConnected) openRepository(repo); };
   }, (body, feedback) => {
@@ -430,14 +430,20 @@ export function bindEdit({ repo, from = "git-projects", returnTo = "list" }) {
       if (!page.isConnected) return;
       const settings = overview.settings;
       const explicit = Object.hasOwn(settings.targets, overview.branch) ? settings.targets[overview.branch] : null;
+      const invalidExplicit = Boolean(overview.branch && settings.invalidTargets?.includes(overview.branch));
       get("name").value = repo.name;
-      get("current").textContent = overview.branch
-        ? `当前分支 · ${overview.branch} · 同步至 ${gitTarget(overview.status)}` : "当前为分离 HEAD";
-      setOptions(source, [["upstream", "使用 Git 上游"], ["custom", "指定远端分支"]], explicit ? "custom" : "upstream");
+      get("current").textContent = !overview.branch
+        ? "当前为分离 HEAD"
+        : invalidExplicit
+          ? `当前分支 · ${overview.branch} · 原显式同步目标已失效，请重新配置或确认使用 Git 上游`
+          : overview.status.phase === "confirmTarget" || (overview.status.target && !overview.status.targetIdentity)
+            ? `当前分支 · ${overview.branch} · ${gitTarget(overview.status)}（${overview.status.remoteError || "同步目标需重新确认"}）`
+            : `当前分支 · ${overview.branch} · 同步至 ${gitTarget(overview.status)}`;
+      setOptions(source, [["upstream", "使用 Git 上游"], ["custom", "指定远端分支"]], explicit || invalidExplicit ? "custom" : "upstream");
       const remotes = overview.remotes.map(item => [item.name, item.name]);
       if (explicit?.remote && !remotes.some(([name]) => name === explicit.remote)) remotes.push([explicit.remote, `${explicit.remote}（不可用）`]);
-      setOptions(remote, [["", "选择远端"], ...remotes], explicit?.remote ?? overview.status.target?.remote ?? "");
-      branch.value = explicit?.branch ?? overview.status.target?.branch ?? overview.branch;
+      setOptions(remote, [["", "选择远端"], ...remotes], explicit?.remote ?? (invalidExplicit ? "" : overview.status.target?.remote ?? ""));
+      branch.value = explicit?.branch ?? (invalidExplicit ? overview.branch : overview.status.target?.branch ?? overview.branch);
       source.disabled = !overview.branch;
       const scheduledBranches = [...new Set([settings.scheduledBranch, overview.branch].filter(Boolean))];
       setOptions(get("scheduled-branch"), scheduledBranches.map(branch => [branch, branch]), settings.scheduledBranch || overview.branch);
@@ -615,7 +621,10 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
       });
       control("add").addEventListener("click", () => form("添加远端", "添加",
         '<label>远端名称<ui-input data-name value="origin" aria-label="远端名称"></ui-input></label><label>远端地址<ui-input data-url aria-label="远端地址"></ui-input></label>',
-        body => run("正在添加…", () => mutation({ kind: "addRemote", name: field(body, "name").value.trim(), url: field(body, "url").value.trim() }), () => {}).then(() => undefined)));
+        body => {
+          const action = buildAddRemoteAction({ name: field(body, "name").value, url: field(body, "url").value });
+          return run("正在添加…", () => mutation(action), () => {}).then(() => undefined);
+        }));
       for (const [mode, label] of [["pull", "拉取"], ["push", "推送"]]) {
         control(mode).addEventListener("click", () => confirmTransfer(mode, label));
       }
@@ -640,10 +649,15 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
     control("action").textContent = outcome.action;
     const next = [];
     if (status.changed) next.push(button("核对待提交文件", () => openChanges(), "secondary"));
-    if (!status.target && status.branch) next.push(button("设置同步目标", () => openEdit(repo, from, "sync"), "secondary"));
-    if (status.phase === "missingBranch" && status.head) next.push(writeControl(button("发布分支…", () => confirmTransfer("publish", "发布分支"), "secondary")));
-    if (control("next").dataset.phase !== `${status.phase}:${status.changed}:${Boolean(status.target)}`) {
-      control("next").dataset.phase = `${status.phase}:${status.changed}:${Boolean(status.target)}`;
+    if ((!status.target || !status.targetIdentity || status.phase === "confirmTarget") && status.branch) {
+      next.push(button(status.phase === "confirmTarget" ? "重新配置同步目标" : "设置同步目标", () => openEdit(repo, from, "sync"), "secondary"));
+    }
+    if (status.phase === "missingBranch" && status.head && status.targetIdentity) {
+      next.push(writeControl(button("发布分支…", () => confirmTransfer("publish", "发布分支"), "secondary")));
+    }
+    const nextKey = `${status.phase}:${status.changed}:${Boolean(status.target)}:${Boolean(status.targetIdentity)}`;
+    if (control("next").dataset.phase !== nextKey) {
+      control("next").dataset.phase = nextKey;
       control("next").replaceChildren(...next);
     }
     const local = overview.branches.filter(item => !item.remote && item.name !== status.branch);
@@ -653,13 +667,15 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
     writeControl(control("switch"), !local.length);
     writeControl(control("fetch"), !remotes.length);
     for (const action of ["refresh", "sync", "add"]) writeControl(control(action));
-    for (const mode of ["pull", "push"]) writeControl(control(mode), !status.target || !status.head || !status.branch);
+    for (const mode of ["pull", "push"]) {
+      writeControl(control(mode), !status.target || !status.targetIdentity || !status.head || !status.branch);
+    }
     updateControls();
   }
 
   function confirmTransfer(mode, label) {
     const { branch, target, targetIdentity } = overview.status;
-    if (!target) return;
+    if (!target || !targetIdentity) return;
     form(`确认${label}`, label, '<p data-target></p><p data-effect></p>',
       async () => {
         await run(`正在${label}…`, () => synchronize(mode, { branch, target, targetIdentity }), result => {
@@ -861,6 +877,7 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
         const staged = changes.filter(item => ![" ", "?"].includes(item.index));
         const unstaged = changes.filter(item => item.worktree !== " ");
         const canEdit = !["inProgress", "detached"].includes(status.phase);
+        const targetBlocked = status.phase === "confirmTarget" || Boolean(status.remoteError) || Boolean(status.target && !status.targetIdentity);
         footer.append(node("span", `已暂存 ${staged.length} · 工作区 ${unstaged.length}`, "git-path"));
         for (const [sync, label, variant] of [[false, "仅提交", "secondary"], [true, "提交并同步", "primary"]]) {
           footer.append(writeControl(button(label, () => form(label, label,
@@ -874,7 +891,7 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
               }), () => {});
             }, dialog => {
               field(dialog, "scope").textContent = `提交暂存区中的 ${staged.length} 个文件到「${status.branch}」。${sync ? ` 随后尝试同步至 ${gitTarget(status)} · ${status.targetIdentity?.fetchUrl ?? "未设置地址"}。` : ""}`;
-            }), variant), !canEdit || !staged.length));
+            }), variant), !canEdit || !staged.length || (sync && targetBlocked)));
         }
         list.replaceChildren();
         let restore;
@@ -907,6 +924,7 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "s
         if (restore) restore.choose();
         if (!changes.length) preview.textContent = "工作区干净。";
         else if (status.phase === "inProgress") preview.prepend(node("p", status.message, "git-feedback"));
+        else if (status.remoteError) preview.prepend(node("p", status.remoteError, "git-feedback"));
         updateControls();
       } catch (error) {
         if (live()) list.textContent = String(error);
