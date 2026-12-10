@@ -9,6 +9,7 @@
 :root {
   font-family: "HarmonyOS Sans SC", "Inter", "Segoe UI", "PingFang SC",
     "Microsoft YaHei", Avenir, Helvetica, Arial, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
   font-size: 14px;
   line-height: 1.6;
   font-weight: 400;

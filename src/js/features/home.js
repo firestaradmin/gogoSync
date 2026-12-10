@@ -12,7 +12,8 @@ import { drawSyncProgress, watchProjectProgress, watchSyncProgress } from "./syn
 import { confirmSyncAll } from "./project-batch-dialog.js";
 import { isBatchPending, projectBatch, projectBatchEvents, runProjectBatch, stopProjectBatch, summarizeProjectBatch } from "./project-batch.js";
 import { cardMatches, renderCard as renderGitCard, restoreCardFocus } from "./git-projects.js";
-import { gitProjectsChanged } from "./git-status.js";
+import { filterHomeProjects, formatRelativeTime, gitNeedsAction, gitProjectsChanged } from "./git-status.js";
+import { createSyncCardShell } from "./sync-card-shell.js";
 
 const tauri = () => window.__TAURI__;
 const invoke = (command, args) => tauri().core.invoke(command, args);
@@ -45,9 +46,13 @@ export function titlebarActions({ pinnedOnly = false } = {}) {
 export function render({ pinnedOnly = false } = {}) {
   return `
     <div class="projects-filters">
-      <div id="filter-project-tags" class="projects-tag-filters" role="group" aria-label="按项目标签筛选" hidden></div>
+      <div class="projects-filter-chips">
+        <ui-chip-group id="filter-project-type" mode="single" value="all" aria-label="按项目类型筛选"></ui-chip-group>
+        <span id="filter-project-sep" class="projects-filter-sep" aria-hidden="true" hidden></span>
+        <div id="filter-project-tags" class="projects-tag-filters" role="group" aria-label="按项目标签筛选" hidden></div>
+      </div>
       <div class="projects-filter-actions">
-        <ui-input id="search-projects" type="search" placeholder="搜索项目名称、本地路径或标签"></ui-input>
+        <ui-input id="search-projects" type="search" placeholder="搜索项目、路径或分支"></ui-input>
         <ui-button id="select-projects" variant="ghost" size="sm" disabled><i slot="icon" class="ri-checkbox-multiple-line" aria-hidden="true"></i><span data-selection-label>多选</span></ui-button>
       </div>
       <div id="project-selection-actions" class="project-selection-actions" role="group" aria-label="选中项目的批量操作" hidden>
@@ -72,7 +77,7 @@ export function render({ pinnedOnly = false } = {}) {
         </section>
       ` : `
       <section aria-labelledby="attention-projects-heading" hidden>
-        <h3 id="attention-projects-heading" class="projects-section-heading"><i class="ri-alert-line" aria-hidden="true"></i>待处理项目</h3>
+        <h3 id="attention-projects-heading" class="projects-section-heading"><i class="ri-alert-line" aria-hidden="true"></i>待处理项目 <ui-status-badge id="attention-projects-count" tone="warning" size="sm" hidden></ui-status-badge></h3>
         <div id="attention-projects" class="projects-grid"></div>
       </section>
       <section aria-labelledby="pinned-projects-heading" hidden>
@@ -84,51 +89,7 @@ export function render({ pinnedOnly = false } = {}) {
         <div id="recent-projects" class="projects-grid"></div>
       </section>
       `}
-    </div>
-    <template id="project-card-template">
-      <ui-panel class="project-card">
-        <div class="project-card__body">
-          <header class="project-card__header">
-            <ui-checkbox class="project-card__selection" data-select-project hidden></ui-checkbox>
-            <h3 class="project-card__title"><ui-button class="project-card__name" variant="ghost" size="lg" data-action="open">
-              <span slot="icon" class="project-icon project-card__icon" aria-hidden="true"></span>
-              <span class="project-card__name-label">
-                <span class="project-card__name-row">
-                  <span data-field="name"></span>
-                  <span class="project-card__tags" data-field="tags" hidden></span>
-                </span>
-                <span data-field="protocol"></span>
-              </span>
-              <i class="ri-arrow-right-s-line project-card__chevron" aria-hidden="true"></i>
-            </ui-button></h3>
-          </header>
-          <div class="project-card__location">
-            <ui-button class="project-card__path" variant="ghost" size="sm" data-action="open-folder">
-              <i slot="icon" class="ri-folder-open-line" aria-hidden="true"></i><span data-field="path"></span>
-            </ui-button>
-          </div>
-          <div class="project-card__status">
-            <ui-button class="project-card__sync-info" variant="ghost" size="sm" data-action="refresh-status">
-              <i slot="icon" data-field="status-icon" aria-hidden="true"></i>
-              <span class="project-card__sync-info-text">
-                <span data-field="status-label"></span>
-                <span class="project-card__time" data-field="status"></span>
-              </span>
-            </ui-button>
-            <p data-field="error" class="is-error" hidden></p>
-          </div>
-          <div class="sync-file-progress" data-file-progress hidden></div>
-          <footer class="project-card__actions">
-            <div class="project-card__primary-actions">
-              <ui-split-button size="sm" data-action="sync" menu-label="选择同步入口"><i slot="icon" class="ri-refresh-line" aria-hidden="true"></i><span data-field="primary-label">立即同步</span></ui-split-button>
-            </div>
-            <div class="project-card__secondary-actions">
-              <ui-button variant="ghost" size="sm" data-action="more" title="更多操作"><i slot="icon" class="ri-more-2-line" aria-hidden="true"></i><span>更多操作</span></ui-button>
-            </div>
-          </footer>
-        </div>
-      </ui-panel>
-    </template>`;
+    </div>`;
 }
 
 function protocols(project) {
@@ -156,7 +117,10 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   const stopBatch = batchFeedback.querySelector("[data-stop-batch]");
   stopBatch.addEventListener("click", stopProjectBatch);
   const search = document.getElementById("search-projects");
+  const typeFilter = document.getElementById("filter-project-type");
+  const filterSep = document.getElementById("filter-project-sep");
   const tagFilter = document.getElementById("filter-project-tags");
+  const attentionCountBadge = document.getElementById("attention-projects-count");
   const cardView = document.getElementById("project-card-view");
   cardView.options = [{ value: "full", label: "完整显示" }, { value: "mini", label: "迷你显示" }];
   cardView.value = config.get().projectCardView;
@@ -165,12 +129,13 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     grid.dataset.cardView = cardView.value;
     config.set("projectCardView", cardView.value, { immediate: true });
   });
-  search.querySelector("input").setAttribute("aria-label", "搜索项目");
-  const template = document.getElementById("project-card-template");
+  search.querySelector("input").setAttribute("aria-label", "搜索项目、路径或分支");
   const busy = new Map();
   const imageCache = new Map();
   const selectedTags = new Set();
   const selectedProjects = new Set();
+  let activeType = "all";
+  let typeChoicesKey = "";
   let selecting = false;
   let projects = [];
   let gitProjects = [];
@@ -186,6 +151,20 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   let tagChoices = "";
   selectProjects.querySelector("button").setAttribute("aria-controls", selectionActions.id);
 
+  function updateTypeChips() {
+    const total = projects.length + gitProjects.length;
+    const items = [
+      { value: "all", label: "全部", count: total },
+      { value: "sync", label: "文件同步", icon: "ri-folder-3-line", count: projects.length },
+      { value: "git", label: "Git 仓库", icon: "ri-git-repository-line", count: gitProjects.length },
+    ];
+    const key = `${total}:${projects.length}:${gitProjects.length}:${activeType}`;
+    if (key === typeChoicesKey) return;
+    typeChoicesKey = key;
+    typeFilter.items = items;
+    typeFilter.value = activeType;
+  }
+
   function updateTags() {
     const tags = new Map(savedTags.map(({ name }) => [name.toLowerCase(), name]));
     for (const project of projects) {
@@ -196,26 +175,30 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     }
     const options = [...tags].sort(([, left], [, right]) => left.localeCompare(right, "zh-CN"));
     const key = JSON.stringify(options);
-    if (key === tagChoices) return;
-    tagChoices = key;
-    for (const tag of selectedTags) {
-      if (!tags.has(tag)) selectedTags.delete(tag);
+    if (key !== tagChoices) {
+      tagChoices = key;
+      for (const tag of selectedTags) {
+        if (!tags.has(tag)) selectedTags.delete(tag);
+      }
+      tagFilter.replaceChildren(...options.map(([value, label]) => {
+        const chip = document.createElement("ui-tag");
+        chip.setAttribute("variant", "filter");
+        chip.setAttribute("icon", "ri-price-tag-3-line");
+        chip.dataset.tag = value;
+        chip.setAttribute("label", label);
+        return chip;
+      }));
     }
-    tagFilter.hidden = options.length === 0;
-    tagFilter.replaceChildren(...[["", "全部标签"], ...options].map(([value, label]) => {
-      const chip = document.createElement("ui-tag");
-      chip.setAttribute("variant", "filter");
-      chip.dataset.tag = value;
-      chip.setAttribute("label", label);
-      return chip;
-    }));
+    const hideTags = options.length === 0 || activeType === "git";
+    tagFilter.hidden = hideTags;
+    filterSep.hidden = hideTags;
     updateTagSelection();
   }
 
   function updateTagSelection() {
     for (const chip of tagFilter.children) {
       const tag = chip.dataset.tag;
-      chip.toggleAttribute("selected", tag ? selectedTags.has(tag) : selectedTags.size === 0);
+      chip.toggleAttribute("selected", Boolean(tag) && selectedTags.has(tag));
     }
   }
 
@@ -290,19 +273,23 @@ export function bindEvents({ pinnedOnly = false } = {}) {
     const focusProject = focused?.closest("[data-project]")?.dataset.project;
     const gitFocused = document.activeElement?.closest("[data-git-action]");
     const gitFocusId = gitFocused?.closest("[data-git-card]")?.dataset.gitCard;
+    updateTypeChips();
+    updateTags();
     const attentionCards = document.createDocumentFragment();
     const pinnedCards = document.createDocumentFragment();
     const recentCards = document.createDocumentFragment();
     const query = search.value.trim().toLowerCase();
-    const visible = projects.filter((project) => {
-      const tags = (project.tags ?? []).map((value) => value.toLowerCase());
-      return (!selectedTags.size || tags.some((tag) => selectedTags.has(tag)))
-        && (!query || [project.name.toLowerCase(), project.localPath.toLowerCase(), ...tags].some((value) => value.includes(query)));
+    const { visibleSync: visible, visibleGit } = filterHomeProjects({
+      projects,
+      gitProjects,
+      typeFilter: activeType,
+      selectedTags,
+      query,
+      gitMatches: cardMatches,
     });
     for (const project of visible) {
-      const card = template.content.cloneNode(true).querySelector("ui-panel");
-      const field = (name) => card.querySelector(`[data-field="${name}"]`);
-      const button = (action) => card.querySelector(`[data-action="${action}"]`);
+      const shell = createSyncCardShell({ selectable: true, splitMenuLabel: "选择同步入口" });
+      const { card, field, control: button } = shell;
       card.dataset.project = project.id;
       card.dataset.updated = project.updated;
       drawSyncProgress(card.querySelector("[data-file-progress]"), project.id);
@@ -341,7 +328,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
       }));
       if (missingDirectory || missingRemote) {
         split.classList.add("project-card__handle-missing");
-        split.querySelector('[slot="icon"]').className = "ri-folder-warning-line";
+        field("primary-icon").className = "ri-folder-warning-line";
         field("primary-label").textContent = missingDirectory ? "处理" : "更换路径";
       }
       split.addEventListener("activate", () => {
@@ -360,7 +347,7 @@ export function bindEvents({ pinnedOnly = false } = {}) {
       field("status-label").textContent = outcome.label;
       const schedule = project.autoSyncEnabled !== false && project.intervalMinutes ? `每 ${project.intervalMinutes} 分钟` : "手动同步";
       field("status").textContent = !active && project.lastAttempt
-        ? `上次同步 · ${formatSyncDate(project.lastAttempt)} · ${schedule}`
+        ? `上次同步 · ${formatRelativeTime(project.lastAttempt) || formatSyncDate(project.lastAttempt)} · ${schedule}`
         : schedule;
       const error = project.fileStatus?.error || project.lastError;
       if (!active && !missingDirectory && error) {
@@ -379,19 +366,32 @@ export function bindEvents({ pinnedOnly = false } = {}) {
         : project.pinned ? pinnedCards : recentCards;
       group.append(card);
     }
-    const visibleGit = !selectedTags.size ? gitProjects.filter(repo => cardMatches(repo, query)) : [];
     for (const repo of visibleGit) {
-      const group = repo.pinned ? pinnedCards : recentCards;
+      const group = pinnedOnly
+        ? pinnedCards
+        : gitNeedsAction(repo.status)
+          ? attentionCards
+          : repo.pinned
+            ? pinnedCards
+            : recentCards;
       group.append(renderGitCard(repo, pinnedOnly ? "pinned-projects" : "home", message, refreshGit));
     }
     if (!visible.length && !visibleGit.length) {
-      const empty = document.createElement("ui-panel");
+      const empty = document.createElement("ui-empty-state");
       empty.className = "projects-empty";
-      empty.setAttribute("heading", projects.length || gitProjects.length ? "没有匹配的项目" : pinnedOnly ? "暂无置顶项目" : "暂无同步项目");
+      empty.setAttribute("icon", activeType === "git" ? "ri-git-repository-line" : "ri-folder-open-line");
+      empty.setAttribute("heading", projects.length || gitProjects.length
+        ? "没有匹配的项目"
+        : pinnedOnly ? "暂无置顶项目" : "暂无同步项目");
       empty.setAttribute("desc", projects.length || gitProjects.length
-        ? "可以更换搜索词或选择其他标签。"
-        : pinnedOnly ? "在主页的项目卡片中，打开「更多操作」即可置顶。" : "添加一个项目，连接此电脑上的文件夹和 NAS。");
+        ? "可以更换搜索词、切换类型或清除标签筛选。"
+        : pinnedOnly ? "在主页的项目卡片中，打开「更多操作」即可置顶。" : "添加一个同步项目或 Git 仓库，开始管理本地与远端文件。");
       (pinnedOnly ? pinnedCards : recentCards).append(empty);
+    }
+    if (attentionCountBadge) {
+      const count = attentionCards.childElementCount;
+      attentionCountBadge.hidden = count === 0;
+      attentionCountBadge.setAttribute("count", String(count));
     }
     for (const [sectionGrid, cards] of [[attentionGrid, attentionCards], [pinnedGrid, pinnedCards], [recentGrid, recentCards]]) {
       if (!sectionGrid) continue;
@@ -763,6 +763,11 @@ export function bindEvents({ pinnedOnly = false } = {}) {
   projectBatchEvents.addEventListener("finish", onBatchFinish);
   updateBatchFeedback();
   search.addEventListener("input", draw);
+  typeFilter.addEventListener("change", (event) => {
+    activeType = event.detail?.value || "all";
+    if (activeType === "git") selectedTags.clear();
+    draw();
+  });
   tagFilter.addEventListener("click", (event) => {
     const chip = event.target.closest("[data-tag]");
     if (!chip) return;

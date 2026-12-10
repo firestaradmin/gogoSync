@@ -165,6 +165,22 @@ body:has(#app.is-maximized) {
 }
 .titlebar-page-title:focus { outline: none; }
 .titlebar-page-title__prefix { font-weight: 400; }
+.titlebar-page-title__prefix--link {
+  color: var(--text-secondary);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  padding: 2px 4px;
+  margin-inline-start: -4px;
+  transition: color var(--transition-fast), background var(--transition-fast);
+}
+.titlebar-page-title__prefix--link:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+.titlebar-page-title__prefix--link:focus-visible {
+  outline: 2px solid var(--focus-outline-color, var(--accent-base));
+  outline-offset: 1px;
+}
 .titlebar-page-title__current { color: var(--text-primary); }
 
 #titlebar-brand-slot:empty { display: none; }

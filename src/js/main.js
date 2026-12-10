@@ -80,8 +80,8 @@ function registerRoutes() {
 
   registerRoute({
     path: "git-projects",
-    title: "Git 仓库管理",
-    navGroup: "GIT",
+    title: "Git 仓库",
+    navGroup: "同步管理",
     icon: "ri-git-repository-line",
     render: gitProjects.render,
     bindEvents: gitProjects.bindEvents,
@@ -90,17 +90,26 @@ function registerRoutes() {
   registerRoute({
     path: "git-repository",
     title: "Git 仓库",
+    titlePrefix: "Git 仓库",
+    onTitlePrefixClick: ({ from = "git-projects" } = {}) => navigate(from),
     showInNav: false,
     navParent: "git-projects",
-    windowTitle: ({ repo }) => repo.name,
+    windowTitle: ({ repo }) => repo?.name ?? "Git 仓库",
+    titlebarActions: gitProjects.repositoryTitlebarActions,
     render: gitProjects.renderRepository,
     bindEvents: gitProjects.bindRepository,
   });
   registerRoute({
     path: "git-project-edit",
-    title: "编辑 Git 项目",
+    title: "项目设置",
+    titlePrefix: ({ repo } = {}) => repo?.name ? `Git 仓库 / ${repo.name}` : "Git 仓库",
+    onTitlePrefixClick: ({ repo, from = "git-projects", returnTo = "list" } = {}) => {
+      if (repo && returnTo !== "list") gitProjects.openRepository(repo, from, returnTo);
+      else navigate(from);
+    },
     showInNav: false,
     navParent: "git-projects",
+    windowTitle: () => "项目设置",
     render: gitProjects.renderEdit,
     bindEvents: gitProjects.bindEdit,
   });
@@ -222,7 +231,9 @@ async function init() {
     try {
       const repos = await window.__TAURI__.core.invoke("list_git_projects");
       const repo = repos.find(project => project.id === payload?.id);
-      if (repo) gitProjects.openRepository(repo, "git-projects", payload.view === "changes" ? "changes" : "sync");
+      if (!repo) return;
+      if (payload.view === "edit") gitProjects.openEdit(repo, "git-projects", "list");
+      else gitProjects.openRepository(repo, "git-projects", payload.view || "auto");
     } catch (error) {
       console.error("[tray] 无法打开 Git 项目", error);
     }

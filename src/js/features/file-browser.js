@@ -1,6 +1,7 @@
 import { navigate } from "../core/router.js";
 import { bindFileActions } from "./file-browser-actions.js";
 import { watchProjectProgress } from "./sync-progress.js";
+import { gitFileKind } from "./git-status.js";
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
@@ -213,8 +214,18 @@ export function bindEvents({ project, embedded = false, scope = document, invoke
       const name = node("span", "file-browser__filename");
       name.append(glyph(entry.directory ? "ri-folder-3-fill" : "ri-file-line"), node("span", "", entry.name));
       if (entry.gitStatus) {
-        name.append(node("span", "file-browser__git-status", entry.gitStatus));
-        item.title += ` · ${entry.gitStatus}`;
+        const info = gitFileKind(entry.gitStatus);
+        const tag = node("span", `file-browser__git-status gs-kind gs-kind--${info.kind}`, info.label);
+        tag.title = `Git 状态：${info.label}（${entry.gitStatus}）`;
+        if (entryAction && !entry.directory) {
+          tag.classList.add("file-browser__git-status--link");
+          tag.addEventListener("click", (event) => {
+            event.stopPropagation();
+            entryAction(entry, path.slice());
+          });
+        }
+        name.append(tag);
+        item.title += ` · ${info.label}`;
       }
       item.append(name,
         node("span", "file-browser__column", entry.directory ? "文件夹" : extension(entry) || "文件"),

@@ -11,24 +11,31 @@
   <body class="tray-popup-page">
     <ui-tray-popup aria-label="gogoSync 托盘迷你窗口">
       <header slot="header" class="tray-popup-header">
-        <img src="./assets/icons/appIcon.png" width="24" height="24" alt="">
-        <h1>gogoSync</h1>
-        <ui-button size="sm" variant="ghost" data-refresh-all disabled>
-          <i slot="icon" class="ri-refresh-line" aria-hidden="true"></i>刷新状态
-        </ui-button>
-        <ui-button size="sm" variant="primary" data-sync-all disabled>同步所有</ui-button>
+        <div class="tray-popup-brand-row">
+          <img src="./assets/icons/appIcon.png" width="22" height="22" alt="">
+          <h1>gogoSync</h1>
+          <div class="tray-popup-header__actions">
+            <ui-icon-button size="sm" data-refresh-all title="刷新全部状态" aria-label="刷新全部状态" disabled>
+              <i class="ri-refresh-line" aria-hidden="true"></i>
+            </ui-icon-button>
+            <ui-button size="sm" variant="primary" data-sync-all disabled>同步所有</ui-button>
+            <ui-icon-button size="sm" data-tray-open-main-header title="打开主窗口" aria-label="打开主窗口">
+              <i class="ri-external-link-line" aria-hidden="true"></i>
+            </ui-icon-button>
+          </div>
+        </div>
         <div class="tray-popup-filters">
           <ui-segmented-control data-project-type aria-label="项目类型"></ui-segmented-control>
           <ui-input size="sm" type="search" placeholder="搜索项目名称、路径或标签" data-project-search></ui-input>
-          <div class="tray-popup-tags" role="group" aria-label="按项目标签筛选" data-project-tags hidden></div>
         </div>
       </header>
       <section slot="body">
-        <p data-project-empty>正在载入项目…</p>
-        <ul class="tray-projects" data-projects></ul>
+        <div class="tray-popup-tags" role="group" aria-label="按项目标签筛选" data-project-tags hidden></div>
+        <p data-project-empty class="tray-popup-empty">正在载入项目…</p>
+        <ul class="tray-projects" data-projects role="list"></ul>
       </section>
       <footer slot="footer" class="tray-popup-footer">
-        <p data-tray-status role="status"></p>
+        <p data-tray-status role="status" aria-live="polite"></p>
         <ui-button size="sm" variant="ghost" data-stop-batch hidden>停止批量同步</ui-button>
         <ui-button size="sm" variant="ghost" data-tray-open-main>
           <i slot="icon" class="ri-external-link-line" aria-hidden="true"></i>打开主窗口
@@ -36,7 +43,7 @@
       </footer>
     </ui-tray-popup>
     <template id="tray-project-template">
-      <li class="tray-project">
+      <li class="tray-project" tabindex="-1">
         <span class="project-icon tray-project__icon" aria-hidden="true"></span>
         <div class="tray-project__text">
           <strong data-name></strong>

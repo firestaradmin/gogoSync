@@ -1,3 +1,8 @@
+/* ============================================================
+   tray-popup.css — 托盘迷你窗口（同步项目 ＋ Git 仓库分页）
+   切换分页时页头高度严格固定；全部色调消费 Kit --tone-* 令牌
+   ============================================================ */
+
 .tray-popup-page {
   padding: 0;
   background: var(--surface-base);
@@ -5,43 +10,110 @@
 .tray-popup-page > ui-tray-popup {
   block-size: 100%;
 }
-.tray-popup-header h1 {
-  flex: 1;
-  font-size: 1.1rem;
-}
-.tray-popup-filters {
-  flex: 0 0 100%;
+
+ui-tray-popup > .tray-popup-header {
   display: grid;
-  gap: 6px;
+  gap: 8px;
+  inline-size: 100%;
+}
+.tray-popup-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 32px;
+  block-size: 32px;
+  inline-size: 100%;
   min-inline-size: 0;
+}
+.tray-popup-brand-row h1 {
+  flex: 1;
+  min-inline-size: 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tray-popup-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.tray-popup-filters {
+  display: grid;
+  gap: 8px;
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+.tray-popup-filters > ui-segmented-control,
+.tray-popup-filters > ui-input {
+  display: block;
+  inline-size: 100%;
+}
+.tray-popup-filters > ui-segmented-control .ui-segmented-control__scroll,
+.tray-popup-filters > ui-input .ui-input__wrap {
+  inline-size: 100%;
 }
 .tray-popup-tags {
   display: flex;
   gap: 6px;
   overflow-x: auto;
   scrollbar-width: thin;
-  padding: 3px;
+  padding: 0 2px 8px;
+  margin-block-end: 4px;
+  border-block-end: 1px solid color-mix(in srgb, var(--border-color) 60%, transparent);
 }
 .tray-popup-tags[hidden] { display: none; }
-.tray-popup-page ui-button[hidden] { display: none; }
+.tray-popup-page ui-button[hidden],
+.tray-popup-page ui-icon-button[hidden] { display: none; }
 .tray-popup-tags > ui-tag { flex: none; max-inline-size: 85%; }
 .tray-popup-tags .ui-tag__filter { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tray-popup-footer p {
-  flex: 1 1 10rem;
+
+.tray-popup-empty {
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
-  overflow-wrap: anywhere;
+  padding: 16px 4px;
+  text-align: center;
 }
+
+.tray-popup-footer p {
+  flex: 1 1 10rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tray-popup-footer p > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .tray-projects { list-style: none; }
+
+/* ---------- 普通同步项目行 ---------- */
 .tray-project {
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr) auto auto auto;
   align-items: center;
   min-block-size: 52px;
   gap: 6px;
-  padding: 6px 0;
+  padding: 6px 2px;
+  border-radius: var(--radius-sm);
 }
 .tray-project + .tray-project { border-block-start: 1px solid var(--border-color); }
+.tray-project:focus-visible {
+  outline: 2px solid var(--focus-outline-color, var(--accent-base));
+  outline-offset: -2px;
+}
 .tray-project__icon {
   --project-glyph-size: 22px;
   display: grid;
@@ -50,13 +122,121 @@
   block-size: 28px;
 }
 .tray-project__icon img { max-inline-size: 100%; max-block-size: 100%; object-fit: contain; }
-.tray-project__icon > .ri-git-repository-line { color: var(--accent-base); font-size: var(--project-glyph-size); }
 .tray-project__text { display: grid; min-inline-size: 0; line-height: 1.4; }
-.tray-project__text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tray-project__text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
 .tray-project__status { display: flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: var(--font-size-sm); }
 .tray-project__status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tray-project__status [data-tone="success"] { color: #188053; }
-.tray-project__status [data-tone="warning"] { color: #a66513; }
-.tray-project__status [data-tone="error"] { color: var(--danger); }
-[data-theme="dark"] .tray-project__status [data-tone="success"] { color: #75d3a7; }
-[data-theme="dark"] .tray-project__status [data-tone="warning"] { color: #f4b760; }
+.tray-project__status [data-tone="success"] { color: var(--tone-success); }
+.tray-project__status [data-tone="info"] { color: var(--tone-info); }
+.tray-project__status [data-tone="warning"] { color: var(--tone-warning); }
+.tray-project__status [data-tone="error"],
+.tray-project__status [data-tone="danger"] { color: var(--tone-danger); }
+
+/* ---------- GitTrayRow：分组标题 ＋ 紧凑行（悬停/聚焦显示次操作） ---------- */
+.gs-tray-section {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 4px 3px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.gs-tray-section:not(:first-child) { margin-block-start: 6px; }
+
+.gs-tray-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-block-size: 52px;
+  padding: 8px 6px;
+  border-radius: var(--radius-sm);
+  transition: background var(--transition-fast);
+}
+.gs-tray-row + .gs-tray-row {
+  border-block-start: 1px solid color-mix(in srgb, var(--border-color) 70%, transparent);
+}
+.gs-tray-row:hover,
+.gs-tray-row:focus-within {
+  background: var(--surface-hover);
+  border-block-start-color: transparent;
+}
+.gs-tray-row:hover + .gs-tray-row,
+.gs-tray-row:focus-within + .gs-tray-row {
+  border-block-start-color: transparent;
+}
+.gs-tray-row:focus-visible {
+  outline: 2px solid var(--focus-outline-color, var(--accent-base));
+  outline-offset: -2px;
+}
+
+.gs-tray-row__icon {
+  inline-size: 28px;
+  block-size: 28px;
+  display: grid;
+  place-items: center;
+}
+.gs-tray-row__icon img {
+  width: 26px;
+  height: 26px;
+  image-rendering: pixelated;
+  display: block;
+}
+
+.gs-tray-row__text {
+  display: grid;
+  gap: 3px;
+  min-inline-size: 0;
+}
+.gs-tray-row__name {
+  text-align: start;
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border-radius: 3px;
+}
+.gs-tray-row__name:hover { color: var(--accent-base); }
+.gs-tray-row__name:focus-visible { outline: 2px solid var(--focus-outline-color, var(--accent-base)); outline-offset: 1px; }
+
+.gs-tray-row__meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.gs-tray-row__sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-tray-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+/* 刷新与在主窗口打开：默认隐藏、悬停或键盘聚焦行内时显示，保持键盘可达 */
+.gs-tray-row__reveal {
+  opacity: 0;
+  max-inline-size: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition: opacity var(--transition-fast);
+}
+.gs-tray-row:hover .gs-tray-row__reveal,
+.gs-tray-row:focus-within .gs-tray-row__reveal {
+  opacity: 1;
+  max-inline-size: 32px;
+  overflow: visible;
+  pointer-events: auto;
+}

@@ -72,7 +72,8 @@ export function navigate(path, params) {
   activeRoute = path;
 
   const windowTitle = route.windowTitle?.(params) ?? route.title;
-  const fullTitle = route.titlePrefix ? `${route.titlePrefix} / ${windowTitle}` : windowTitle;
+  const titlePrefix = typeof route.titlePrefix === "function" ? route.titlePrefix(params) : route.titlePrefix;
+  const fullTitle = titlePrefix ? `${titlePrefix} / ${windowTitle}` : windowTitle;
   document.title = fullTitle;
   const titlebarActions = document.getElementById("titlebar-actions");
   if (titlebarActions) titlebarActions.innerHTML = route.titlebarActions?.(params) ?? "";
@@ -80,10 +81,16 @@ export function navigate(path, params) {
   if (titlebarLabel) {
     titlebarLabel.textContent = windowTitle;
     titlebarLabel.title = fullTitle;
-    if (route.titlePrefix) {
-      const prefix = document.createElement("span");
-      prefix.className = "titlebar-page-title__prefix";
-      prefix.textContent = `${route.titlePrefix} / `;
+    if (titlePrefix) {
+      const clickable = typeof route.onTitlePrefixClick === "function";
+      const prefix = document.createElement(clickable ? "button" : "span");
+      prefix.className = clickable ? "titlebar-page-title__prefix titlebar-page-title__prefix--link" : "titlebar-page-title__prefix";
+      if (clickable) {
+        prefix.type = "button";
+        prefix.title = `返回 ${titlePrefix}`;
+        prefix.addEventListener("click", () => route.onTitlePrefixClick(params));
+      }
+      prefix.textContent = `${titlePrefix} / `;
       const current = document.createElement("span");
       current.className = "titlebar-page-title__current";
       current.textContent = windowTitle;

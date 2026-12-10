@@ -6,7 +6,20 @@ import { isLocalDirectoryMissing, isRemoteDirectoryMissing, isRemotePathError, p
 import { paintProjectIcon, savedProjectIcon } from "./project-icons.js";
 import { syncOutcome } from "./sync-outcome.js";
 import { drawSyncProgress, watchSyncProgress } from "./sync-progress.js";
-import { gitChecked, gitCountSummary, gitNeedsAction, gitOpenFromTray, gitOutcome, gitProjectsChanged, gitResultText, gitWorking } from "./git-status.js";
+import {
+  gitChecked,
+  gitCountSummary,
+  gitNeedsAction,
+  gitOpenFromTray,
+  gitOutcome,
+  gitProjectsChanged,
+  gitResultText,
+  gitTrayRowPresentation,
+  gitWorking,
+  groupAndSortGitTrayRepos,
+} from "./git-status.js";
+
+const protocolGitIconUrl = new URL("../../assets/icons/protocol-git.png", import.meta.url).href;
 
 const panel = document.querySelector("ui-tray-popup");
 const list = panel.querySelector("[data-projects]");
@@ -25,6 +38,7 @@ const localWork = new Map();
 const iconCache = new Map();
 const selectedTags = new Set();
 let tagChoices = "";
+let typeOptionsKey = "";
 let projects = [];
 let gitProjects = [];
 let queuedProjects = new Set();
@@ -34,50 +48,178 @@ let revision = 0;
 let gitRevision = 0;
 let refreshTimer;
 let gitRefreshTimer;
+let gitRefreshingAll = false;
+let canStopBatch = false;
 
 function isGit() { return type.value === "git"; }
 
+function setFooterStatus(text, tone = "neutral") {
+  status.replaceChildren();
+  if (!text) return;
+  if (tone !== "neutral") {
+    const icon = document.createElement("i");
+    icon.className = tone === "success"
+      ? "ri-checkbox-circle-line gs-tone-success"
+      : tone === "danger"
+        ? "ri-error-warning-line gs-tone-danger"
+        : "ri-information-line gs-tone-info";
+    icon.setAttribute("aria-hidden", "true");
+    status.append(icon);
+  }
+  const span = document.createElement("span");
+  span.textContent = text;
+  status.append(span);
+}
+
+function updateTypeOptions() {
+  const attentionCount = gitProjects.filter((repo) => gitNeedsAction(repo.status)).length;
+  const key = `${attentionCount}`;
+  if (key === typeOptionsKey) return;
+  typeOptionsKey = key;
+  const current = type.value || "sync";
+  type.options = [
+    { value: "sync", label: "同步项目", icon: "ri-folder-3-line" },
+    {
+      value: "git",
+      label: "Git 仓库",
+      icon: "ri-git-repository-line",
+      count: attentionCount > 0 ? attentionCount : undefined,
+      countTone: "warning",
+    },
+  ];
+  type.value = current;
+}
+
+function createGitTrayRow(project) {
+  const row = document.createElement("li");
+  row.className = "gs-tray-row";
+  row.dataset.project = project.id;
+  row.tabIndex = 0;
+
+  const iconWrap = document.createElement("span");
+  iconWrap.className = "gs-tray-row__icon";
+  iconWrap.setAttribute("aria-hidden", "true");
+  const img = document.createElement("img");
+  img.src = protocolGitIconUrl;
+  img.alt = "";
+  img.width = 26;
+  img.height = 26;
+  img.draggable = false;
+  iconWrap.append(img);
+
+  const working = localWork.get(project.id) || gitWorking(project);
+  const pres = gitTrayRowPresentation(project, { working });
+  const outcome = gitOutcome(project.status, working, project.settings?.refreshMinutes);
+
+  const textCol = document.createElement("div");
+  textCol.className = "gs-tray-row__text";
+
+  const nameBtn = document.createElement("button");
+  nameBtn.type = "button";
+  nameBtn.className = "gs-tray-row__name";
+  nameBtn.dataset.projectAction = "open-git";
+  nameBtn.textContent = project.name;
+  nameBtn.title = `${project.name}\n${project.localPath}`;
+
+  const metaRow = document.createElement("div");
+  metaRow.className = "gs-tray-row__meta";
+  metaRow.title = `${outcome.action}\n${gitCountSummary(project.status)}\n${gitChecked(project.status)}`;
+
+  const badge = document.createElement("ui-status-badge");
+  badge.setAttribute("size", "sm");
+  badge.setAttribute("tone", pres.badge.tone);
+  if (pres.badge.icon) badge.setAttribute("icon", pres.badge.icon);
+  badge.setAttribute("label", pres.badge.label);
+  if (pres.badge.quiet) badge.setAttribute("quiet", "");
+  metaRow.append(badge);
+
+  if (pres.meta) {
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "gs-tray-row__sub";
+    metaSpan.textContent = pres.meta;
+    metaRow.append(metaSpan);
+  }
+  textCol.append(nameBtn, metaRow);
+
+  const actions = document.createElement("div");
+  actions.className = "gs-tray-row__actions";
+  const busy = Boolean(working || project.running);
+
+  const refreshBtn = document.createElement("ui-icon-button");
+  refreshBtn.className = "gs-tray-row__reveal";
+  refreshBtn.size = "sm";
+  refreshBtn.dataset.projectAction = "refresh";
+  refreshBtn.title = `刷新 ${project.name} 的状态`;
+  refreshBtn.setAttribute("aria-label", refreshBtn.title);
+  refreshBtn.disabled = busy;
+  refreshBtn.innerHTML = '<i class="ri-refresh-line" aria-hidden="true"></i>';
+
+  const openBtn = document.createElement("ui-icon-button");
+  openBtn.className = "gs-tray-row__reveal";
+  openBtn.size = "sm";
+  openBtn.dataset.projectAction = "open-git";
+  openBtn.title = `在主窗口打开 ${project.name}`;
+  openBtn.setAttribute("aria-label", openBtn.title);
+  openBtn.innerHTML = '<i class="ri-external-link-line" aria-hidden="true"></i>';
+
+  const primaryBtn = document.createElement("ui-button");
+  primaryBtn.setAttribute("size", "sm");
+  if (pres.primary.variant && pres.primary.variant !== "default") {
+    primaryBtn.setAttribute("variant", pres.primary.variant);
+  }
+  primaryBtn.dataset.projectAction = pres.primary.action;
+  primaryBtn.dataset.primaryAction = "";
+  primaryBtn.textContent = pres.primary.label;
+  primaryBtn.disabled = busy || pres.primary.disabled;
+
+  actions.append(refreshBtn, openBtn, primaryBtn);
+  row.append(iconWrap, textCol, actions);
+  return row;
+}
+
 function drawGit() {
   const query = search.value.trim().toLowerCase();
-  const visible = gitProjects.filter(project => [project.name, project.localPath, project.status?.branch]
-    .some(value => value?.toLowerCase().includes(query)));
-  empty.hidden = visible.length > 0;
+  const { attention, other } = groupAndSortGitTrayRepos(gitProjects, query);
+  const totalVisible = attention.length + other.length;
+
+  refreshAll.disabled = !gitProjects.length || gitRefreshingAll;
+  refreshAll.title = "刷新全部 Git 仓库状态（只读）";
+
+  empty.hidden = totalVisible > 0;
   empty.textContent = gitError || (gitProjects.length ? "没有匹配的仓库" : "暂无 Git 仓库");
-  const activeButton = document.activeElement?.closest("[data-project-action]");
-  const activeId = activeButton?.closest("[data-project]")?.dataset.project;
-  list.replaceChildren(...visible.map(project => {
-    const row = template.content.firstElementChild.cloneNode(true);
-    row.dataset.project = project.id;
-    const name = row.querySelector("[data-name]");
-    name.textContent = name.title = project.name;
-    const icon = document.createElement("i");
-    icon.className = "ri-git-repository-line";
-    row.querySelector(".tray-project__icon").append(icon);
-    const outcome = gitOutcome(project.status, localWork.get(project.id) || gitWorking(project), project.settings.refreshMinutes);
-    const state = row.querySelector(".tray-project__status");
-    state.title = `${outcome.action}\n${gitCountSummary(project.status)}\n${gitChecked(project.status)}`;
-    state.querySelector("i").className = outcome.icon;
-    state.querySelector("i").dataset.tone = outcome.tone;
-    state.querySelector("span").textContent = outcome.label;
-    const refresh = row.querySelector('[data-project-action="refresh"]');
-    const sync = row.querySelector('[data-project-action="sync"]');
-    const open = row.querySelector('[data-project-action="open-folder"]');
-    open.dataset.projectAction = "open-git";
-    open.querySelector("i").className = "ri-external-link-line";
-    open.title = "在主窗口打开此 Git 项目";
-    refresh.title = `刷新 ${project.name} 的状态`;
-    sync.title = `立即同步 ${project.name}`;
-    sync.disabled = refresh.disabled = project.running || localWork.has(project.id);
-    return row;
-  }));
-  for (const button of list.querySelectorAll('[data-project-action="refresh"], [data-project-action="open-git"]')) {
-    button.querySelector("button").setAttribute("aria-label", button.title);
+
+  const activeEl = document.activeElement;
+  const activeAction = activeEl?.closest("[data-project-action]")?.dataset.projectAction;
+  const activeId = activeEl?.closest("[data-project]")?.dataset.project;
+
+  const nodes = [];
+  if (attention.length) {
+    const heading = document.createElement("li");
+    heading.className = "gs-tray-section";
+    heading.setAttribute("role", "presentation");
+    heading.innerHTML = `<i class="ri-alert-line gs-tone-warning" aria-hidden="true"></i>需要处理 · ${attention.length}`;
+    nodes.push(heading);
+    for (const repo of attention) nodes.push(createGitTrayRow(repo));
   }
+  if (other.length) {
+    const heading = document.createElement("li");
+    heading.className = "gs-tray-section";
+    heading.setAttribute("role", "presentation");
+    heading.textContent = `其他仓库 · ${other.length}`;
+    nodes.push(heading);
+    for (const repo of other) nodes.push(createGitTrayRow(repo));
+  }
+  list.replaceChildren(...nodes);
+
   if (activeId) {
     const row = list.querySelector(`[data-project="${CSS.escape(activeId)}"]`);
-    const control = row?.querySelector(`[data-project-action="${activeButton.dataset.projectAction}"]`);
-    if (control?.disabled) row?.querySelector('[data-project-action="open-git"]')?.focus();
-    else control?.focus();
+    if (activeAction) {
+      const control = row?.querySelector(`[data-project-action="${CSS.escape(activeAction)}"]`);
+      if (control?.disabled) row?.focus();
+      else control?.focus();
+    } else {
+      row?.focus();
+    }
   }
 }
 
@@ -105,13 +247,21 @@ function updateTagFilters() {
 }
 
 function draw() {
+  updateTypeOptions();
   const git = isGit();
-  syncAll.hidden = refreshAll.hidden = git;
+  // 决策 3：Git 分页绝不提供「同步所有」，仅保留只读「刷新全部」，且页头高度保持固定
+  syncAll.hidden = git;
+  refreshAll.hidden = false;
   stopBatch.hidden = git || !queuedProjects.size || !canStopBatch;
   tagFilters.hidden = git || !tagFilters.children.length;
-  if (git) { drawGit(); return; }
+  if (git) {
+    drawGit();
+    return;
+  }
   const inBatch = queuedProjects.size > 0;
-  syncAll.disabled = refreshAll.disabled = !projects.length || inBatch;
+  syncAll.disabled = !projects.length || inBatch;
+  refreshAll.disabled = !projects.length || inBatch;
+  refreshAll.title = "刷新全部同步项目状态";
   for (const chip of tagFilters.children) {
     const tag = chip.dataset.tag;
     chip.toggleAttribute("selected", tag ? selectedTags.has(tag) : !selectedTags.size);
@@ -178,7 +328,7 @@ async function refreshProjects() {
   } catch (error) {
     if (request !== revision) return;
     loadError = "无法读取项目";
-    status.textContent = String(error);
+    setFooterStatus(String(error), "danger");
   }
   draw();
 }
@@ -193,12 +343,47 @@ async function refreshGitProjects() {
   } catch (error) {
     if (request !== gitRevision) return;
     gitError = "无法读取 Git 仓库";
-    if (isGit()) status.textContent = String(error);
+    if (isGit()) setFooterStatus(String(error), "danger");
   }
+  updateTypeOptions();
   if (isGit()) draw();
 }
 
-async function openGit(project, view = "sync") {
+async function refreshAllGitReadOnly() {
+  if (gitRefreshingAll || !gitProjects.length) return;
+  gitRefreshingAll = true;
+  draw();
+  let ok = 0;
+  let failed = 0;
+  const targets = gitProjects.slice();
+  setFooterStatus(`正在刷新 ${targets.length} 个 Git 仓库…`, "info");
+  try {
+    for (const repo of targets) {
+      if (repo.running || localWork.has(repo.id)) continue;
+      localWork.set(repo.id, "刷新中");
+      draw();
+      try {
+        await invoke("refresh_git_project", { id: repo.id });
+        ok += 1;
+      } catch {
+        failed += 1;
+      } finally {
+        localWork.delete(repo.id);
+      }
+    }
+  } finally {
+    gitRefreshingAll = false;
+    await refreshGitProjects();
+    if (isGit()) {
+      setFooterStatus(
+        failed ? `已刷新 ${ok} 个仓库，${failed} 个失败` : `已刷新全部 ${ok} 个仓库`,
+        failed ? "danger" : "success",
+      );
+    }
+  }
+}
+
+async function openGit(project, view = "auto") {
   await invoke("reveal_main_window");
   await desktop.event.emitTo("main", gitOpenFromTray, { id: project.id, view });
   await invoke("hide_tray_popup");
@@ -206,16 +391,22 @@ async function openGit(project, view = "sync") {
 
 async function runGit(project, preview) {
   if (project.running || localWork.has(project.id)) return;
-  localWork.set(project.id, preview ? "正在刷新…" : "正在同步…");
-  status.textContent = "";
+  localWork.set(project.id, preview ? "刷新中" : "同步中");
+  setFooterStatus("");
   draw();
   try {
     const result = await invoke(preview ? "refresh_git_project" : "run_git_project_sync",
       { id: project.id, ...(preview ? {} : { mode: "sync" }) });
-    if (isGit()) status.textContent = `${project.name} · ${gitResultText(result)}`;
-    if (!preview && gitNeedsAction(result)) await openGit(project, result.phase === "dirty" ? "changes" : "sync");
+    if (isGit()) {
+      setFooterStatus(`${project.name} · ${gitResultText(result)}`, result.phase === "failed" ? "danger" : "success");
+    }
+    if (!preview && gitNeedsAction(result)) {
+      const targetView = result.phase === "dirty" ? "changes"
+        : (result.phase === "noTarget" || result.phase === "confirmTarget") ? "edit" : "auto";
+      await openGit(project, targetView);
+    }
   } catch (error) {
-    if (isGit()) status.textContent = String(error);
+    if (isGit()) setFooterStatus(String(error), "danger");
   } finally {
     localWork.delete(project.id);
     await refreshGitProjects();
@@ -226,29 +417,32 @@ async function openFolder(project) {
   try {
     await invoke("open_sync_local_folder", { localPath: project.localPath });
   } catch (error) {
-    status.textContent = `无法打开 ${project.name} 的本地目录：${error}`;
+    setFooterStatus(`无法打开 ${project.name} 的本地目录：${error}`, "danger");
   }
 }
 
 async function runProject(project, preview) {
   if (project.running || localWork.has(project.id) || queuedProjects.has(project.id)) return;
   localWork.set(project.id, preview ? "正在刷新…" : "正在同步…");
-  status.textContent = "";
+  setFooterStatus("");
   draw();
   try {
     if (preview) {
       await invoke("refresh_sync_project_status", { id: project.id });
-      status.textContent = `${project.name} · 状态已刷新`;
+      setFooterStatus(`${project.name} · 状态已刷新`, "success");
     } else {
       const report = await invoke("run_sync_project", { id: project.id, preview: false, endpointId: null });
       const needsAction = !report.cancelled && (report.conflicts || report.skipped || report.localMissing?.length);
       const outcome = needsAction ? "有文件待处理，请打开主窗口" : syncOutcome(report).label;
-      status.textContent = `${project.name} · ${report.indexWarning || outcome}`;
+      setFooterStatus(`${project.name} · ${report.indexWarning || outcome}`, needsAction ? "neutral" : "success");
     }
   } catch (error) {
-    status.textContent = isRemotePathError(String(error))
-      ? `${project.name} · 远端路径找不到，请打开主窗口更换路径。`
-      : `${project.name} · ${error}`;
+    setFooterStatus(
+      isRemotePathError(String(error))
+        ? `${project.name} · 远端路径找不到，请打开主窗口更换路径。`
+        : `${project.name} · ${error}`,
+      "danger",
+    );
   } finally {
     localWork.delete(project.id);
     await refreshProjects();
@@ -257,24 +451,22 @@ async function runProject(project, preview) {
 
 function send(event) {
   void desktop.event.emitTo("main", event).catch((error) => {
-    status.textContent = String(error);
+    setFooterStatus(String(error), "danger");
   });
 }
 
-let canStopBatch = false;
-
 async function init() {
   disableDefaultContextMenu();
-  type.options = [{ value: "sync", label: "同步项目" }, { value: "git", label: "Git 仓库" }];
+  updateTypeOptions();
   type.value = "sync";
   search.querySelector("input").setAttribute("aria-label", "搜索项目名称、路径或标签");
   search.addEventListener("input", draw);
   type.addEventListener("change", () => {
     const git = isGit();
     search.value = "";
-    search.setAttribute("placeholder", git ? "搜索仓库名称、路径或分支" : "搜索项目名称、路径或标签");
+    search.setAttribute("placeholder", git ? "搜索仓库、路径或分支" : "搜索项目名称、路径或标签");
     search.querySelector("input").setAttribute("aria-label", search.getAttribute("placeholder"));
-    status.textContent = "";
+    setFooterStatus("");
     draw();
     if (git && desktop?.event) void refreshGitProjects();
   });
@@ -287,23 +479,51 @@ async function init() {
     else selectedTags.add(tag);
     draw();
   });
+
+  // 托盘键盘导航：上下键在行间移动，回车执行当前行情境按钮
+  list.addEventListener("keydown", (event) => {
+    const rows = [...list.querySelectorAll("[data-project]")];
+    if (!rows.length) return;
+    const currentRow = event.target.closest("[data-project]");
+    const index = rows.indexOf(currentRow);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      rows[Math.min(rows.length - 1, index + 1)]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      rows[Math.max(0, index - 1)]?.focus();
+    } else if (event.key === "Enter" && event.target === currentRow) {
+      event.preventDefault();
+      currentRow.querySelector("[data-primary-action], [data-project-action=\"sync\"]")?.click();
+    }
+  });
+
   if (desktop?.event) {
     watchSyncProgress(list);
+    panel.querySelector("[data-tray-open-main-header]")?.addEventListener("click", () => {
+      void invoke("reveal_main_window").catch((error) => setFooterStatus(String(error), "danger"));
+    });
     syncAll.addEventListener("click", () => send("tray-sync-all-requested"));
     stopBatch.addEventListener("click", () => send("tray-popup-stop-batch"));
-    refreshAll.addEventListener("click", () => send("tray-popup-refresh-all"));
+    refreshAll.addEventListener("click", () => {
+      if (isGit()) void refreshAllGitReadOnly();
+      else send("tray-popup-refresh-all");
+    });
     list.addEventListener("click", (event) => {
       const button = event.target.closest("[data-project-action]");
       if (!button || button.disabled) return;
       const project = (isGit() ? gitProjects : projects).find(({ id }) => id === button.closest("[data-project]").dataset.project);
       if (!project) return;
+      const action = button.dataset.projectAction;
       if (isGit()) {
-        if (button.dataset.projectAction === "open-git") void openGit(project).catch(error => { status.textContent = String(error); });
-        else void runGit(project, button.dataset.projectAction === "refresh");
+        if (action === "open-git") void openGit(project, "auto").catch((error) => setFooterStatus(String(error), "danger"));
+        else if (action === "open-changes") void openGit(project, "changes").catch((error) => setFooterStatus(String(error), "danger"));
+        else if (action === "open-edit") void openGit(project, "edit").catch((error) => setFooterStatus(String(error), "danger"));
+        else void runGit(project, action === "refresh");
         return;
       }
-      if (button.dataset.projectAction === "open-folder") void openFolder(project);
-      else void runProject(project, button.dataset.projectAction === "refresh");
+      if (action === "open-folder") void openFolder(project);
+      else void runProject(project, action === "refresh");
     });
     await Promise.all([
       desktop.event.listen("sync-projects-changed", () => {
@@ -319,7 +539,7 @@ async function init() {
         queuedProjects = new Set(payload.pending);
         canStopBatch = payload.canStop;
         stopBatch.disabled = Boolean(payload.stopping);
-        if (payload.status && !isGit()) status.textContent = payload.status;
+        if (payload.status && !isGit()) setFooterStatus(payload.status);
         if (wasRunning && !queuedProjects.size) void refreshProjects();
         else draw();
       }),
@@ -341,4 +561,4 @@ async function init() {
   });
 }
 
-void init().catch((error) => { status.textContent = String(error); });
+void init().catch((error) => { setFooterStatus(String(error), "danger"); });

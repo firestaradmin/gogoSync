@@ -1,42 +1,149 @@
+/* ============================================================
+   git-commit-graph.css — 精简 38px 提交历史图样式
+   ============================================================ */
+
 .commit-graph {
-  height: 100%;
-  min-height: 12rem;
-  overflow: auto;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  background: var(--surface-panel);
+  container-type: inline-size;
+  block-size: 100%;
+  min-block-size: 12rem;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--surface-base);
   color: var(--text-primary);
 }
-.commit-graph:focus-visible { outline: 2px solid var(--accent-base); outline-offset: 2px; }
-.commit-graph__canvas { position: relative; min-width: 0; }
+.commit-graph:focus-visible {
+  outline: 2px solid var(--focus-outline-color, var(--accent-base));
+  outline-offset: -2px;
+}
+.commit-graph__list {
+  display: grid;
+  min-inline-size: 0;
+}
+
 .commit-graph__row {
-  position: absolute; inset-inline: 0; height: 52px;
-  display: flex; align-items: center; min-width: 0;
-  border-bottom: 1px solid var(--border-color); cursor: pointer;
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+  block-size: 38px;
+  padding-inline-end: 12px;
+  border-block-end: 1px solid color-mix(in srgb, var(--border-color) 70%, transparent);
+  cursor: pointer;
+  transition: background var(--transition-fast);
 }
 .commit-graph__row:hover { background: var(--surface-hover); }
 .commit-graph__row[aria-selected="true"] { background: var(--accent-selected); }
-.commit-graph:focus-visible .commit-graph__row[data-focused="true"] { box-shadow: inset 0 0 0 2px var(--accent-base); }
-.commit-graph__graph { flex: none; height: 52px; }
-.commit-graph__graph svg { display: block; }
+.commit-graph:focus-visible .commit-graph__row[data-focused="true"] {
+  box-shadow: inset 0 0 0 2px var(--focus-outline-color, var(--accent-base));
+}
+
+.commit-graph__graph {
+  flex: none;
+  block-size: 38px;
+  display: flex;
+  align-items: center;
+}
+.commit-graph__graph svg { display: block; overflow: visible; }
 .commit-graph__line { fill: none; stroke: currentColor; stroke-width: 2; }
-.commit-graph__dot { fill: var(--surface-panel); stroke: currentColor; stroke-width: 2; }
+.commit-graph__dot { fill: currentColor; stroke: currentColor; stroke-width: 2; }
+.commit-graph__dot--unpushed { fill: var(--surface-base); }
+
 .commit-graph__lane-0 { color: var(--accent-base); }
 .commit-graph__lane-1 { color: #cc8433; }
 .commit-graph__lane-2 { color: #9a70c2; }
 .commit-graph__lane-3 { color: #399d86; }
 .commit-graph__lane-4 { color: #ca6b81; }
 .commit-graph__lane-5 { color: #678ecc; }
-.commit-graph__content { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; padding: 0 10px 0 4px; }
-.commit-graph__summary { min-width: 3rem; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.commit-graph__refs { display: flex; flex: 0 1 auto; gap: 4px; overflow: hidden; }
-.commit-graph__ref { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 10rem; padding: 0 6px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); color: var(--text-secondary); font-size: .8rem; }
-.commit-graph__ref[data-kind="head"], .commit-graph__ref[data-kind="local"] { color: var(--accent-base); }
-.commit-graph__meta { color: var(--text-secondary); font-size: .8rem; white-space: nowrap; }
-@container (max-width: 600px) {
-  .commit-graph__content { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, max-content); gap: 0 6px; }
-  .commit-graph__summary { min-width: 0; }
-  .commit-graph__refs { min-width: 0; }
-  .commit-graph__meta { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; }
+
+.commit-graph__content {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  flex: 1;
 }
-.commit-graph { container-type: inline-size; }
+.commit-graph__subject {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  flex: 1;
+}
+.commit-graph__summary {
+  font-weight: 500;
+  font-size: 13px;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.commit-graph__refs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+}
+.commit-graph__ref {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  block-size: 18px;
+  max-inline-size: 10rem;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-color);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.commit-graph__ref[data-kind="head"],
+.commit-graph__ref[data-kind="local"] {
+  color: var(--tone-info);
+  border-color: color-mix(in srgb, var(--accent-base) 40%, transparent);
+  background: var(--accent-selected);
+}
+.commit-graph__ref[data-kind="remote"] {
+  color: #8a5cc2;
+  border-color: color-mix(in srgb, #8b5cf6 38%, transparent);
+}
+[data-theme="dark"] .commit-graph__ref[data-kind="remote"] {
+  color: #c4b5fd;
+  border-color: color-mix(in srgb, #a78bfa 45%, transparent);
+}
+
+.commit-graph__right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.gs-avatar {
+  inline-size: 20px;
+  block-size: 20px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #fff;
+  flex: none;
+}
+.commit-graph__time {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  min-inline-size: 52px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+@container (max-width: 440px) {
+  .commit-graph__refs { max-inline-size: 40%; }
+  .gs-avatar { display: none; }
+}
