@@ -732,14 +732,18 @@ export function mergeLocalStatusIntoOverview(prevStatus, nextStatus) {
       if (merged.message == null && prevStatus.message != null) {
         merged.message = prevStatus.message;
       }
-    } else if (prevStatus.phase === "dirty" && merged.checkedAt != null && merged.ahead != null && merged.behind != null) {
-      merged.phase = merged.ahead > 0 && merged.behind > 0
-        ? "diverged"
-        : merged.ahead > 0
-          ? "ahead"
-          : merged.behind > 0
-            ? "behind"
-            : "equal";
+    } else if (prevStatus.phase === "dirty" && merged.checkedAt != null) {
+      if (merged.verifiedAt != null && merged.remoteHead == null) {
+        merged.phase = "missingBranch";
+      } else if (merged.ahead != null && merged.behind != null) {
+        merged.phase = merged.ahead > 0 && merged.behind > 0
+          ? "diverged"
+          : merged.ahead > 0
+            ? "ahead"
+            : merged.behind > 0
+              ? "behind"
+              : "equal";
+      }
     }
   }
   return merged;

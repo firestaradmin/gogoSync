@@ -607,6 +607,75 @@ test("final review P1-1: mergeLocalStatusIntoOverview preserves remote check fie
   assert.equal(targetChanged.checkedAt, null);
 });
 
+test("final review P1: dirty-to-clean preserves missingBranch when verified remoteHead is null and keeps regular dirty-to-clean phases", () => {
+  const nowMs = Date.UTC(2026, 11, 10, 10, 30, 0);
+  const fresh = Math.floor((nowMs - 60_000) / 1000);
+  const idA = { fetchUrl: "https://example.com/a.git", fingerprint: "1".repeat(64) };
+  const baseDirty = {
+    phase: "dirty",
+    branch: "feature/new-branch",
+    head: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+    target: { remote: "origin", branch: "feature/new-branch" },
+    targetIdentity: idA,
+    changed: 2,
+    staged: 1,
+    checkedAt: fresh,
+    verifiedAt: fresh,
+    remoteError: null,
+    message: null,
+  };
+  const cleanLocal = {
+    phase: "unchecked",
+    branch: "feature/new-branch",
+    head: baseDirty.head,
+    target: { remote: "origin", branch: "feature/new-branch" },
+    targetIdentity: { ...idA },
+    remoteHead: null,
+    ahead: null,
+    behind: null,
+    changed: 0,
+    staged: 0,
+    checkedAt: null,
+    verifiedAt: null,
+    remoteError: null,
+    message: null,
+  };
+
+  // 远端分支不存在：dirty + remoteHead: null + verifiedAt 非空 -> 脏转干净后应恢复为 missingBranch
+  const missingBranchMerged = mergeLocalStatusIntoOverview(
+    { ...baseDirty, remoteHead: null, ahead: 3, behind: 0 },
+    cleanLocal,
+  );
+  assert.equal(missingBranchMerged.phase, "missingBranch");
+  assert.equal(missingBranchMerged.remoteHead, null);
+  assert.equal(missingBranchMerged.ahead, 3);
+  assert.equal(missingBranchMerged.behind, 0);
+  assert.equal(missingBranchMerged.checkedAt, fresh);
+  assert.equal(missingBranchMerged.verifiedAt, fresh);
+
+  const missingPresentation = gitPhasePresentation(missingBranchMerged, { nowMs });
+  assert.equal(missingPresentation.phase, "missingBranch");
+  assert.equal(missingPresentation.label, "远端还没有这个分支");
+  assert.equal(missingPresentation.overviewAction?.label, "发布分支…");
+  assert.equal(missingPresentation.overviewAction?.action, "publish");
+
+  // 常规存在 remoteHead 的 dirty -> clean 路径无回归：ahead / behind / equal / diverged
+  const remoteHead = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222";
+  for (const [ahead, behind, expectedPhase] of [
+    [2, 0, "ahead"],
+    [0, 3, "behind"],
+    [0, 0, "equal"],
+    [2, 1, "diverged"],
+  ]) {
+    const merged = mergeLocalStatusIntoOverview(
+      { ...baseDirty, remoteHead, ahead, behind },
+      cleanLocal,
+    );
+    assert.equal(merged.phase, expectedPhase);
+    assert.equal(merged.remoteHead, remoteHead);
+  }
+});
+
 test("final review P2-1: commit graph shows focus ring on initial Tab entry and suppresses only during pointer click", () => {
   const css = readFileSync(new URL("../../css/features/git-commit-graph.css", import.meta.url), "utf8");
   assert.match(
