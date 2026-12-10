@@ -128,8 +128,22 @@ struct Entry {
     parent_identity: (u64, u64),
 }
 
+struct PinnedDirectory {
+    #[allow(dead_code)]
+    guards: Vec<fs::File>,
+}
+
+impl PinnedDirectory {
+    #[cfg(windows)]
+    fn handle(&self) -> io::Result<&fs::File> {
+        self.guards
+            .last()
+            .ok_or_else(|| io::Error::other("缺少已固定的目录句柄"))
+    }
+}
+
 impl Entry {
-    fn protect_source(&self) -> io::Result<Vec<fs::File>> {
+    fn protect_source(&self) -> io::Result<PinnedDirectory> {
         let parent = self
             .source
             .parent()
@@ -138,7 +152,7 @@ impl Entry {
         if actual_id != self.parent_identity {
             return Err(io::Error::other("源文件夹在预览后已被替换"));
         }
-        Ok(guards)
+        Ok(PinnedDirectory { guards })
     }
 }
 
@@ -436,6 +450,24 @@ impl Stamp {
         })
     }
 
+    fn read_source(path: &Path) -> io::Result<(Self, std::ffi::OsString)> {
+        #[cfg(windows)]
+        {
+            let file = windows_file::open(path, false, false, false)?;
+            let stamp = Self::from_file(&file)?;
+            let name = canonical_file_name_from_handle(&file)?;
+            Ok((stamp, name))
+        }
+        #[cfg(not(windows))]
+        {
+            let name = path
+                .file_name()
+                .ok_or_else(|| io::Error::other("无法读取文件名"))?;
+            validate_segment_os(name).map_err(io::Error::other)?;
+            Ok((Self::read(path)?, name.to_os_string()))
+        }
+    }
+
     fn verify(&self, path: &Path) -> io::Result<()> {
         self.check(Self::read(path)?)
     }
@@ -453,6 +485,7 @@ impl Stamp {
         Ok(())
     }
 
+    #[cfg(test)]
     fn file(&self, path: &Path, read: bool, delete: bool) -> io::Result<fs::File> {
         #[cfg(windows)]
         // Attribute-only handles do not enforce sharing exclusions. A published
@@ -468,17 +501,118 @@ impl Stamp {
         Ok(file)
     }
 
-    fn move_to(&self, source: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    fn open_source_relative(
+        &self,
+        parent: &fs::File,
+        name: &std::ffi::OsStr,
+        read: bool,
+        delete: bool,
+    ) -> io::Result<fs::File> {
+        let file = windows_file::open_file_relative(parent, name, read || !delete, delete, true)?;
+        self.check(Self::from_file(&file)?)?;
+        canonical_file_name_from_handle(&file)?;
+        Ok(file)
+    }
+
+    #[cfg(windows)]
+    fn open_file_in_dir(
+        &self,
+        parent: &fs::File,
+        name: &std::ffi::OsStr,
+        read: bool,
+        delete: bool,
+    ) -> io::Result<fs::File> {
+        let file = windows_file::open_file_relative(parent, name, read || !delete, delete, true)?;
+        self.check(Self::from_file(&file)?)?;
+        Ok(file)
+    }
+
+    #[cfg(not(windows))]
+    fn open_source_path(&self, path: &Path, read: bool, delete: bool) -> io::Result<fs::File> {
+        let _ = (read, delete);
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("无法读取文件名"))?;
+        validate_segment_os(name).map_err(io::Error::other)?;
+        self.verify(path)?;
+        let file = fs::File::open(path)?;
+        self.check(Self::from_file(&file)?)?;
+        Ok(file)
+    }
+
+    fn move_source_in_dir(
+        &self,
+        source: &Path,
+        source_parent: &PinnedDirectory,
+        target_parent: &PinnedDirectory,
+        target: &Path,
+    ) -> io::Result<()> {
         #[cfg(windows)]
         {
-            let file = self.file(source, false, true)?;
-            windows_file::rename(&file, target)
+            let source_name = source
+                .file_name()
+                .ok_or_else(|| io::Error::other("无法读取源文件名"))?;
+            let target_name = target
+                .file_name()
+                .ok_or_else(|| io::Error::other("无法读取目标文件名"))?;
+            let file = self.open_source_relative(source_parent.handle()?, source_name, false, true)?;
+            windows_file::rename_relative(&file, target_parent.handle()?, target_name)
         }
         #[cfg(not(windows))]
         {
+            let _ = (source_parent, target_parent);
+            let source_name = source
+                .file_name()
+                .ok_or_else(|| io::Error::other("无法读取源文件名"))?;
+            validate_segment_os(source_name).map_err(io::Error::other)?;
             self.verify(source)?;
             move_new(source, target)
         }
+    }
+
+    fn move_staged_in_dir(
+        &self,
+        source: &Path,
+        source_parent: &PinnedDirectory,
+        target_parent: &PinnedDirectory,
+        target: &Path,
+    ) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let source_name = source
+                .file_name()
+                .ok_or_else(|| io::Error::other("无法读取源文件名"))?;
+            let target_name = target
+                .file_name()
+                .ok_or_else(|| io::Error::other("无法读取目标文件名"))?;
+            let file = self.open_file_in_dir(source_parent.handle()?, source_name, false, true)?;
+            windows_file::rename_relative(&file, target_parent.handle()?, target_name)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (source_parent, target_parent);
+            self.verify(source)?;
+            move_new(source, target)
+        }
+    }
+
+    #[cfg(test)]
+    fn move_to(&self, source: &Path, target: &Path) -> io::Result<()> {
+        let source_parent = source
+            .parent()
+            .ok_or_else(|| io::Error::other("源文件缺少父目录"))?;
+        let target_parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("目标文件缺少父目录"))?;
+        let (src_guards, _) = protect_directories_with_id(source_parent)?;
+        let (dst_guards, _) = protect_directories_with_id(target_parent)?;
+        self.move_staged_in_dir(
+            source,
+            &PinnedDirectory { guards: src_guards },
+            &PinnedDirectory { guards: dst_guards },
+            target,
+        )
     }
 }
 
@@ -501,10 +635,7 @@ fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
     #[cfg(windows)]
     {
         let file = windows_file::open(path, false, false, false)?;
-        if link(&file.metadata()?) {
-            return Err(io::Error::other("目录已被替换为链接"));
-        }
-        windows_file::identity(&file)
+        validate_directory_handle(&file)
     }
     #[cfg(not(windows))]
     Ok(file_identity(&fs::symlink_metadata(path)?))
@@ -591,17 +722,47 @@ fn directory_chain(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+fn validate_directory_handle(file: &fs::File) -> io::Result<(u64, u64)> {
+    let metadata = file.metadata()?;
+    if link(&metadata) || !metadata.is_dir() {
+        return Err(io::Error::other("目录已被替换为链接或非目录项"));
+    }
+    let normalized = windows_file::normalized_path(file)?;
+    for component in Path::new(&normalized).components() {
+        if let std::path::Component::Normal(segment) = component {
+            if internal(segment) {
+                return Err(io::Error::other("文件夹是 Git 或 gogoSync 内部目录"));
+            }
+        }
+    }
+    windows_file::identity(file)
+}
+
+#[cfg(windows)]
+fn canonical_file_name_from_handle(file: &fs::File) -> io::Result<std::ffi::OsString> {
+    let normalized = windows_file::normalized_path(file)?;
+    let mut last_name = None;
+    for component in Path::new(&normalized).components() {
+        if let std::path::Component::Normal(segment) = component {
+            if internal(segment) {
+                return Err(io::Error::other("Git 或 gogoSync 内部文件不参与操作"));
+            }
+            last_name = Some(segment);
+        }
+    }
+    let final_name = last_name.ok_or_else(|| io::Error::other("无法确认文件的规范长名称"))?;
+    validate_segment_os(final_name).map_err(io::Error::other)?;
+    Ok(final_name.to_os_string())
+}
+
+#[cfg(windows)]
 fn pin_directory_checked(path: &Path) -> io::Result<(fs::File, (u64, u64))> {
     if path.file_name().is_some_and(internal) {
         return Err(io::Error::other("文件夹是 Git 或 gogoSync 内部目录"));
     }
     // Attribute-only handles do not participate in Windows sharing checks.
     let file = windows_file::pin_directory(path)?;
-    let metadata = file.metadata()?;
-    if link(&metadata) || !metadata.is_dir() {
-        return Err(io::Error::other("目录已被替换为链接或非目录项"));
-    }
-    let identity = windows_file::identity(&file)?;
+    let identity = validate_directory_handle(&file)?;
     Ok((file, identity))
 }
 
@@ -654,8 +815,38 @@ enum DirCaseSemantics {
 }
 
 #[cfg(windows)]
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct NameKey(Vec<u16>);
+#[derive(Clone, Debug)]
+struct NameKey {
+    semantics: DirCaseSemantics,
+    wide: Vec<u16>,
+    folded: Vec<u16>,
+}
+
+#[cfg(windows)]
+impl PartialEq for NameKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.semantics, other.semantics) {
+            (DirCaseSemantics::CaseSensitive, DirCaseSemantics::CaseSensitive) => {
+                self.wide == other.wide
+            }
+            (DirCaseSemantics::CaseInsensitive, DirCaseSemantics::CaseInsensitive) => {
+                windows_file::ordinal_eq_ignore_case(&self.wide, &other.wide)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Eq for NameKey {}
+
+#[cfg(windows)]
+impl std::hash::Hash for NameKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(&self.semantics).hash(state);
+        self.folded.hash(state);
+    }
+}
 
 #[cfg(not(windows))]
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -686,9 +877,15 @@ fn segment_key(semantics: DirCaseSemantics, name: &std::ffi::OsStr) -> NameKey {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        match semantics {
-            DirCaseSemantics::CaseSensitive => NameKey(name.encode_wide().collect()),
-            DirCaseSemantics::CaseInsensitive => NameKey(windows_file::fold_case(name)),
+        let wide: Vec<u16> = name.encode_wide().collect();
+        let folded = match semantics {
+            DirCaseSemantics::CaseSensitive => wide.clone(),
+            DirCaseSemantics::CaseInsensitive => windows_file::fold_ordinal_wide(&wide),
+        };
+        NameKey {
+            semantics,
+            wide,
+            folded,
         }
     }
     #[cfg(not(windows))]
@@ -711,35 +908,6 @@ fn segment_key(semantics: DirCaseSemantics, name: &std::ffi::OsStr) -> NameKey {
                 NameKey(std::ffi::OsString::from(mapped))
             }
         }
-    }
-}
-
-fn path_key(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStringExt;
-        PathBuf::from(std::ffi::OsString::from_wide(&windows_file::fold_case(
-            path.as_os_str(),
-        )))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mapped: String = path
-            .to_string_lossy()
-            .chars()
-            .map(|c| {
-                let mut upper = c.to_uppercase();
-                match (upper.next(), upper.next()) {
-                    (Some(single), None) => single,
-                    _ => c,
-                }
-            })
-            .collect();
-        PathBuf::from(mapped)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        path.to_owned()
     }
 }
 

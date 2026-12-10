@@ -451,6 +451,7 @@ fn cross_volume_move_verifies_published_target_on_protected_handle_until_source_
                         );
                     }
                 }
+                _ => {}
             }
             Ok(())
         })),
@@ -1152,5 +1153,433 @@ fn unicode_names_follow_target_directory_semantics_and_keep_duplicate_protection
         assert_eq!(fs::read(target.join("cafe\u{0301}.txt")).unwrap(), b"nfd-bytes");
         #[cfg(windows)]
         assert_eq!(fs::read(target.join("Ö.txt")).unwrap(), b"existing-upper");
+    }
+}
+
+#[cfg(windows)]
+fn set_ntfs_junction_in_place(dir: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::AsRawHandle,
+    };
+    use windows::Win32::{
+        Foundation::{GENERIC_WRITE, HANDLE},
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+        },
+        System::IO::DeviceIoControl,
+    };
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    let canonical_target = fs::canonicalize(target)?;
+    let display_target = display_path(&canonical_target);
+    let substitute = format!(r"\??\{display_target}");
+    let sub_units: Vec<u16> = std::ffi::OsStr::new(&substitute).encode_wide().collect();
+    let print_units: Vec<u16> = std::ffi::OsStr::new(&display_target).encode_wide().collect();
+    let sub_bytes = sub_units.len() * size_of::<u16>();
+    let print_bytes = print_units.len() * size_of::<u16>();
+    let data_len = 8 + sub_bytes + 2 + print_bytes + 2;
+    let mut buf = vec![0_u8; 8 + data_len];
+    buf[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf[4..6].copy_from_slice(&(data_len as u16).to_le_bytes());
+    buf[8..10].copy_from_slice(&0_u16.to_le_bytes());
+    buf[10..12].copy_from_slice(&(sub_bytes as u16).to_le_bytes());
+    buf[12..14].copy_from_slice(&((sub_bytes + 2) as u16).to_le_bytes());
+    buf[14..16].copy_from_slice(&(print_bytes as u16).to_le_bytes());
+    let mut offset = 16;
+    for unit in sub_units {
+        buf[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        offset += 2;
+    }
+    offset += 2; // NUL terminator
+    for unit in print_units {
+        buf[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        offset += 2;
+    }
+
+    let handle_file = fs::OpenOptions::new()
+        .access_mode((GENERIC_WRITE.0 | FILE_WRITE_ATTRIBUTES.0) as u32)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(dir)?;
+    let mut returned = 0_u32;
+    unsafe {
+        DeviceIoControl(
+            HANDLE(handle_file.as_raw_handle()),
+            FSCTL_SET_REPARSE_POINT,
+            Some(buf.as_ptr().cast()),
+            buf.len() as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
+}
+
+#[cfg(windows)]
+fn ntfs_short_alias(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    let search = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) }.ok()?;
+    let _ = unsafe { FindClose(search) };
+    let len = data
+        .cAlternateFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(data.cAlternateFileName.len());
+    if len == 0 {
+        return None;
+    }
+    let short_name = std::ffi::OsString::from_wide(&data.cAlternateFileName[..len]);
+    Some(path.parent()?.join(short_name))
+}
+
+#[cfg(windows)]
+#[test]
+fn organize_handle_relative_ops_reject_in_place_ancestor_junction_with_zero_escape() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("journal");
+
+    // Case 1: Empty pinned intermediate ancestor is converted IN-PLACE into an NTFS junction
+    // right before child subdirectory creation. Handle-relative NtCreateFile must reject it
+    // with zero directories created outside the target root.
+    {
+        let source = root.path().join("src1");
+        let target = root.path().join("dst1");
+        let outside = root.path().join("outside1");
+        fs::create_dir_all(target.join("existing")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        file(&source, "existing/deep/nested/file.txt", b"must-not-escape");
+
+        let job = Job::new();
+        let plan = organize::prepare(&job, request(&source, &target, json!({}))).unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.ready, 1);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        let existing_dir = target.join("existing");
+        let outside_clone = outside.clone();
+        let _guard = organize::hooks::install(
+            false,
+            Some(Box::new(move |point, _src, _dst| {
+                if point == organize::hooks::Point::BeforeCreateSubdir && !fired_clone.swap(true, Relaxed) {
+                    set_ntfs_junction_in_place(&existing_dir, &outside_clone)?;
+                }
+                Ok(())
+            })),
+        );
+        organize::execute(&job, plan, &journal);
+        drop(_guard);
+
+        assert!(fired.load(Relaxed), "BeforeCreateSubdir hook must have fired");
+        assert_eq!(job.report.lock().unwrap().counts.done, 0);
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert!(
+            !outside.join("deep").exists(),
+            "handle-relative subdir creation must create zero directories outside target"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        let _ = fs::remove_dir(target.join("existing"));
+    }
+
+    // Case 2: Empty pinned target directory is converted IN-PLACE into an NTFS junction
+    // right before handle-relative temporary file staging. Zero files may be created outside.
+    {
+        let source = root.path().join("src2");
+        let target = root.path().join("dst2");
+        let outside = root.path().join("outside2");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&outside).unwrap();
+        file(&source, "item.txt", b"must-not-stage-outside");
+
+        let job = Job::new();
+        let plan = organize::prepare(&job, request(&source, &target, json!({}))).unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.ready, 1);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        let target_clone = target.clone();
+        let outside_clone = outside.clone();
+        let _guard = organize::hooks::install(
+            false,
+            Some(Box::new(move |point, _src, _dst| {
+                if point == organize::hooks::Point::BeforeCreateTempFile
+                    && !fired_clone.swap(true, Relaxed)
+                {
+                    set_ntfs_junction_in_place(&target_clone, &outside_clone)?;
+                }
+                Ok(())
+            })),
+        );
+        organize::execute(&job, plan, &journal);
+        drop(_guard);
+
+        assert!(fired.load(Relaxed), "BeforeCreateTempFile hook must have fired");
+        assert_eq!(job.report.lock().unwrap().counts.done, 0);
+        assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "handle-relative temp staging must create zero files outside target"
+        );
+        let _ = fs::remove_dir(&target);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rename_blocks_short_aliases_and_unverifiable_long_names_while_siblings_succeed() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("journal");
+
+    // 1. Real NTFS 8.3 short aliases for internal files (.git, .gogosync, .gogosync-tmp-secret)
+    //    and an internal ancestor directory (.git\config) are rejected in both preview and
+    //    direct handle-bound execution, while ordinary sibling files in the same batch succeed.
+    {
+        let dir = root.path().join("short-alias-batch");
+        let git_file = file(&dir, ".git", b"git-meta");
+        let sync_file = file(&dir, ".gogosync", b"sync-meta");
+        let tmp_file = file(&dir, ".gogosync-tmp-secret", b"tmp-meta");
+        let mut tested_real_alias = 0_usize;
+
+        for (index, protected_path) in [git_file, sync_file, tmp_file].iter().enumerate() {
+            let Some(alias_path) = ntfs_short_alias(protected_path) else {
+                continue;
+            };
+            tested_real_alias += 1;
+            let normal = file(&dir, &format!("normal_{index}.txt"), b"ok");
+            let job = Job::new();
+            let plan = rename::prepare(
+                &job,
+                vec![alias_path.clone(), normal.clone()],
+                rule(json!({"mode": "prefix", "text": "done_"})),
+            )
+            .unwrap();
+            {
+                let report = job.report.lock().unwrap();
+                assert_eq!(
+                    report.counts.failed, 1,
+                    "short alias {} for {} must fail preview",
+                    alias_path.display(),
+                    protected_path.display()
+                );
+                assert_eq!(report.counts.ready, 1, "ordinary sibling must remain ready");
+            }
+            rename::execute(&job, plan, &journal);
+            assert_eq!(job.report.lock().unwrap().counts.done, 1);
+            assert!(
+                protected_path.exists(),
+                "protected file {} must remain untouched",
+                protected_path.display()
+            );
+            assert_eq!(
+                fs::read(dir.join(format!("done_normal_{index}.txt"))).unwrap(),
+                b"ok"
+            );
+
+            // Direct execution bypass test: even if an Entry carries the 8.3 alias path directly,
+            // execution binds canonical long-name verification onto the rename handle and refuses.
+            let canonical_dir = fs::canonicalize(&dir).unwrap();
+            let alias_in_canonical = canonical_dir.join(alias_path.file_name().unwrap());
+            let stamp = Stamp::read(&alias_in_canonical).unwrap();
+            let parent_identity = directory_id(&canonical_dir).unwrap();
+            let bypass_target = canonical_dir.join(format!("escaped_{index}.txt"));
+            let job = Job::new();
+            job.append(vec![Row::new(
+                &alias_in_canonical,
+                Some(&bypass_target),
+                Some(stamp.size),
+            )]);
+            let entry = Entry {
+                row: 0,
+                source: alias_in_canonical,
+                target: bypass_target.clone(),
+                stamp,
+                parent_identity,
+            };
+            rename::execute(&job, vec![vec![entry]], &journal);
+            assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+            assert!(!bypass_target.exists(), "short alias bypass must not rename");
+            assert!(protected_path.exists());
+        }
+
+        // Also test an 8.3 short alias for an internal ancestor directory (.git/config).
+        let repo_dir = root.path().join("short-alias-ancestor");
+        let git_cfg = file(&repo_dir, ".git/config", b"[core]");
+        if let Some(git_dir_alias) = ntfs_short_alias(&repo_dir.join(".git")) {
+            let alias_cfg = git_dir_alias.join("config");
+            let ok_file = file(&repo_dir, "keep.txt", b"keep");
+            let job = Job::new();
+            let plan = rename::prepare(
+                &job,
+                vec![alias_cfg, ok_file],
+                rule(json!({"mode": "prefix", "text": "ok_"})),
+            )
+            .unwrap();
+            assert_eq!(job.report.lock().unwrap().counts.failed, 1);
+            assert_eq!(job.report.lock().unwrap().counts.ready, 1);
+            rename::execute(&job, plan, &journal);
+            assert_eq!(job.report.lock().unwrap().counts.done, 1);
+            assert!(git_cfg.exists());
+            assert_eq!(fs::read(repo_dir.join("ok_keep.txt")).unwrap(), b"keep");
+        }
+        println!("tested real NTFS 8.3 short aliases: {tested_real_alias}");
+    }
+
+    // 2. Fail-closed when canonical long name cannot be determined: rejected in both preview
+    //    and execution while ordinary sibling files in the same batch continue and succeed.
+    {
+        let dir = root.path().join("unverifiable-preview");
+        let blocked = file(&dir, "unverifiable.txt", b"stay");
+        let ok = file(&dir, "sibling.txt", b"go");
+        let _hook = windows_file::test_hooks::fail_long_name_for_suffix("unverifiable.txt");
+        let job = Job::new();
+        let plan = rename::prepare(
+            &job,
+            vec![blocked.clone(), ok.clone()],
+            rule(json!({"mode": "prefix", "text": "ok_"})),
+        )
+        .unwrap();
+        {
+            let report = job.report.lock().unwrap();
+            assert_eq!(report.counts.failed, 1);
+            assert_eq!(report.counts.ready, 1);
+            let failed_row = report
+                .rows
+                .iter()
+                .find(|row| row.status == Status::Failed)
+                .unwrap();
+            assert!(
+                failed_row.message.contains("无法确认文件的规范长名称"),
+                "unexpected failure message: {}",
+                failed_row.message
+            );
+        }
+        rename::execute(&job, plan, &journal);
+        drop(_hook);
+        assert_eq!(job.report.lock().unwrap().counts.done, 1);
+        assert_eq!(fs::read(&blocked).unwrap(), b"stay");
+        assert_eq!(fs::read(dir.join("ok_sibling.txt")).unwrap(), b"go");
+    }
+
+    {
+        let dir = root.path().join("unverifiable-exec");
+        let blocked = file(&dir, "exec_blocked.txt", b"stay");
+        let ok = file(&dir, "exec_ok.txt", b"go");
+        let job = Job::new();
+        let plan = rename::prepare(
+            &job,
+            vec![blocked.clone(), ok.clone()],
+            rule(json!({"mode": "prefix", "text": "ok_"})),
+        )
+        .unwrap();
+        assert_eq!(job.report.lock().unwrap().counts.ready, 2);
+
+        let _hook = windows_file::test_hooks::fail_long_name_for_suffix("exec_blocked.txt");
+        rename::execute(&job, plan, &journal);
+        drop(_hook);
+        let report = job.report.lock().unwrap();
+        assert_eq!(report.counts.done, 1);
+        assert_eq!(report.counts.failed, 1);
+        assert_eq!(fs::read(&blocked).unwrap(), b"stay");
+        assert!(!dir.join("ok_exec_blocked.txt").exists());
+        assert_eq!(fs::read(dir.join("ok_exec_ok.txt")).unwrap(), b"go");
+    }
+}
+
+#[test]
+fn case_semantics_overlapping_roots_fallback_and_ordinal_keys() {
+    let root = tempfile::tempdir().unwrap();
+
+    // 1. Overlapping root detection prioritizes real directory identity & ancestor chains,
+    //    so distinct sibling directories under a case-sensitive parent are never falsely
+    //    marked as overlapping due to whole-path case folding.
+    {
+        let alpha = root.path().join("alpha");
+        let beta = root.path().join("beta");
+        let child = alpha.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(&beta).unwrap();
+        let alpha = fs::canonicalize(&alpha).unwrap();
+        let beta = fs::canonicalize(&beta).unwrap();
+        let child = fs::canonicalize(&child).unwrap();
+        let alpha_id = directory_id(&alpha).unwrap();
+        let beta_id = directory_id(&beta).unwrap();
+        let child_id = directory_id(&child).unwrap();
+
+        assert!(!organize::roots_overlap(&alpha, alpha_id, &beta, beta_id).unwrap());
+        assert!(organize::roots_overlap(&alpha, alpha_id, &alpha, alpha_id).unwrap());
+        assert!(organize::roots_overlap(&alpha, alpha_id, &child, child_id).unwrap());
+        assert!(organize::roots_overlap(&child, child_id, &alpha, alpha_id).unwrap());
+
+        // Simulate two distinct sibling directories whose paths differ only in case
+        // (e.g. parent\data vs parent\DATA inside a case-sensitive NTFS directory):
+        // distinct directory identities and disjoint ancestor chains must not overlap.
+        let parent = fs::canonicalize(root.path()).unwrap();
+        let lower_sibling = parent.join("data");
+        let upper_sibling = parent.join("DATA");
+        fs::create_dir(&lower_sibling).unwrap();
+        let lower_id = directory_id(&lower_sibling).unwrap();
+        let distinct_upper_id = (lower_id.0, lower_id.1.wrapping_add(1).max(1));
+        assert!(
+            !organize::roots_overlap(&lower_sibling, lower_id, &upper_sibling, distinct_upper_id)
+                .unwrap()
+        );
+    }
+
+    // 2. Windows FileCaseSensitiveInfo fallback only applies to explicit unsupported-query errors;
+    //    access/sharing/device errors must propagate instead of silently downgrading.
+    #[cfg(windows)]
+    {
+        assert!(!windows_file::directory_case_sensitive_from_result(Ok(0)).unwrap());
+        assert!(windows_file::directory_case_sensitive_from_result(Ok(1)).unwrap());
+        for unsupported in [1, 50, 87, 120] {
+            let err = io::Error::from_raw_os_error(unsupported);
+            assert!(windows_file::is_query_unsupported(&err));
+            assert!(!windows_file::directory_case_sensitive_from_result(Err(err)).unwrap());
+        }
+        for fatal in [5, 31, 32] {
+            let err = io::Error::from_raw_os_error(fatal);
+            assert!(!windows_file::is_query_unsupported(&err));
+            assert!(windows_file::directory_case_sensitive_from_result(Err(err)).is_err());
+        }
+    }
+
+    // 3. NameKey follows directory case sensitivity and Windows ordinal comparison (not locale).
+    {
+        use std::collections::HashSet;
+        let key_ci = |s: &str| segment_key(DirCaseSemantics::CaseInsensitive, std::ffi::OsStr::new(s));
+        let key_cs = |s: &str| segment_key(DirCaseSemantics::CaseSensitive, std::ffi::OsStr::new(s));
+
+        assert_eq!(key_ci("a.txt"), key_ci("A.txt"));
+        assert_eq!(key_ci("ö.txt"), key_ci("Ö.txt"));
+        assert_eq!(key_ci("σ.txt"), key_ci("Σ.txt"));
+        assert_ne!(key_ci("straße.txt"), key_ci("strasse.txt"));
+        assert_ne!(key_ci("caf\u{00e9}.txt"), key_ci("cafe\u{0301}.txt"));
+        assert_ne!(key_ci("\u{fb01}.txt"), key_ci("FI.txt"));
+        #[cfg(windows)]
+        {
+            assert_ne!(key_ci("\u{00b5}.txt"), key_ci("\u{039c}.txt"));
+            assert_ne!(key_ci("\u{03c2}.txt"), key_ci("\u{03a3}.txt"));
+        }
+
+        let mut set = HashSet::new();
+        assert!(set.insert(key_ci("ö.txt")));
+        assert!(!set.insert(key_ci("Ö.txt")));
+        assert!(set.insert(key_ci("straße.txt")));
+        assert!(set.insert(key_ci("strasse.txt")));
+
+        assert_ne!(key_cs("a.txt"), key_cs("A.txt"));
+        assert_ne!(key_cs("ö.txt"), key_cs("Ö.txt"));
     }
 }

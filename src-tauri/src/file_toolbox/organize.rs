@@ -12,6 +12,8 @@ pub(super) mod hooks {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Point {
+        BeforeCreateSubdir,
+        BeforeCreateTempFile,
         AfterPublishBeforeVerify,
         AfterVerifyBeforeSourceCleanup,
     }
@@ -279,23 +281,70 @@ fn scan(job: &Job, root: &Path) -> Result<Inventory, String> {
     })
 }
 
+pub(super) fn roots_overlap(
+    root: &Path,
+    root_id: (u64, u64),
+    target: &Path,
+    target_id: (u64, u64),
+) -> io::Result<bool> {
+    if root_id != (0, 0) && target_id != (0, 0) {
+        if root_id == target_id {
+            return Ok(true);
+        }
+        for part in target.ancestors().skip(1).filter(|part| part.has_root()) {
+            if directory_id(part)? == root_id {
+                return Ok(true);
+            }
+        }
+        for part in root.ancestors().skip(1).filter(|part| part.has_root()) {
+            if directory_id(part)? == target_id {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let root_parts = path_semantic_components(root)?;
+    let target_parts = path_semantic_components(target)?;
+    Ok(root_parts.starts_with(&target_parts) || target_parts.starts_with(&root_parts))
+}
+
+fn path_semantic_components(path: &Path) -> io::Result<Vec<NameKey>> {
+    let mut current = PathBuf::new();
+    let mut keys = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+                keys.push(segment_key(
+                    DirCaseSemantics::CaseInsensitive,
+                    prefix.as_os_str(),
+                ));
+            }
+            std::path::Component::RootDir => {
+                current.push(component.as_os_str());
+                keys.push(segment_key(
+                    DirCaseSemantics::CaseSensitive,
+                    component.as_os_str(),
+                ));
+            }
+            std::path::Component::Normal(segment) => {
+                let semantics = directory_semantics(&current)?;
+                keys.push(segment_key(semantics, segment));
+                current.push(segment);
+            }
+            _ => {}
+        }
+    }
+    Ok(keys)
+}
+
 pub(super) fn prepare(job: &Job, request: Request) -> Result<Transfer, String> {
     let resolve = |path: &Path| directory_chain(path).and_then(|()| fs::canonicalize(path));
     let root = resolve(&request.source).map_err(|e| format!("无法打开源目录：{e}"))?;
     let target = resolve(&request.target).map_err(|e| format!("无法打开目标目录：{e}"))?;
-    let (root_key, target_key) = (path_key(&root), path_key(&target));
     let root_id = directory_id(&root).map_err(|error| error.to_string())?;
     let target_id = directory_id(&target).map_err(|error| error.to_string())?;
-    let contains = |path: &Path, id| {
-        path.ancestors()
-            .filter(|part| part.has_root())
-            .any(|part| directory_id(part).is_ok_and(|actual| actual == id))
-    };
-    if root_key.starts_with(&target_key)
-        || target_key.starts_with(&root_key)
-        || (root_id != (0, 0) && contains(&target, root_id))
-        || (target_id != (0, 0) && contains(&root, target_id))
-    {
+    if roots_overlap(&root, root_id, &target, target_id).map_err(|error| error.to_string())? {
         return Err("源目录和目标目录需要互相独立，不能相同或互为子目录".into());
     }
     let cached = INVENTORY
@@ -343,7 +392,7 @@ pub(super) fn prepare(job: &Job, request: Request) -> Result<Transfer, String> {
         let item = Row::new(source, Some(&destination), Some(*size));
         let preview = (|| -> io::Result<Option<Stamp>> {
             validate_relative_segments(&target, &destination)?;
-            let stamp = Stamp::read(source)?;
+            let (stamp, _) = Stamp::read_source(source)?;
             if !request.matches_size(stamp.size) {
                 return Err(io::Error::other("文件大小已变化，请重新扫描"));
             }
@@ -488,14 +537,14 @@ fn new_destination(
     }
 }
 
-// Pin and verify the target root and its ancestors first, then verify, create,
-// and pin each subdirectory strictly top-down so no directory is ever created
-// through an unverified or redirected ancestor.
+// Pin and verify the target root and its ancestors first, then open or create
+// each subdirectory strictly relative to the verified parent handle (no-reparse
+// on Windows) so an in-place ancestor junction can never redirect creation outside.
 fn prepare_target_parent(
     root: &Path,
     target: &Path,
     directories: &mut Directories,
-) -> io::Result<Vec<fs::File>> {
+) -> io::Result<PinnedDirectory> {
     validate_relative_segments(root, target)?;
     let (mut guards, root_actual_id) = protect_directories_with_id(root)?;
     let expected_root_id = directories
@@ -517,7 +566,11 @@ fn prepare_target_parent(
         if let Some(expected_id) = *expected {
             #[cfg(windows)]
             {
-                let (guard, actual_id) = pin_directory_checked(&path)?;
+                let parent_handle = guards
+                    .last()
+                    .ok_or_else(|| io::Error::other("缺少已验证的父目录句柄"))?;
+                let guard = windows_file::open_subdir_relative(parent_handle, name)?;
+                let actual_id = validate_directory_handle(&guard)?;
                 if actual_id != expected_id {
                     return Err(io::Error::other("目标文件夹在预览后已被替换"));
                 }
@@ -530,21 +583,28 @@ fn prepare_target_parent(
                 }
             }
         } else {
-            fs::create_dir(&path)
-                .map_err(|error| io::Error::other(format!("无法创建目标子目录：{error}")))?;
+            #[cfg(test)]
+            hooks::run(hooks::Point::BeforeCreateSubdir, &path, target)?;
             #[cfg(windows)]
             {
-                let (guard, actual_id) = pin_directory_checked(&path)?;
+                let parent_handle = guards
+                    .last()
+                    .ok_or_else(|| io::Error::other("缺少已验证的父目录句柄"))?;
+                let guard = windows_file::create_subdir_relative(parent_handle, name)
+                    .map_err(|error| io::Error::other(format!("无法创建目标子目录：{error}")))?;
+                let actual_id = validate_directory_handle(&guard)?;
                 *expected = Some(actual_id);
                 guards.push(guard);
             }
             #[cfg(not(windows))]
             {
+                fs::create_dir(&path)
+                    .map_err(|error| io::Error::other(format!("无法创建目标子目录：{error}")))?;
                 *expected = Some(directory_id(&path)?);
             }
         }
     }
-    Ok(guards)
+    Ok(PinnedDirectory { guards })
 }
 
 fn verify_target_parent(root: &Path, target: &Path, directories: &Directories) -> io::Result<()> {
@@ -606,11 +666,21 @@ fn transfer_file(
         .ok_or_else(|| io::Error::other("无法读取源文件名"))?;
     validate_segment_os(source_name).map_err(io::Error::other)?;
     validate_relative_segments(root, &entry.target)?;
-    let _source_directories = entry.protect_source()?;
+    let source_dir = entry.protect_source()?;
     entry.stamp.verify(&entry.source)?;
-    let _target_directories = prepare_target_parent(root, &entry.target, directories)?;
+    let target_dir = prepare_target_parent(root, &entry.target, directories)?;
     job.check_cancel()?;
-    if !absent(&entry.target)? {
+    #[cfg(windows)]
+    let target_exists = windows_file::exists_relative(
+        target_dir.handle()?,
+        entry
+            .target
+            .file_name()
+            .ok_or_else(|| io::Error::other("无法读取目标文件名"))?,
+    )?;
+    #[cfg(not(windows))]
+    let target_exists = !absent(&entry.target)?;
+    if target_exists {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "同名文件或目录",
@@ -622,14 +692,27 @@ fn transfer_file(
         #[cfg(not(test))]
         let force_copy = false;
         if !force_copy {
-            match entry.stamp.move_to(&entry.source, &entry.target) {
+            match entry
+                .stamp
+                .move_source_in_dir(&entry.source, &source_dir, &target_dir, &entry.target)
+            {
                 Ok(()) => return Ok(()),
                 Err(error) if cross_device(&error) => {}
                 Err(error) => return Err(error),
             }
         }
     }
-    copy_file(job, entry, root, directories, action, buffer, recovery)
+    copy_file(
+        job,
+        entry,
+        &source_dir,
+        &target_dir,
+        root,
+        directories,
+        action,
+        buffer,
+        recovery,
+    )
 }
 
 fn hash_file(
@@ -668,9 +751,51 @@ fn cross_device(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::CrossesDevices
 }
 
+#[cfg(windows)]
+struct RelativeTempFile {
+    file: fs::File,
+    display_path: PathBuf,
+    persisted: bool,
+}
+
+#[cfg(windows)]
+impl RelativeTempFile {
+    fn create(parent_handle: &fs::File, parent_path: &Path) -> io::Result<Self> {
+        let name = format!(".gogosync-tmp-{}", uuid::Uuid::new_v4());
+        let file = windows_file::create_file_relative(parent_handle, std::ffi::OsStr::new(&name))?;
+        Ok(Self {
+            file,
+            display_path: parent_path.join(name),
+            persisted: false,
+        })
+    }
+
+    fn persist_relative(
+        mut self,
+        target_parent: &fs::File,
+        target_name: &std::ffi::OsStr,
+    ) -> io::Result<()> {
+        windows_file::rename_relative(&self.file, target_parent, target_name)?;
+        self.persisted = true;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RelativeTempFile {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = windows_file::delete(&self.file);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_file(
     job: &Job,
     entry: &Entry,
+    source_dir: &PinnedDirectory,
+    target_dir: &PinnedDirectory,
     root: &Path,
     directories: &mut Directories,
     action: Action,
@@ -678,10 +803,33 @@ fn copy_file(
     recovery: &Path,
 ) -> io::Result<()> {
     let verify = matches!(action, Action::Move);
-    let mut source = entry.stamp.file(&entry.source, true, verify)?;
+    #[cfg(windows)]
+    let mut source = entry.stamp.open_source_relative(
+        source_dir.handle()?,
+        entry
+            .source
+            .file_name()
+            .ok_or_else(|| io::Error::other("无法读取源文件名"))?,
+        true,
+        verify,
+    )?;
+    #[cfg(not(windows))]
+    let mut source = {
+        let _ = (source_dir, target_dir);
+        entry.stamp.open_source_path(&entry.source, true, verify)?
+    };
     #[cfg(windows)]
     windows_file::require_single_stream(&entry.source)?;
     let parent = entry.target.parent().unwrap();
+    #[cfg(test)]
+    hooks::run(
+        hooks::Point::BeforeCreateTempFile,
+        &entry.source,
+        &entry.target,
+    )?;
+    #[cfg(windows)]
+    let mut temporary = RelativeTempFile::create(target_dir.handle()?, parent)?;
+    #[cfg(not(windows))]
     let mut temporary = tempfile::Builder::new()
         .prefix(".gogosync-tmp-")
         .tempfile_in(parent)?;
@@ -694,6 +842,9 @@ fn copy_file(
             break;
         }
         let chunk = &buffer[..count];
+        #[cfg(windows)]
+        temporary.file.write_all(chunk)?;
+        #[cfg(not(windows))]
         temporary.write_all(chunk)?;
         bytes += count as u64;
         if verify {
@@ -704,24 +855,49 @@ fn copy_file(
     if bytes != entry.stamp.size {
         return Err(io::Error::other("读取大小与预览不一致"));
     }
-    temporary.as_file().set_modified(entry.stamp.modified)?;
-    temporary.as_file().sync_all()?;
-    if verify {
-        let mut written = temporary.reopen()?;
-        let temp_digest = hash_file(job, &mut written, entry.stamp.size, buffer)?;
-        if temp_digest != expected_digest {
-            return Err(io::Error::other("跨卷副本校验失败，已保留源文件"));
+    #[cfg(windows)]
+    {
+        temporary.file.set_modified(entry.stamp.modified)?;
+        temporary.file.sync_all()?;
+        if verify {
+            let temp_digest = hash_file(job, &mut temporary.file, entry.stamp.size, buffer)?;
+            if temp_digest != expected_digest {
+                return Err(io::Error::other("跨卷副本校验失败，已保留源文件"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        temporary.as_file().set_modified(entry.stamp.modified)?;
+        temporary.as_file().sync_all()?;
+        if verify {
+            let mut written = temporary.reopen()?;
+            let temp_digest = hash_file(job, &mut written, entry.stamp.size, buffer)?;
+            if temp_digest != expected_digest {
+                return Err(io::Error::other("跨卷副本校验失败，已保留源文件"));
+            }
         }
     }
     entry.stamp.check(Stamp::from_file(&source)?)?;
     verify_target_parent(root, &entry.target, directories)?;
     job.check_cancel()?;
+    #[cfg(windows)]
+    let target_name = entry
+        .target
+        .file_name()
+        .ok_or_else(|| io::Error::other("无法读取目标文件名"))?;
     if !verify {
+        #[cfg(windows)]
+        temporary.persist_relative(target_dir.handle()?, target_name)?;
+        #[cfg(not(windows))]
         temporary
             .persist_noclobber(&entry.target)
             .map_err(|error| error.error)?;
         return Ok(());
     }
+    #[cfg(windows)]
+    let target_stamp = Stamp::from_file(&temporary.file)?;
+    #[cfg(not(windows))]
     let target_stamp = Stamp::from_file(temporary.as_file())?;
     #[cfg(not(windows))]
     let staged_source = entry
@@ -731,6 +907,10 @@ fn copy_file(
     let staged = Some(staged_source.as_path());
     #[cfg(windows)]
     let staged = None;
+    #[cfg(windows)]
+    let copy_path = temporary.display_path.as_path();
+    #[cfg(not(windows))]
+    let copy_path = temporary.path();
     let journal = recovery::save(
         recovery,
         job,
@@ -738,11 +918,17 @@ fn copy_file(
             source: &entry.source,
             temporary: staged,
             target: &entry.target,
-            copy: Some(temporary.path()),
+            copy: Some(copy_path),
             source_stamp: &entry.stamp,
             copy_stamp: Some(&target_stamp),
         }],
     )?;
+    #[cfg(windows)]
+    if let Err(error) = temporary.persist_relative(target_dir.handle()?, target_name) {
+        let _ = fs::remove_file(journal);
+        return Err(error);
+    }
+    #[cfg(not(windows))]
     if let Err(error) = temporary.persist_noclobber(&entry.target) {
         let _ = fs::remove_file(journal);
         return Err(error.error);
@@ -754,15 +940,26 @@ fn copy_file(
             &entry.source,
             &entry.target,
         )?;
-        // Open the published target with write/delete sharing denied, confirm it is
-        // the exact published file object, re-hash all bytes directly on this protected
-        // handle, and keep the handle open until source cleanup completes.
-        let mut target = target_stamp.file(&entry.target, true, false)?;
+        // Open the published target relative to the verified parent directory handle
+        // with write/delete sharing denied, confirm it is the exact published file
+        // object, re-hash all bytes directly on this protected handle, and keep the
+        // handle open until source cleanup completes.
+        #[cfg(windows)]
+        let mut target = target_stamp.open_file_in_dir(target_dir.handle()?, target_name, true, false)?;
+        #[cfg(not(windows))]
+        let mut target = {
+            target_stamp.verify(&entry.target)?;
+            let file = fs::File::open(&entry.target)?;
+            target_stamp.check(Stamp::from_file(&file)?)?;
+            file
+        };
         let published_digest = hash_file(job, &mut target, entry.stamp.size, buffer)?;
         if published_digest != expected_digest {
             return Err(io::Error::other("已发布目标内容校验失败，已保留源文件"));
         }
         target_stamp.check(Stamp::from_file(&target)?)?;
+        #[cfg(windows)]
+        validate_directory_handle(target_dir.handle()?)?;
         verify_target_parent(root, &entry.target, directories)?;
         #[cfg(test)]
         hooks::run(
@@ -774,12 +971,13 @@ fn copy_file(
         {
             windows_file::require_single_stream(&entry.source)?;
             entry.stamp.check(Stamp::from_file(&source)?)?;
+            canonical_file_name_from_handle(&source)?;
             windows_file::delete(&source)?;
             drop(source);
         }
         #[cfg(not(windows))]
         {
-            entry.stamp.move_to(&entry.source, &staged_source)?;
+            entry.stamp.move_source_in_dir(&entry.source, source_dir, source_dir, &staged_source)?;
             if let Err(error) = entry
                 .stamp
                 .verify(&staged_source)

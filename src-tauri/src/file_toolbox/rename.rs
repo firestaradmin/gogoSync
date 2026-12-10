@@ -237,7 +237,37 @@ pub(super) fn prepare(
             entries.push(None);
             continue;
         };
-        let source_key = (parent_identity, segment_key(semantics, source_name));
+        let input_key = (parent_identity, segment_key(semantics, source_name));
+        let resolved_source = (|| -> Result<(PathBuf, std::ffi::OsString, Stamp), String> {
+            if internal(source_name) {
+                return Err("Git 或 gogoSync 内部文件不参与重命名".into());
+            }
+            validate_segment_os(source_name)?;
+            let (stamp, canonical_name) =
+                Stamp::read_source(&source).map_err(|error| error.to_string())?;
+            if internal(&canonical_name) {
+                return Err("Git 或 gogoSync 内部文件不参与重命名".into());
+            }
+            validate_segment_os(&canonical_name)?;
+            let canonical_source = source.with_file_name(&canonical_name);
+            Ok((canonical_source, canonical_name, stamp))
+        })();
+        let (canonical_source, canonical_name, stamp) = match resolved_source {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if let Some(previous) = source_to_row.insert(input_key, index) {
+                    reject(
+                        &mut rows,
+                        previous,
+                        "选中的源路径在当前平台可能指向同一文件",
+                    );
+                }
+                rows.push(Row::new(&source, None, None).with(Status::Failed, error));
+                entries.push(None);
+                continue;
+            }
+        };
+        let source_key = (parent_identity, segment_key(semantics, &canonical_name));
         if let Some(previous) = source_to_row.insert(source_key, index) {
             reject(
                 &mut rows,
@@ -245,25 +275,17 @@ pub(super) fn prepare(
                 "选中的源路径在当前平台可能指向同一文件",
             );
             rows.push(
-                Row::new(&source, None, None)
+                Row::new(&canonical_source, None, None)
                     .with(Status::Failed, "选中的源路径在当前平台可能指向同一文件"),
             );
             entries.push(None);
             continue;
         }
-        let result = (|| -> Result<(PathBuf, Stamp), String> {
-            if internal(source_name) {
-                return Err("Git 或 gogoSync 内部文件不参与重命名".into());
-            }
-            validate_segment_os(source_name)?;
-            let name = rule.name(&source, index)?;
-            let stamp = Stamp::read(&source).map_err(|e| e.to_string())?;
-            Ok((source.with_file_name(name), stamp))
-        })();
-        match result {
-            Ok((target, stamp)) => {
-                let row = Row::new(&source, Some(&target), Some(stamp.size));
-                if source.file_name() == target.file_name() {
+        match rule.name(&canonical_source, index) {
+            Ok(name) => {
+                let target = canonical_source.with_file_name(name);
+                let row = Row::new(&canonical_source, Some(&target), Some(stamp.size));
+                if canonical_source.file_name() == target.file_name() {
                     rows.push(row.with(Status::Skipped, "名称不变"));
                     entries.push(None);
                     continue;
@@ -279,14 +301,14 @@ pub(super) fn prepare(
                 }
                 entries.push(Some(Entry {
                     row: index,
-                    source,
+                    source: canonical_source,
                     target,
                     stamp,
                     parent_identity,
                 }));
             }
             Err(error) => {
-                rows.push(Row::new(&source, None, None).with(Status::Failed, error));
+                rows.push(Row::new(&canonical_source, None, None).with(Status::Failed, error));
                 entries.push(None);
             }
         }
@@ -376,30 +398,35 @@ pub(super) fn execute(job: &Job, groups: Vec<Vec<Entry>>, recovery: &Path) {
 }
 
 fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), String> {
-    let mut guards = Vec::new();
-    let mut parents = std::collections::HashSet::new();
+    let mut parent_dirs: HashMap<&Path, PinnedDirectory> = HashMap::new();
     for entry in entries {
         let source_name = entry.source.file_name().ok_or("无法读取源文件名")?;
         let target_name = entry.target.file_name().ok_or("无法读取目标文件名")?;
         validate_segment_os(source_name)?;
         validate_segment_os(target_name)?;
-        if parents.insert(entry.source.parent().unwrap()) {
-            guards.extend(entry.protect_source().map_err(|error| error.to_string())?);
-        } else if directory_id(entry.source.parent().unwrap()).map_err(|error| error.to_string())?
-            != entry.parent_identity
+        let parent = entry.source.parent().ok_or("源文件缺少父目录")?;
+        if !parent_dirs.contains_key(parent) {
+            let pinned = entry.protect_source().map_err(|error| error.to_string())?;
+            parent_dirs.insert(parent, pinned);
+        } else if directory_id(parent).map_err(|error| error.to_string())? != entry.parent_identity
         {
             return Err("源文件夹在预览后已被替换".into());
         }
     }
     if let [entry] = entries {
-        let semantics = directory_semantics(entry.source.parent().unwrap())
-            .map_err(|error| error.to_string())?;
+        let parent = entry.source.parent().unwrap();
+        let parent_dir = &parent_dirs[parent];
+        let semantics = directory_semantics(parent).map_err(|error| error.to_string())?;
         if segment_key(semantics, entry.source.file_name().unwrap())
             != segment_key(semantics, entry.target.file_name().unwrap())
         {
-            directory_chain(entry.source.parent().unwrap())
+            directory_chain(parent)
                 .and_then(|()| job.check_cancel())
-                .and_then(|()| entry.stamp.move_to(&entry.source, &entry.target))
+                .and_then(|()| {
+                    entry
+                        .stamp
+                        .move_source_in_dir(&entry.source, parent_dir, parent_dir, &entry.target)
+                })
                 .map_err(|error| format!("改名未完成：{error}"))?;
             job.update(entry.row, Status::Done, "");
             return Ok(());
@@ -433,8 +460,12 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
     let result = (|| -> io::Result<()> {
         for (entry, temporary) in entries.iter().zip(&temporary) {
             job.check_cancel()?;
-            directory_chain(entry.source.parent().unwrap())?;
-            entry.stamp.move_to(&entry.source, temporary)?;
+            let parent = entry.source.parent().unwrap();
+            let parent_dir = &parent_dirs[parent];
+            directory_chain(parent)?;
+            entry
+                .stamp
+                .move_source_in_dir(&entry.source, parent_dir, parent_dir, temporary)?;
             staged += 1;
         }
         #[cfg(test)]
@@ -446,7 +477,10 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
         job.check_cancel()?;
         // Commit this connected chain or cycle together. Cancellation resumes at the next group.
         for (entry, temporary) in entries.iter().zip(&temporary) {
-            entry.stamp.move_to(temporary, &entry.target)?;
+            let parent_dir = &parent_dirs[entry.source.parent().unwrap()];
+            entry
+                .stamp
+                .move_staged_in_dir(temporary, parent_dir, parent_dir, &entry.target)?;
             published += 1;
         }
         for entry in entries {
@@ -457,7 +491,12 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
     if let Err(error) = result {
         let mut needs_recovery = false;
         for (entry, temporary) in entries.iter().zip(&temporary).take(published) {
-            if let Err(rollback) = entry.stamp.move_to(&entry.target, temporary) {
+            let parent_dir = &parent_dirs[entry.source.parent().unwrap()];
+            if let Err(rollback) =
+                entry
+                    .stamp
+                    .move_staged_in_dir(&entry.target, parent_dir, parent_dir, temporary)
+            {
                 needs_recovery = true;
                 job.update(
                     entry.row,
@@ -473,7 +512,12 @@ fn execute_group(job: &Job, entries: &[Entry], recovery: &Path) -> Result<(), St
             if job.report.lock().unwrap().rows[entry.row].status != Status::Ready {
                 continue;
             }
-            if let Err(rollback) = entry.stamp.move_to(temporary, &entry.source) {
+            let parent_dir = &parent_dirs[entry.source.parent().unwrap()];
+            if let Err(rollback) =
+                entry
+                    .stamp
+                    .move_staged_in_dir(temporary, parent_dir, parent_dir, &entry.source)
+            {
                 needs_recovery = true;
                 job.update(
                     entry.row,
