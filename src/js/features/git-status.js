@@ -92,9 +92,72 @@ export function formatRelativeTime(timestamp, { nowMs = Date.now(), compact = fa
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-/** 返回 Git 文件状态码的统一中文标签与语义色调。 */
+/**
+ * 安全渲染工作台定时同步提示行（纯 DOM API + textContent，严禁 innerHTML 拼接分支名）。
+ */
+export function renderWorkspaceScheduleLine(scheduleEl, overview, doc = document) {
+  if (!overview) {
+    scheduleEl.replaceChildren();
+    return;
+  }
+  const { settings, status } = overview;
+  const parts = [];
+  if (settings?.autoSync) {
+    const targetBranch = settings.scheduledBranch || status?.branch || "";
+    parts.push(
+      targetBranch === status?.branch
+        ? `每 ${settings.syncMinutes} 分钟定时同步 ${targetBranch}`
+        : `定时同步等候分支 ${targetBranch}`,
+    );
+  } else if (settings?.autoRefresh) {
+    parts.push(`每 ${settings.refreshMinutes} 分钟自动刷新`);
+  } else {
+    parts.push("手动同步");
+  }
+  if (status?.checkedAt) {
+    parts.push(`上次检查 ${formatRelativeTime(status.checkedAt)}`);
+  }
+  const icon = doc.createElement("i");
+  icon.className = "ri-timer-line";
+  icon.setAttribute("aria-hidden", "true");
+  const text = doc.createElement("span");
+  text.textContent = parts.join(" · ");
+  scheduleEl.replaceChildren(icon, text);
+}
+
+/**
+ * 按渲染模式（按文件夹分组 / 平铺）返回确定性的视觉顺序列表，供渲染与键盘导航共用。
+ */
+export function orderChangeEntries(entries = [], grouped = true) {
+  if (!grouped) return entries.slice();
+  const byDir = new Map();
+  for (const entry of entries) {
+    const key = entry.dir || ".";
+    if (!byDir.has(key)) byDir.set(key, []);
+    byDir.get(key).push(entry);
+  }
+  const sortedDirs = [...byDir.keys()].sort((a, b) => (a === "." ? -1 : b === "." ? 1 : a.localeCompare(b)));
+  const ordered = [];
+  for (const dir of sortedDirs) {
+    for (const entry of byDir.get(dir)) ordered.push(entry);
+  }
+  return ordered;
+}
+
+/**
+ * 统一映射 Git 文件状态（兼容后端 annotate_files() 中文状态与单字符 Git 状态码）。
+ */
 export function gitFileKind(code) {
-  const ch = String(code || "").trim().toUpperCase().slice(0, 1);
+  const raw = String(code || "").trim();
+  const chineseMap = {
+    "未跟踪": { label: "新增", tone: "success", kind: "add" },
+    "含改动": { label: "含改动", tone: "info", kind: "mod" },
+    "有改动": { label: "修改", tone: "info", kind: "mod" },
+    "已暂存": { label: "待提交", tone: "success", kind: "add" },
+    "暂存及改动": { label: "部分改动", tone: "warning", kind: "warn" },
+  };
+  if (Object.hasOwn(chineseMap, raw)) return chineseMap[raw];
+  const ch = raw.toUpperCase().slice(0, 1);
   if (ch === "A" || ch === "?") return { label: "新增", tone: "success", kind: "add" };
   if (ch === "D") return { label: "删除", tone: "danger", kind: "del" };
   if (ch === "R" || ch === "C") return { label: "重命名", tone: "info", kind: "mod" };
@@ -400,13 +463,13 @@ export function gitTrayRowPresentation(repo, { working = "", nowMs = Date.now() 
   switch (phase) {
     case "dirty":
       return {
-        badge: { tone: "warning", icon: "ri-file-edit-line", label: `${changed || ""} 个待提交`.trim(), quiet: false },
+        badge: { tone: "warning", icon: "ri-file-edit-line", label: changed > 0 ? `${changed} 个待提交` : "有改动待提交", quiet: false },
         meta: branch || relTime,
         primary: { label: "处理", variant: "default", action: "open-changes", disabled: false },
       };
     case "failed":
       return {
-        badge: { tone: "danger", icon: "ri-wifi-off-line", label: "远端连不上", quiet: false },
+        badge: { tone: "danger", icon: "ri-error-warning-line", label: "同步失败", quiet: false },
         meta: relTime || branch,
         primary: { label: "重试", variant: "default", action: "sync", disabled: false },
       };
@@ -454,13 +517,13 @@ export function gitTrayRowPresentation(repo, { working = "", nowMs = Date.now() 
       };
     case "behind":
       return {
-        badge: { tone: "info", icon: "ri-arrow-down-line", label: `${behind || ""} 个可拉取`.trim(), quiet: false },
+        badge: { tone: "info", icon: "ri-arrow-down-line", label: behind > 0 ? `${behind} 个可拉取` : "有提交可拉取", quiet: false },
         meta: relTime || branch,
         primary: { label: "同步", variant: "primary", action: "sync", disabled: false },
       };
     case "ahead":
       return {
-        badge: { tone: "info", icon: "ri-arrow-up-line", label: `${ahead || ""} 个待推送`.trim(), quiet: false },
+        badge: { tone: "info", icon: "ri-arrow-up-line", label: ahead > 0 ? `${ahead} 个待推送` : "有提交待推送", quiet: false },
         meta: relTime || branch,
         primary: { label: "同步", variant: "primary", action: "sync", disabled: false },
       };
@@ -733,6 +796,23 @@ export function createInlineCommitController({
       if (disposed) return compute();
       reviewedStatus = nextStatus;
       reviewedIndex = nextIndex;
+      currentStatus = nextStatus;
+      currentIndex = nextIndex;
+      currentStagedCount = nextStagedCount;
+      return emit();
+    },
+    /**
+     * 供用户主动勾选/取消勾选（stage/unstage）后调用：
+     * 仅当分支、HEAD 与同步目标身份均未发生并发漂移时更新 reviewedIndex；
+     * 若存在并发漂移，则保持 reviewedStatus/reviewedIndex 不变并立即锁定提交。
+     */
+    syncAfterStage(nextStatus, nextIndex, nextStagedCount = currentStagedCount) {
+      if (disposed) return compute();
+      const noExternalDrift = sameCommitExpectation(reviewedStatus, nextStatus, true)
+        && sameCommitExpectation(reviewedStatus, nextStatus, false);
+      if (noExternalDrift) {
+        reviewedIndex = nextIndex;
+      }
       currentStatus = nextStatus;
       currentIndex = nextIndex;
       currentStagedCount = nextStagedCount;

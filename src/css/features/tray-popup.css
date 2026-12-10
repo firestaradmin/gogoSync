@@ -57,6 +57,9 @@ ui-tray-popup > .tray-popup-header {
 .tray-popup-filters > ui-input .ui-input__wrap {
   inline-size: 100%;
 }
+.tray-popup-filters > ui-segmented-control .ui-segmented-control__track {
+  grid-auto-columns: minmax(0, 1fr);
+}
 .tray-popup-tags {
   display: flex;
   gap: 6px;

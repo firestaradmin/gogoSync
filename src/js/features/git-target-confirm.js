@@ -171,11 +171,22 @@ export function openGitTargetConfirmModal({
   statusEl.setAttribute("role", "status");
   body.append(statusEl);
 
+  const footerFrag = document.createDocumentFragment();
+  const cancelEl = document.createElement("ui-button");
+  cancelEl.setAttribute("data-cancel", "");
+  cancelEl.setAttribute("variant", "ghost");
+  cancelEl.textContent = cancelLabel;
+  const confirmEl = document.createElement("ui-button");
+  confirmEl.setAttribute("data-confirm", "");
+  confirmEl.setAttribute("variant", "primary");
+  confirmEl.textContent = confirmLabel;
+  footerFrag.append(cancelEl, confirmEl);
+
   return openModal({
     title,
     size: "sm",
     body,
-    footer: `<ui-button data-cancel variant="ghost">${cancelLabel}</ui-button><ui-button data-confirm variant="primary">${confirmLabel}</ui-button>`,
+    footer: footerFrag,
     onOpen({ bodyEl, footerEl, close }) {
       const cancelBtn = footerEl.querySelector("[data-cancel]");
       const confirmBtn = footerEl.querySelector("[data-confirm]");

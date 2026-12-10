@@ -161,10 +161,14 @@ export function createCommitGraph(container, options) {
 
       content.append(subjectWrap, rightMeta);
       rowEl.append(graph, content);
+      rowEl.addEventListener("pointerdown", () => {
+        viewport.dataset.focusMode = "pointer";
+      });
       rowEl.addEventListener("click", () => {
+        viewport.dataset.focusMode = "pointer";
         focusIndex = i;
         toggleSelect(i);
-        viewport.focus();
+        viewport.focus({ preventScroll: true });
       });
       fragment.append(rowEl);
 
@@ -187,8 +191,13 @@ export function createCommitGraph(container, options) {
     onSelect(selectedHash ? commit : null);
   }
 
+  viewport.addEventListener("blur", () => {
+    delete viewport.dataset.focusMode;
+  });
+
   viewport.addEventListener("keydown", (event) => {
     if (!commits.length) return;
+    viewport.dataset.focusMode = "keyboard";
     let next = focusIndex;
     if (event.key === "ArrowDown") next += 1;
     else if (event.key === "ArrowUp") next -= 1;

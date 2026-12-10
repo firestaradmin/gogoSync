@@ -18,10 +18,10 @@ import { bindGitEdit, renderGitEdit } from "./git-edit.js";
 import { bindTauriPathField } from "./path-field-host.js";
 import {
   buildAddGitProjectArgs,
-  formatRelativeTime,
   gitNeedsAction,
   gitProjectsChanged,
   gitResultText,
+  renderWorkspaceScheduleLine,
 } from "./git-status.js";
 
 const core = () => window.__TAURI__?.core;
@@ -283,6 +283,8 @@ function invokeFile(command, args) {
   return invoke(command, args);
 }
 
+export { renderWorkspaceScheduleLine };
+
 export function bindRepository({ repo, from = "git-projects", view: initial = "auto", path }) {
   const page = document.querySelector(".git-workspace");
   const get = (name) => field(page, name);
@@ -303,7 +305,6 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
   let refreshRevision = 0;
   let panelCleanup = null;
   let changesPanel = null;
-  let syncChangesStatus = null;
   let stopListener = null;
   let selectedPath = path || "";
   let groupByFolder = true;
@@ -345,31 +346,10 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
   }
 
   function updateScheduleLine() {
-    if (!overview) {
-      scheduleEl.textContent = "";
-      return;
-    }
-    const { settings, status } = overview;
-    const parts = [];
-    if (settings?.autoSync) {
-      const targetBranch = settings.scheduledBranch || status?.branch || "";
-      parts.push(
-        targetBranch === status?.branch
-          ? `每 ${settings.syncMinutes} 分钟定时同步 ${targetBranch}`
-          : `定时同步等候分支 ${targetBranch}`,
-      );
-    } else if (settings?.autoRefresh) {
-      parts.push(`每 ${settings.refreshMinutes} 分钟自动刷新`);
-    } else {
-      parts.push("手动同步");
-    }
-    if (status?.checkedAt) {
-      parts.push(`上次检查 ${formatRelativeTime(status.checkedAt)}`);
-    }
-    scheduleEl.innerHTML = `<i class="ri-timer-line" aria-hidden="true"></i><span>${parts.join(" · ")}</span>`;
+    renderWorkspaceScheduleLine(scheduleEl, overview);
   }
 
-  async function refresh(force = false) {
+  async function refresh(force = false, { syncChangesMode = "preserve-review" } = {}) {
     if (!page.isConnected) return;
     const revision = ++refreshRevision;
     try {
@@ -387,8 +367,8 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
       overviewWidget.update(overview, { working, activeTab });
       updateHeaderControls();
 
-      if (!force && activeTab === "changes" && mountedTab === "changes" && syncChangesStatus) {
-        syncChangesStatus(loaded.status);
+      if (!force && activeTab === "changes" && mountedTab === "changes" && changesPanel) {
+        await changesPanel.syncFromBackend({ mode: syncChangesMode, preserveFocus: true });
         return;
       }
       drawTab(force || (changedTip && activeTab === "history"));
@@ -397,21 +377,31 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
     }
   }
 
-  async function run(label, action, after) {
+  async function run(label, action, after, { refreshMode = "force" } = {}) {
     if (working) throw new Error("请等待当前操作完成。");
     working = label;
     overviewWidget.update(overview, { working, activeTab });
     updateHeaderControls();
     say(label);
     let result;
+    let succeeded = false;
     try {
       result = await action();
+      succeeded = true;
     } catch (error) {
       say(String(error));
       throw error;
     } finally {
       working = "";
-      await refresh(true);
+      if (refreshMode === "commit") {
+        // 提交成功才重建/清空；提交失败必须就地 preserve-review，绝不销毁面板或静默覆盖 reviewedStatus/reviewedIndex
+        if (succeeded) await refresh(true);
+        else await refresh(false, { syncChangesMode: "preserve-review" });
+      } else if (refreshMode === "stage") {
+        await refresh(false, { syncChangesMode: succeeded ? "after-stage" : "preserve-review" });
+      } else {
+        await refresh(true);
+      }
       updateHeaderControls();
     }
     if (page.isConnected) {
@@ -466,7 +456,6 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
     panelCleanup?.();
     panelCleanup = null;
     changesPanel = null;
-    syncChangesStatus = null;
     content.replaceChildren();
 
     if (activeTab === "changes") {
@@ -486,8 +475,13 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
         },
         getGroupByFolder: () => groupByFolder,
         setGroupByFolder: (next) => { groupByFolder = next; },
-        onSyncStatusReady: (fn) => { syncChangesStatus = fn; },
-        onReloadRequest: () => { void refresh(true); },
+        onSyncComplete: (nextStatus) => {
+          if (!overview || !nextStatus) return;
+          overview = { ...overview, status: nextStatus };
+          updateTabOptions();
+          updateScheduleLine();
+          overviewWidget.update(overview, { working, activeTab });
+        },
         say,
       });
       panelCleanup = () => changesPanel?.destroy();

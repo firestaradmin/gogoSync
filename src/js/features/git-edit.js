@@ -81,7 +81,7 @@ export function renderGitEdit() {
             </div>
             <div data-invalid-compare></div>
             <div class="git-edit__invalid-actions">
-              <ui-button data-reselect-target variant="ghost" size="sm">改选其他目标</ui-button>
+              <ui-button data-reselect-target variant="ghost" size="sm"><span data-reselect-label>改选其他目标</span></ui-button>
               <ui-button data-confirm-current variant="primary" size="sm">核对并使用当前地址</ui-button>
             </div>
           </div>
@@ -168,6 +168,7 @@ export function bindGitEdit({ repo, from = "git-projects", returnTo = "list", op
   const invalidReason = get("invalid-reason");
   const invalidCompare = get("invalid-compare");
   const reselectBtn = get("reselect-target");
+  const reselectLabel = get("reselect-label");
   const confirmCurrentBtn = get("confirm-current");
   const targetCardSlot = get("target-card");
   const sourceCards = [...wrap.querySelectorAll("[data-source-card]")];
@@ -301,13 +302,20 @@ export function bindGitEdit({ repo, from = "git-projects", returnTo = "list", op
 
     branchSubtitle.textContent = branch ? `${branch} 分支同步到哪里` : "当前处于分离 HEAD，请先检出本地分支";
 
-    // confirmTarget / invalidTargets 就地提示横幅
+    // confirmTarget / invalidTargets 就地提示横幅（与下方所选候选源和按钮可用状态严格一致）
     const showInvalidBanner = Boolean(branch && (invalidExplicit || confirmPhase));
     invalidBox.hidden = !showInvalidBanner;
     if (showInvalidBanner) {
-      const currentRemoteUrl = candidateId?.fetchUrl
-        || overview.remotes?.find((r) => r.name === (selected.target?.remote || upstream?.target?.remote))?.url
-        || "尚未选择可核验远端";
+      let currentRemoteUrl;
+      if (custom) {
+        const selectedRemote = overview.remotes?.find((r) => r.name === selected.target?.remote);
+        currentRemoteUrl = !selected.target?.remote
+          ? (upstream?.identity ? "尚未选择远端（可点「使用 Git 上游」或下方选远端）" : "尚未选择远端")
+          : (candidateId?.fetchUrl || selectedRemote?.url || "所选远端地址无法核验");
+      } else {
+        currentRemoteUrl = candidateId?.fetchUrl
+          || (upstream ? "Git 上游地址无法核验" : "当前分支未配置 Git 上游");
+      }
       invalidReason.textContent = overview.status?.remoteError
         || "原显式同步目标已失效或远端地址发生变化，已暂停写入。只读刷新和仅提交不受影响。";
       invalidCompare.replaceChildren(renderGitTargetCard({
@@ -316,6 +324,9 @@ export function bindGitEdit({ repo, from = "git-projects", returnTo = "list", op
         oldUrl: overview.status?.targetIdentity?.fetchUrl || (existingTarget ? `${existingTarget.remote}/${existingTarget.branch}（原绑定已失效）` : "原目标已失效"),
         currentUrl: currentRemoteUrl,
       }));
+      reselectLabel.textContent = custom && !selected.target?.remote && upstream?.identity
+        ? "使用 Git 上游"
+        : "改选其他目标";
       confirmCurrentBtn.disabled = saving || !candidateId || !canSaveGitProjectEdit(overview, selected);
     }
 
@@ -446,11 +457,15 @@ export function bindGitEdit({ repo, from = "git-projects", returnTo = "list", op
       },
     ];
 
+    const showOldTarget = Boolean(
+      (oldTargetStr && oldTargetStr !== newTargetStr)
+      || (oldUrl && oldUrl !== newUrl),
+    );
     openGitTargetConfirmModal({
       title: "确认新的同步目标",
       description: "保存后，立即同步和定时同步都会写入下面的远端分支。请核对地址是否是你要的那一个。",
-      oldTarget: oldTargetStr && oldTargetStr !== newTargetStr ? oldTargetStr : "",
-      oldUrl: oldTargetStr && oldTargetStr !== newTargetStr ? oldUrl : "",
+      oldTarget: showOldTarget ? (oldTargetStr || "原目标") : "",
+      oldUrl: showOldTarget ? oldUrl : "",
       localBranch: branch,
       newTarget: newTargetStr,
       newUrl,
@@ -481,6 +496,10 @@ export function bindGitEdit({ repo, from = "git-projects", returnTo = "list", op
   }
 
   reselectBtn.addEventListener("click", () => {
+    if (sourceValue === "custom" && !remoteSelect.value && overview?.upstream?.identity) {
+      setSource("upstream");
+      return;
+    }
     setSource("custom");
     remoteSelect.focus?.();
   });

@@ -54,6 +54,7 @@
 }
 .gs-kind--mod { background: var(--tone-info-bg); color: var(--tone-info); }
 .gs-kind--add { background: var(--tone-success-bg); color: var(--tone-success); }
+.gs-kind--warn { background: var(--tone-warning-bg); color: var(--tone-warning); }
 .gs-kind--del { background: var(--tone-danger-bg); color: var(--tone-danger); }
 
 .file-browser__git-status { flex: none; margin-inline-start: 4px; }

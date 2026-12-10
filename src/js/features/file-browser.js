@@ -216,7 +216,9 @@ export function bindEvents({ project, embedded = false, scope = document, invoke
       if (entry.gitStatus) {
         const info = gitFileKind(entry.gitStatus);
         const tag = node("span", `file-browser__git-status gs-kind gs-kind--${info.kind}`, info.label);
-        tag.title = `Git 状态：${info.label}（${entry.gitStatus}）`;
+        tag.title = info.label === entry.gitStatus
+          ? `Git 状态：${info.label}`
+          : `Git 状态：${info.label}（${entry.gitStatus}）`;
         if (entryAction && !entry.directory) {
           tag.classList.add("file-browser__git-status--link");
           tag.addEventListener("click", (event) => {

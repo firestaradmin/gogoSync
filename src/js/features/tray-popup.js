@@ -71,6 +71,14 @@ function setFooterStatus(text, tone = "neutral") {
   status.append(span);
 }
 
+function syncTypeIndicator() {
+  if (!type) return;
+  requestAnimationFrame(() => {
+    // 触发 ui-segmented-control 的 attributeChangedCallback 重新测量当前激活项滑块位置
+    type.setAttribute("aria-label", "项目类型");
+  });
+}
+
 function updateTypeOptions() {
   const attentionCount = gitProjects.filter((repo) => gitNeedsAction(repo.status)).length;
   const key = `${attentionCount}`;
@@ -88,6 +96,7 @@ function updateTypeOptions() {
     },
   ];
   type.value = current;
+  syncTypeIndicator();
 }
 
 function createGitTrayRow(project) {
@@ -197,7 +206,10 @@ function drawGit() {
     const heading = document.createElement("li");
     heading.className = "gs-tray-section";
     heading.setAttribute("role", "presentation");
-    heading.innerHTML = `<i class="ri-alert-line gs-tone-warning" aria-hidden="true"></i>需要处理 · ${attention.length}`;
+    const warnIcon = document.createElement("i");
+    warnIcon.className = "ri-alert-line gs-tone-warning";
+    warnIcon.setAttribute("aria-hidden", "true");
+    heading.append(warnIcon, document.createTextNode(`需要处理 · ${attention.length}`));
     nodes.push(heading);
     for (const repo of attention) nodes.push(createGitTrayRow(repo));
   }
@@ -467,9 +479,11 @@ async function init() {
     search.setAttribute("placeholder", git ? "搜索仓库、路径或分支" : "搜索项目名称、路径或标签");
     search.querySelector("input").setAttribute("aria-label", search.getAttribute("placeholder"));
     setFooterStatus("");
+    syncTypeIndicator();
     draw();
     if (git && desktop?.event) void refreshGitProjects();
   });
+  document.fonts?.ready?.then(() => syncTypeIndicator()).catch(() => {});
   tagFilters.addEventListener("click", (event) => {
     const chip = event.target.closest("[data-tag]");
     if (!chip) return;

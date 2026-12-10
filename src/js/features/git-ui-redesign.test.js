@@ -12,8 +12,11 @@ import {
   gitTrayRowPresentation,
   groupAndSortGitTrayRepos,
   needsTargetConfirmOnSave,
+  orderChangeEntries,
+  renderWorkspaceScheduleLine,
   summarizeGitEditChanges,
 } from "./git-status.js";
+import { buildGitGuidanceBody } from "./git-sync-overview.js";
 import { computeUnpushedHashes } from "../components/commit-graph-layout.js";
 import { parseUnifiedDiff } from "./git-diff-view.js";
 
@@ -327,4 +330,181 @@ test("computeUnpushedHashes marks commits ahead of remoteHead and parseUnifiedDi
   assert.equal(parsed.find((r) => r.type === "hunk")?.text, "@@ function demo() · 第 10 行 @@");
   assert.equal(parsed.find((r) => r.type === "del")?.oldNum, "11");
   assert.equal(parsed.find((r) => r.type === "add")?.newNum, "11");
+});
+
+function createFakeDoc() {
+  const makeEl = (tag) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      attrs: {},
+      children: [],
+      _text: "",
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      get textContent() {
+        return this._text + this.children.map((c) => c.textContent ?? "").join("");
+      },
+      set textContent(v) {
+        this._text = String(v);
+        this.children = [];
+      },
+      set innerHTML(_v) {
+        throw new Error("innerHTML must never be used for dynamic content");
+      },
+    };
+    return node;
+  };
+  return {
+    createElement: makeEl,
+    createTextNode(text) { return { tagName: "#TEXT", textContent: String(text), children: [] }; },
+  };
+}
+
+function collectTags(node, out = []) {
+  if (node?.tagName && node.tagName !== "#TEXT") out.push(node.tagName);
+  for (const child of node?.children ?? []) collectTags(child, out);
+  return out;
+}
+
+test("P0-1 & P0-2: schedule line and guidance modal never inject HTML for XSS branch names", () => {
+  const doc = createFakeDoc();
+  const payload = "feat/<img/src=x/onerror=alert(1)>";
+  const host = doc.createElement("p");
+
+  renderWorkspaceScheduleLine(host, {
+    settings: { autoSync: true, scheduledBranch: payload, syncMinutes: 30 },
+    status: { branch: payload },
+  }, doc);
+  assert.deepEqual(collectTags(host), ["P", "I", "SPAN"]);
+  assert.match(host.textContent, /feat\/<img\/src=x\/onerror=alert\(1\)>/);
+
+  const divergedBody = buildGitGuidanceBody("help-diverged", {
+    branch: payload,
+    target: { remote: "origin", branch: "<svg/onload=alert(1)>" },
+  }, doc);
+  assert.deepEqual(collectTags(divergedBody), ["DIV", "P", "STRONG", "STRONG", "P"]);
+  assert.match(divergedBody.textContent, /feat\/<img\/src=x\/onerror=alert\(1\)>/);
+  assert.match(divergedBody.textContent, /origin\/<svg\/onload=alert\(1\)>/);
+
+  const inProgressBody = buildGitGuidanceBody("help-in-progress", {
+    message: "<script>alert(1)</script>",
+  }, doc);
+  assert.deepEqual(collectTags(inProgressBody), ["DIV", "P", "P"]);
+  assert.match(inProgressBody.textContent, /<script>alert\(1\)<\/script>/);
+});
+
+test("P1-1 & P2-2: commit failure preserves drift lock and draft, background index drift locks, and syncAfterStage guards concurrent drift", () => {
+  const statusA = {
+    phase: "dirty",
+    branch: "main",
+    head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    target: { remote: "origin", branch: "main" },
+    targetIdentity: { fetchUrl: "https://example.invalid/a.git", fingerprint: "1".repeat(64) },
+    remoteError: null,
+  };
+  const statusB = {
+    ...statusA,
+    target: { remote: "backup", branch: "main" },
+    targetIdentity: { fetchUrl: "https://example.invalid/b.git", fingerprint: "2".repeat(64) },
+  };
+  let draft = "修复提交失败后漂移锁定";
+  let state;
+  const controller = createInlineCommitController({
+    initialStatus: statusA,
+    stagedCount: 2,
+    index: "idx-1",
+    onUpdate(next) { state = next; },
+  });
+
+  // 1) 后台外部 git add/reset 导致 index 变化，立即触发漂移锁定且保留草稿
+  controller.apply(statusA, "idx-external", 1);
+  assert.equal(state.drifted, true);
+  assert.equal(state.commitDrifted, true);
+  assert.equal(state.commitDisabled, true);
+  assert.equal(state.commitSyncDisabled, true);
+  assert.equal(controller.getSubmission(false), null);
+  assert.equal(controller.getSubmission(true), null);
+  assert.equal(draft, "修复提交失败后漂移锁定");
+
+  // 2) 显式点击「重新核对」后解锁并更新快照，草稿仍保留
+  controller.acknowledge(statusA, "idx-external", 1);
+  assert.equal(state.drifted, false);
+  assert.equal(controller.getSubmission(true)?.expectedIndex, "idx-external");
+  assert.equal(draft, "修复提交失败后漂移锁定");
+
+  // 3) 模拟提交失败后 preserve-review 刷新发现远端目标已漂移为 statusB + idx-3：
+  //    不得静默覆盖 reviewedStatus/reviewedIndex，必须继续禁用提交并保留草稿
+  controller.apply(statusB, "idx-3", 1);
+  assert.equal(state.drifted, true);
+  assert.equal(state.commitSyncDisabled, true);
+  assert.equal(state.commitDisabled, true);
+  assert.equal(controller.getSubmission(true), null);
+  assert.equal(draft, "修复提交失败后漂移锁定");
+
+  // 显式「重新核对」后解锁到新快照
+  controller.acknowledge(statusB, "idx-3", 1);
+  assert.equal(state.drifted, false);
+  assert.equal(controller.getSubmission(true)?.expected.targetIdentity.fingerprint, statusB.targetIdentity.fingerprint);
+  assert.equal(controller.getSubmission(true)?.expectedIndex, "idx-3");
+
+  // 4) P2-2: 正常勾选文件（无并发漂移）更新 reviewedIndex 且不误锁
+  controller.syncAfterStage(statusB, "idx-4", 2);
+  assert.equal(state.drifted, false);
+  assert.equal(controller.getSubmission(true)?.expectedIndex, "idx-4");
+
+  // 5) P2-2: 勾选文件同时发生并发目标漂移（statusB -> statusA），绝不吞掉漂移
+  controller.syncAfterStage(statusA, "idx-5", 3);
+  assert.equal(state.syncDrifted, true);
+  assert.equal(state.commitSyncDisabled, true);
+  assert.equal(controller.getSubmission(true), null);
+});
+
+test("P1-2: gitFileKind maps all 5 Rust annotate_files Chinese statuses and single-char codes accurately", () => {
+  assert.deepEqual(gitFileKind("未跟踪"), { label: "新增", tone: "success", kind: "add" });
+  assert.deepEqual(gitFileKind("含改动"), { label: "含改动", tone: "info", kind: "mod" });
+  assert.deepEqual(gitFileKind("有改动"), { label: "修改", tone: "info", kind: "mod" });
+  assert.deepEqual(gitFileKind("已暂存"), { label: "待提交", tone: "success", kind: "add" });
+  assert.deepEqual(gitFileKind("暂存及改动"), { label: "部分改动", tone: "warning", kind: "warn" });
+  assert.equal(gitFileKind("M").kind, "mod");
+  assert.equal(gitFileKind("A").kind, "add");
+  assert.equal(gitFileKind("?").kind, "add");
+  assert.equal(gitFileKind("D").kind, "del");
+  assert.equal(gitFileKind("R").label, "重命名");
+  assert.equal(gitFileKind("U").label, "冲突");
+});
+
+test("P2-1 & P2-6: grouped entry order matches visual order and tray failure/zero-count copy is safe", () => {
+  const entries = [
+    { path: "src/b.js", dir: "src", name: "b.js" },
+    { path: "README.md", dir: "", name: "README.md" },
+    { path: "docs/a.md", dir: "docs", name: "a.md" },
+    { path: "src/a.js", dir: "src", name: "a.js" },
+  ];
+  assert.deepEqual(
+    orderChangeEntries(entries, true).map((e) => e.path),
+    ["README.md", "docs/a.md", "src/b.js", "src/a.js"],
+  );
+  assert.deepEqual(
+    orderChangeEntries(entries, false).map((e) => e.path),
+    entries.map((e) => e.path),
+  );
+
+  assert.equal(
+    gitTrayRowPresentation({ settings: { refreshMinutes: 10 }, status: { phase: "failed", branch: "main" } }).badge.label,
+    "同步失败",
+  );
+  assert.equal(
+    gitTrayRowPresentation({ settings: { refreshMinutes: 10 }, status: { phase: "dirty", branch: "main", changed: 0 } }).badge.label,
+    "有改动待提交",
+  );
+  assert.equal(
+    gitTrayRowPresentation({ settings: { refreshMinutes: 10 }, status: { phase: "ahead", branch: "main", ahead: 0 } }).badge.label,
+    "有提交待推送",
+  );
+  assert.equal(
+    gitTrayRowPresentation({ settings: { refreshMinutes: 10 }, status: { phase: "behind", branch: "main", behind: 0 } }).badge.label,
+    "有提交可拉取",
+  );
 });

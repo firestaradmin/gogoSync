@@ -1,14 +1,14 @@
 /**
  * GitChangesPanel — 待提交文件整理 ＋ 差异/全文预览 ＋ 底部固定内联提交区。
  * - 隐藏「暂存区」术语：勾选框直接映射 manage_git_project 的 stage / unstage；
- * - 支持按文件夹分组、三态全选、方向键导航与空格勾选；
- * - 保留 f7e818f 全量提交快照核对（expectedBranch/expectedHead/expectedIndex/expected）、
- *   后台刷新漂移禁用、草稿保留与 targetBlocked 时保留「仅提交」能力。
+ * - 支持按文件夹分组、三态全选、按视觉分组顺序方向键导航与空格勾选；
+ * - 勾选/取消勾选、后台刷新与提交失败均就地刷新不重挂载面板：保留焦点与草稿、
+ *   检测外部 index/分支/HEAD/目标漂移、提交失败绝不静默覆盖 reviewedStatus/reviewedIndex。
  */
 
 import { UiContextMenu } from "my-tauri-ui-kit";
 import { renderFullFilePreview, renderUnifiedDiff } from "./git-diff-view.js";
-import { createInlineCommitController, gitFileKind } from "./git-status.js";
+import { createInlineCommitController, gitFileKind, orderChangeEntries } from "./git-status.js";
 
 function el(tag, className = "", text = "") {
   const node = document.createElement(tag);
@@ -52,6 +52,8 @@ export function normalizeChangeEntries(changes = []) {
   });
 }
 
+export { orderChangeEntries };
+
 export function mountGitChangesPanel(container, {
   repo,
   read,
@@ -65,15 +67,16 @@ export function mountGitChangesPanel(container, {
   setDraft,
   getGroupByFolder,
   setGroupByFolder,
-  onSyncStatusReady,
-  onReloadRequest,
+  onSyncComplete,
   say,
 } = {}) {
   let alive = true;
   let controller = null;
   let entries = [];
+  let orderedEntries = [];
   let diffMode = "diff";
   let diffRevision = 0;
+  let syncRevision = 0;
   let submitting = false;
 
   const split = el("div", "gs-split");
@@ -166,7 +169,7 @@ export function mountGitChangesPanel(container, {
   // ---------- 辅助函数 ----------
   function currentEntry() {
     const selected = getSelectedPath?.();
-    return entries.find((item) => item.path === selected) ?? entries[0] ?? null;
+    return orderedEntries.find((item) => item.path === selected) ?? orderedEntries[0] ?? null;
   }
 
   function updateGroupButton() {
@@ -187,11 +190,12 @@ export function mountGitChangesPanel(container, {
     recheckBtn.hidden = !state.drifted;
     recheckBtn.disabled = busy;
 
-    // 当目标被阻断或同步目标漂移但「仅提交」仍合法时，主按钮切为「仅提交」并禁用菜单中的「提交并同步」
-    const syncBlockedOnly = !state.commitDisabled && state.commitSyncDisabled;
+    // 当目标被阻断、同步目标漂移或未设置同步目标（仅可本地提交）且「仅提交」仍合法时，主按钮与范围说明一致显示「仅提交」
+    const noTarget = !state.reviewedStatus?.target;
+    const commitOnlyPrimary = !state.commitDisabled && (state.commitSyncDisabled || noTarget);
     const commitLabel = commitSplit.querySelector("[data-commit-label]");
     const commitIcon = commitSplit.querySelector("[data-commit-icon]");
-    if (syncBlockedOnly) {
+    if (commitOnlyPrimary) {
       commitSplit.setAttribute("variant", "secondary");
       if (commitLabel) commitLabel.textContent = "仅提交";
       if (commitIcon) commitIcon.className = "ri-git-commit-line";
@@ -199,7 +203,11 @@ export function mountGitChangesPanel(container, {
       commitSplit.items = [
         {
           value: "commit-sync",
-          label: state.syncDrifted ? "提交并同步（目标已变化，请先重新核对）" : "提交并同步（目标未核验）",
+          label: state.syncDrifted
+            ? "提交并同步（目标已变化，请先重新核对）"
+            : noTarget
+              ? "提交并同步（未设置同步目标）"
+              : "提交并同步（目标未核验）",
           icon: "ri-upload-cloud-2-line",
           disabled: true,
         },
@@ -273,15 +281,33 @@ export function mountGitChangesPanel(container, {
     }
   }
 
-  function renderFileList() {
+  function renderFileList({ preserveFocus = false } = {}) {
     const grouped = getGroupByFolder?.() !== false;
     updateGroupButton();
 
-    const stagedCount = entries.filter((item) => item.isStaged).length;
-    const total = entries.length;
-    countLabel.innerHTML = total
-      ? `本次提交 <b>${stagedCount}</b> / ${total} 个文件`
-      : "没有待提交改动";
+    let focusSnapshot = null;
+    if (preserveFocus && filesList.contains(document.activeElement)) {
+      const checkHost = document.activeElement.closest("ui-checkbox[data-file-check]");
+      const latestHost = document.activeElement.closest("[data-stage-latest]");
+      if (checkHost) focusSnapshot = { kind: "check", path: checkHost.dataset.fileCheck };
+      else if (latestHost) focusSnapshot = { kind: "latest", path: latestHost.dataset.stageLatest };
+      else if (document.activeElement === filesList) focusSnapshot = { kind: "list" };
+    }
+    const prevScrollTop = filesList.scrollTop;
+
+    orderedEntries = orderChangeEntries(entries, grouped);
+    const stagedCount = orderedEntries.filter((item) => item.isStaged).length;
+    const total = orderedEntries.length;
+
+    if (total) {
+      countLabel.replaceChildren(
+        document.createTextNode("本次提交 "),
+        el("b", "", String(stagedCount)),
+        document.createTextNode(` / ${total} 个文件`),
+      );
+    } else {
+      countLabel.textContent = "没有待提交改动";
+    }
     selectAllBox.checked = total > 0 && stagedCount === total;
     queueMicrotask(() => {
       const input = selectAllBox.querySelector("input");
@@ -354,25 +380,39 @@ export function mountGitChangesPanel(container, {
     };
 
     if (grouped) {
-      const byDir = new Map();
-      for (const entry of entries) {
-        const key = entry.dir || ".";
-        if (!byDir.has(key)) byDir.set(key, []);
-        byDir.get(key).push(entry);
-      }
-      const sortedDirs = [...byDir.keys()].sort((a, b) => (a === "." ? -1 : b === "." ? 1 : a.localeCompare(b)));
-      for (const dir of sortedDirs) {
-        const heading = el("div", "gs-group");
-        heading.append(iconEl("ri-folder-3-line"), el("span", "gs-ellipsis", dir === "." ? "仓库根目录" : dir));
-        heading.title = dir === "." ? "仓库根目录" : dir;
-        fragment.append(heading);
-        for (const entry of byDir.get(dir)) appendRow(entry);
+      let lastDir = null;
+      for (const entry of orderedEntries) {
+        const dirKey = entry.dir || ".";
+        if (dirKey !== lastDir) {
+          lastDir = dirKey;
+          const heading = el("div", "gs-group");
+          heading.append(iconEl("ri-folder-3-line"), el("span", "gs-ellipsis", dirKey === "." ? "仓库根目录" : dirKey));
+          heading.title = dirKey === "." ? "仓库根目录" : dirKey;
+          fragment.append(heading);
+        }
+        appendRow(entry);
       }
     } else {
-      for (const entry of entries) appendRow(entry);
+      for (const entry of orderedEntries) appendRow(entry);
     }
 
     filesList.replaceChildren(fragment);
+    filesList.scrollTop = prevScrollTop;
+
+    if (focusSnapshot) {
+      if (focusSnapshot.kind === "check") {
+        const nextCb = filesList.querySelector(`ui-checkbox[data-file-check="${CSS.escape(focusSnapshot.path)}"]`);
+        if (nextCb) nextCb.focus();
+        else filesList.focus();
+      } else if (focusSnapshot.kind === "latest") {
+        const nextBtn = filesList.querySelector(`[data-stage-latest="${CSS.escape(focusSnapshot.path)}"]`);
+        if (nextBtn) nextBtn.focus();
+        else filesList.querySelector(`ui-checkbox[data-file-check="${CSS.escape(focusSnapshot.path)}"]`)?.focus();
+      } else if (focusSnapshot.kind === "list") {
+        filesList.focus();
+      }
+    }
+
     if (active) void loadPreview(active);
   }
 
@@ -386,22 +426,66 @@ export function mountGitChangesPanel(container, {
     void loadPreview(entry);
   }
 
+  /**
+   * 就地向后端重读 { changes, status, index }，不销毁面板、不丢失草稿与焦点。
+   * mode:
+   * - "initial"         : 首次加载，建立控制器与 reviewedStatus/reviewedIndex
+   * - "preserve-review" : 后台刷新或提交失败，保持原 reviewedStatus/reviewedIndex 并检测漂移
+   * - "after-stage"     : 用户主动勾选/取消勾选后，仅在无并发漂移时更新 reviewedIndex
+   * - "acknowledge"     : 用户显式点击「重新核对」后更新 reviewedStatus/reviewedIndex
+   */
+  async function syncFromBackend({ mode = "preserve-review", preserveFocus = true } = {}) {
+    const rev = ++syncRevision;
+    try {
+      const { changes, status, index } = await read({ kind: "changes" });
+      if (!alive || rev !== syncRevision) return;
+      entries = normalizeChangeEntries(changes);
+      const stagedCount = entries.filter((item) => item.isStaged).length;
+      renderFileList({ preserveFocus });
+      if (!controller || mode === "initial") {
+        controller?.dispose();
+        controller = createInlineCommitController({
+          initialStatus: status,
+          stagedCount,
+          index,
+          onUpdate: syncCommitUI,
+        });
+        syncCommitUI(controller.getState());
+      } else if (mode === "acknowledge") {
+        controller.acknowledge(status, index, stagedCount);
+      } else if (mode === "after-stage") {
+        controller.syncAfterStage(status, index, stagedCount);
+      } else {
+        controller.apply(status, index, stagedCount);
+      }
+      onSyncComplete?.(status);
+    } catch (error) {
+      if (alive && rev === syncRevision) {
+        if (!controller) {
+          countLabel.textContent = "读取改动失败";
+          filesList.replaceChildren(el("p", "gs-diff__empty", String(error)));
+        } else {
+          say?.(String(error));
+        }
+      }
+    }
+  }
+
   async function toggleSingleFile(entry, nextChecked) {
     setSelectedPath?.(entry.path);
     const kind = nextChecked ? "stage" : "unstage";
     const label = nextChecked ? "正在纳入提交…" : "正在移出本次提交…";
     try {
-      await run(label, () => mutation({ kind, path: entry.path }), () => {});
+      await run(label, () => mutation({ kind, path: entry.path }), () => {}, { refreshMode: "stage" });
     } catch {
-      // run() 已播报错误，重新同步勾选框状态
-      if (alive) renderFileList();
+      if (alive) renderFileList({ preserveFocus: true });
     }
   }
 
   async function toggleAllFiles(stageAll) {
     const targets = stageAll
-      ? entries.filter((entry) => !entry.isStaged || entry.partiallyStaged)
-      : entries.filter((entry) => entry.isStaged);
+      ? orderedEntries.filter((entry) => !entry.isStaged || entry.partiallyStaged)
+      : orderedEntries.filter((entry) => entry.isStaged);
     if (!targets.length) return;
     const kind = stageAll ? "stage" : "unstage";
     const label = stageAll ? "正在勾选全部文件…" : "正在取消勾选全部文件…";
@@ -410,9 +494,9 @@ export function mountGitChangesPanel(container, {
         for (const item of targets) {
           await mutation({ kind, path: item.path });
         }
-      }, () => {});
+      }, () => {}, { refreshMode: "stage" });
     } catch {
-      if (alive) renderFileList();
+      if (alive) renderFileList({ preserveFocus: true });
     }
   }
 
@@ -432,21 +516,22 @@ export function mountGitChangesPanel(container, {
     submitting = true;
     syncCommitUI(controller.getState());
     try {
-      await run(sync ? "正在提交并同步…" : "正在提交…", () => mutation({
-        kind: "commitReviewed",
-        message,
-        expectedBranch: submission.expectedBranch,
-        expectedHead: submission.expectedHead,
-        expectedIndex: submission.expectedIndex,
-        sync,
-        expected: submission.expected,
-      }), () => {
-        // 仅在提交真正成功后清空草稿；失败时草稿完整保留！
+      await run(sync ? "正在提交并同步…" : "正在提交…", async () => {
+        const res = await mutation({
+          kind: "commitReviewed",
+          message,
+          expectedBranch: submission.expectedBranch,
+          expectedHead: submission.expectedHead,
+          expectedIndex: submission.expectedIndex,
+          sync,
+          expected: submission.expected,
+        });
         setDraft?.("");
         if (alive) msgArea.value = "";
-      });
+        return res;
+      }, () => {}, { refreshMode: "commit" });
     } catch {
-      // 提交失败时保留草稿并维持漂移/状态校验
+      // 提交失败时保留草稿；run() 已通过 preserve-review 就地同步最新 status/index 保持漂移锁定
     } finally {
       submitting = false;
       if (alive && controller) syncCommitUI(controller.getState());
@@ -475,7 +560,7 @@ export function mountGitChangesPanel(container, {
   });
 
   recheckBtn.addEventListener("click", () => {
-    onReloadRequest?.();
+    void syncFromBackend({ mode: "acknowledge", preserveFocus: true });
   });
 
   selectAllBox.addEventListener("change", () => {
@@ -484,7 +569,7 @@ export function mountGitChangesPanel(container, {
 
   groupBtn.addEventListener("click", () => {
     setGroupByFolder?.(!(getGroupByFolder?.() !== false));
-    renderFileList();
+    renderFileList({ preserveFocus: true });
   });
 
   moreBtn.addEventListener("click", () => {
@@ -499,13 +584,13 @@ export function mountGitChangesPanel(container, {
         {
           label: "全部勾选",
           icon: "ri-checkbox-multiple-line",
-          disabled: !canEdit || !entries.length,
+          disabled: !canEdit || !orderedEntries.length,
           onClick: () => void toggleAllFiles(true),
         },
         {
           label: "全部取消勾选",
           icon: "ri-checkbox-blank-line",
-          disabled: !canEdit || !entries.some((item) => item.isStaged),
+          disabled: !canEdit || !orderedEntries.some((item) => item.isStaged),
           onClick: () => void toggleAllFiles(false),
         },
         { divider: true },
@@ -548,21 +633,21 @@ export function mountGitChangesPanel(container, {
     }).catch((error) => say?.(String(error)));
   });
 
-  // 文件列表键盘导航：上下键移动、空格勾选
+  // 文件列表键盘导航：严格按视觉渲染顺序（orderedEntries）移动、空格勾选
   filesList.addEventListener("keydown", (event) => {
-    if (!entries.length) return;
+    if (!orderedEntries.length) return;
     const active = currentEntry();
-    const idx = Math.max(0, entries.findIndex((item) => item.path === active?.path));
+    const idx = Math.max(0, orderedEntries.findIndex((item) => item.path === active?.path));
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      const next = entries[Math.min(entries.length - 1, idx + 1)];
+      const next = orderedEntries[Math.min(orderedEntries.length - 1, idx + 1)];
       if (next) {
         selectRow(next);
         filesList.querySelector(`[data-file-path="${CSS.escape(next.path)}"]`)?.scrollIntoView({ block: "nearest" });
       }
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      const prev = entries[Math.max(0, idx - 1)];
+      const prev = orderedEntries[Math.max(0, idx - 1)];
       if (prev) {
         selectRow(prev);
         filesList.querySelector(`[data-file-path="${CSS.escape(prev.path)}"]`)?.scrollIntoView({ block: "nearest" });
@@ -576,32 +661,10 @@ export function mountGitChangesPanel(container, {
   });
 
   // ---------- 初始加载 ----------
-  void (async () => {
-    try {
-      const { changes, status, index } = await read({ kind: "changes" });
-      if (!alive) return;
-      entries = normalizeChangeEntries(changes);
-      const stagedCount = entries.filter((item) => item.isStaged).length;
-      renderFileList();
-      controller = createInlineCommitController({
-        initialStatus: status,
-        stagedCount,
-        index,
-        onUpdate: syncCommitUI,
-      });
-      syncCommitUI(controller.getState());
-      onSyncStatusReady?.((nextStatus) => {
-        if (alive && controller) controller.apply(nextStatus);
-      });
-    } catch (error) {
-      if (alive) {
-        countLabel.textContent = "读取改动失败";
-        filesList.replaceChildren(el("p", "gs-diff__empty", String(error)));
-      }
-    }
-  })();
+  void syncFromBackend({ mode: "initial", preserveFocus: false });
 
   return {
+    syncFromBackend,
     syncControls() {
       if (alive && controller) syncCommitUI(controller.getState());
     },

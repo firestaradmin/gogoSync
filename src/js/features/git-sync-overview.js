@@ -25,18 +25,38 @@ function iconEl(name, extraClass = "") {
   return icon;
 }
 
+export function buildGitGuidanceBody(kind, status, doc = document) {
+  const isInProgress = kind === "help-in-progress";
+  const wrap = doc.createElement("div");
+  wrap.className = "git-form";
+  const p1 = doc.createElement("p");
+  const p2 = doc.createElement("p");
+  p2.className = "gs-muted";
+  if (isInProgress) {
+    p1.textContent = status?.message || "当前仓库存在尚未完成的合并、变基或 cherry-pick 操作。";
+    p2.textContent = "请在终端或 Git 客户端中解决冲突并完成（或中止）当前操作，然后回到此处点击「刷新」。";
+  } else {
+    const branchStrong = doc.createElement("strong");
+    branchStrong.textContent = status?.branch || "";
+    const targetStrong = doc.createElement("strong");
+    targetStrong.textContent = gitTarget(status);
+    p1.append(
+      doc.createTextNode("本地分支 "),
+      branchStrong,
+      doc.createTextNode(" 与远端 "),
+      targetStrong,
+      doc.createTextNode(" 各自产生了新提交，无法直接快进同步。"),
+    );
+    p2.textContent = "建议在终端或 Git 客户端中先执行合并（merge）或变基（rebase），解决可能的文件冲突后，回到 gogoSync 点击「刷新」即可继续推送。";
+  }
+  wrap.append(p1, p2);
+  return wrap;
+}
+
 export function openGitGuidanceModal(kind, status) {
   const isInProgress = kind === "help-in-progress";
   const title = isInProgress ? "处理未完成的 Git 操作" : "处理本地与远端分叉";
-  const body = isInProgress
-    ? `<div class="git-form">
-        <p>${status?.message || "当前仓库存在尚未完成的合并、变基或 cherry-pick 操作。"}</p>
-        <p class="gs-muted">请在终端或 Git 客户端中解决冲突并完成（或中止）当前操作，然后回到此处点击「刷新」。</p>
-      </div>`
-    : `<div class="git-form">
-        <p>本地分支 <strong>${status?.branch || ""}</strong> 与远端 <strong>${gitTarget(status)}</strong> 各自产生了新提交，无法直接快进同步。</p>
-        <p class="gs-muted">建议在终端或 Git 客户端中先执行合并（merge）或变基（rebase），解决可能的文件冲突后，回到 gogoSync 点击「刷新」即可继续推送。</p>
-      </div>`;
+  const body = buildGitGuidanceBody(kind, status);
   openModal({
     title,
     size: "sm",
@@ -198,7 +218,12 @@ export function createGitSyncOverview(container, {
         if (nextSpec.variant && nextSpec.variant !== "default") btn.setAttribute("variant", nextSpec.variant);
         btn.disabled = Boolean(working);
         btn.dataset.gitWrite = "";
-        btn.innerHTML = `${nextSpec.icon ? `<i slot="icon" class="${nextSpec.icon}" aria-hidden="true"></i>` : ""}${nextSpec.label}`;
+        if (nextSpec.icon) {
+          const glyph = iconEl(nextSpec.icon);
+          glyph.setAttribute("slot", "icon");
+          btn.append(glyph);
+        }
+        btn.append(document.createTextNode(nextSpec.label));
         btn.addEventListener("click", () => {
           switch (nextSpec.action) {
             case "sync": onSync?.(); break;
