@@ -107,11 +107,11 @@ export const mountOrganize = createBatchView({
         <div class="gs-org-size-row">
           <div class="gs-field">
             <span class="gs-field__label">最小大小</span>
-            <ui-input data-field="minimum" aria-label="最小大小" type="number" min="0" placeholder="不限"></ui-input>
+            <ui-stepper data-field="minimum" variant="arrows" allow-empty aria-label="最小大小" min="0" placeholder="不限"></ui-stepper>
           </div>
           <div class="gs-field">
             <span class="gs-field__label">最大大小</span>
-            <ui-input data-field="maximum" aria-label="最大大小" type="number" min="0" placeholder="不限"></ui-input>
+            <ui-stepper data-field="maximum" variant="arrows" allow-empty aria-label="最大大小" min="0" placeholder="不限"></ui-stepper>
           </div>
           <div class="gs-field">
             <span class="gs-field__label">单位</span>

@@ -371,7 +371,7 @@
 }
 .gs-org-size-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 92px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 82px;
   gap: 6px;
   align-items: end;
 }

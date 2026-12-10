@@ -157,11 +157,11 @@ export function render() {
                 </div>
                 <div class="gs-field">
                   <span class="gs-field__label">裁剪宽度</span>
-                  <ui-stepper data-number="cropWidth" aria-label="裁剪宽度" value="" min="1" max="8192" placeholder="自动"></ui-stepper>
+                  <ui-stepper data-number="cropWidth" aria-label="裁剪宽度" allow-empty value="" min="1" max="8192" placeholder="自动"></ui-stepper>
                 </div>
                 <div class="gs-field">
                   <span class="gs-field__label">裁剪高度</span>
-                  <ui-stepper data-number="cropHeight" aria-label="裁剪高度" value="" min="1" max="8192" placeholder="自动"></ui-stepper>
+                  <ui-stepper data-number="cropHeight" aria-label="裁剪高度" allow-empty value="" min="1" max="8192" placeholder="自动"></ui-stepper>
                 </div>
               </div>
             </div>

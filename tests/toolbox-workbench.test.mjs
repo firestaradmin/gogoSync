@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { syncVerificationModeDisabled } from "../src/js/features/file-verification.js";
@@ -332,4 +333,16 @@ test("P2-4 regression: toolbox-history enforces icon class whitelist when deseri
   assert.equal(tasks[0].icon, "ri-edit-2-line");
   assert.equal(tasks[1].icon, "ri-tools-line");
   assert.equal(tasks[2].icon, "ri-shield-check-line");
+});
+
+test("organize size bounds and image crop dimensions use allow-empty ui-stepper instead of native type=number inputs", () => {
+  const organizeSrc = readFileSync(new URL("../src/js/features/file-toolbox/organize.js", import.meta.url), "utf8");
+  const imagesSrc = readFileSync(new URL("../src/js/features/tool-images.js", import.meta.url), "utf8");
+
+  assert.doesNotMatch(organizeSrc, /type=["']number["']/);
+  assert.match(organizeSrc, /<ui-stepper[^>]*data-field="minimum"[^>]*allow-empty[^>]*placeholder="不限"/);
+  assert.match(organizeSrc, /<ui-stepper[^>]*data-field="maximum"[^>]*allow-empty[^>]*placeholder="不限"/);
+  assert.doesNotMatch(imagesSrc, /type=["']number["']/);
+  assert.match(imagesSrc, /<ui-stepper[^>]*data-number="cropWidth"[^>]*allow-empty/);
+  assert.match(imagesSrc, /<ui-stepper[^>]*data-number="cropHeight"[^>]*allow-empty/);
 });
