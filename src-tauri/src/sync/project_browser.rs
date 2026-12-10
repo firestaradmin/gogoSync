@@ -31,10 +31,13 @@ pub enum Preview {
     Unavailable { message: &'static str },
 }
 
-pub(super) fn visible_name(name: &str) -> bool {
-    !name.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".git")
-        && !engine::is_internal(name)
-        && engine::validate_segment(name).is_ok()
+pub(crate) fn is_protected_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches([' ', '.']);
+    trimmed.eq_ignore_ascii_case(".git") || engine::is_internal(trimmed)
+}
+
+pub(crate) fn visible_name(name: &str) -> bool {
+    !is_protected_name(name) && engine::validate_segment(name).is_ok()
 }
 
 pub(super) fn resolve(root: &folder::Folder, segments: &[String]) -> Result<PathBuf> {
