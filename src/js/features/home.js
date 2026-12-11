@@ -16,6 +16,7 @@ import { filterHomeProjects, formatRelativeTime, gitNeedsAction, gitProjectsChan
 import { createSyncCardShell } from "./sync-card-shell.js";
 import { createDebouncedScheduler } from "./toolbox-workbench.js";
 import { createKeyedCardPool, reconcileSectionChildren } from "./home-cards.js";
+import { createHomeFilterController } from "./home-filter-state.js";
 export { createKeyedCardPool, reconcileSectionChildren };
 
 const invoke = (command, args) => ipc.invoke(command, args);
@@ -138,14 +139,17 @@ export function bindEvents({ pinnedOnly = false, syncOnly = false } = {}) {
   search.querySelector("input")?.setAttribute("aria-label", syncOnly ? "搜索同步项目或本地路径" : "搜索项目、路径或分支");
   const busy = new Map();
   const imageCache = new Map();
-  const selectedTags = new Set();
+  const filterState = createHomeFilterController({ pinnedOnly, syncOnly });
+  const selectedTags = filterState.selectedTags;
   const selectedProjects = new Set();
-  let activeType = syncOnly ? "sync" : "all";
+  let activeType = filterState.getType();
   let typeChoicesKey = "";
   let selecting = false;
   let projects = [];
   let gitProjects = [];
   let savedTags = [];
+  let projectsLoaded = false;
+  let tagsLoaded = pinnedOnly;
   let revision = 0;
   let unlisten;
   let unlistenGit;
@@ -329,11 +333,9 @@ export function bindEvents({ pinnedOnly = false, syncOnly = false } = {}) {
     }
     const options = [...tags].sort(([, left], [, right]) => left.localeCompare(right, "zh-CN"));
     const key = JSON.stringify(options);
+    const pruned = projectsLoaded && tagsLoaded ? filterState.pruneMissingTags(tags) : false;
     if (key !== tagChoices) {
       tagChoices = key;
-      for (const tag of selectedTags) {
-        if (!tags.has(tag)) selectedTags.delete(tag);
-      }
       tagFilter.replaceChildren(...options.map(([value, label]) => {
         const chip = document.createElement("ui-tag");
         chip.setAttribute("variant", "filter");
@@ -347,6 +349,7 @@ export function bindEvents({ pinnedOnly = false, syncOnly = false } = {}) {
     tagFilter.hidden = hideTags;
     filterSep.hidden = syncOnly || hideTags;
     updateTagSelection();
+    return pruned;
   }
 
   function updateTagSelection() {
@@ -551,6 +554,7 @@ export function bindEvents({ pinnedOnly = false, syncOnly = false } = {}) {
       const updated = await invoke("list_sync_projects");
       if (request === revision && grid.isConnected) {
         projects = pinnedOnly ? updated.filter(({ pinned }) => pinned) : updated;
+        projectsLoaded = true;
         const ids = new Set(projects.map(({ id }) => id));
         for (const id of selectedProjects) if (!ids.has(id)) selectedProjects.delete(id);
         updateTags();
@@ -847,6 +851,7 @@ export function bindEvents({ pinnedOnly = false, syncOnly = false } = {}) {
     startBatch(projects.filter(({ id }) => selectedProjects.has(id)), mode);
   }
 
+  updateTypeChips();
   if (!ipc.isDesktop()) {
     entryMenu?.setAttribute("disabled", "");
     message("请打开桌面应用来连接目录并运行同步。", false);
@@ -898,18 +903,14 @@ export function bindEvents({ pinnedOnly = false, syncOnly = false } = {}) {
 
   search.addEventListener("input", () => searchScheduler.schedule());
   typeFilter?.addEventListener("change", (event) => {
-    activeType = event.detail.value || "all";
-    if (activeType === "git") selectedTags.clear();
+    activeType = filterState.setType(event.detail.value || "all");
     searchScheduler.cancel();
     draw();
   });
   tagFilter.addEventListener("click", (event) => {
     const chip = event.target.closest("[data-tag]");
     if (!chip) return;
-    const tag = chip.dataset.tag;
-    if (!tag) selectedTags.clear();
-    else if (selectedTags.has(tag)) selectedTags.delete(tag);
-    else selectedTags.add(tag);
+    filterState.toggleTag(chip.dataset.tag);
     updateTagSelection();
     searchScheduler.cancel();
     draw();
@@ -918,8 +919,14 @@ export function bindEvents({ pinnedOnly = false, syncOnly = false } = {}) {
     void invoke("list_sync_tags").then((tags) => {
       if (!grid.isConnected) return;
       savedTags = tags;
-      updateTags();
-    }).catch((error) => console.error("[sync] 无法读取标签", error));
+      tagsLoaded = true;
+      if (updateTags() && projectsLoaded) draw();
+    }).catch((error) => {
+      console.error("[sync] 无法读取标签", error);
+      if (!grid.isConnected) return;
+      tagsLoaded = true;
+      if (updateTags() && projectsLoaded) draw();
+    });
   }
   grid.addEventListener("contextmenu", openTitleMenu);
   grid.addEventListener("keydown", (event) => {
