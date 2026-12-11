@@ -179,6 +179,92 @@ fn copy_from_pinned_handle(source: &mut fs::File, target: &Path) -> Result<Strin
 }
 
 #[cfg(windows)]
+fn require_no_named_streams_on_handle(file: &fs::File) -> Result<()> {
+    use std::ffi::OsString;
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{FileStreamInfo, GetFileInformationByHandleEx, FILE_STREAM_INFO},
+    };
+
+    const ERROR_HANDLE_EOF: i32 = 38;
+    const ERROR_MORE_DATA: i32 = 234;
+
+    let name_offset = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
+    let mut capacity_bytes = 4096usize;
+    let buffer = loop {
+        let mut buf = vec![0u64; capacity_bytes.div_ceil(size_of::<u64>())];
+        let byte_len = buf.len() * size_of::<u64>();
+        let result = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileStreamInfo,
+                buf.as_mut_ptr().cast(),
+                byte_len as u32,
+            )
+        };
+        match result {
+            Ok(()) => break buf,
+            Err(error) => {
+                let code = error.code().0 & 0xffff;
+                if code == ERROR_HANDLE_EOF {
+                    return Ok(());
+                }
+                if code == ERROR_MORE_DATA && capacity_bytes < 1024 * 1024 {
+                    capacity_bytes *= 2;
+                    continue;
+                }
+                bail!(
+                    "无法确认源文件是否包含 NTFS 命名数据流（Alternate Data Streams），已保留源文件以防数据丢失：{error}"
+                );
+            }
+        }
+    };
+
+    let raw_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * size_of::<u64>())
+    };
+    let mut offset = 0usize;
+    loop {
+        if offset + size_of::<FILE_STREAM_INFO>() > raw_bytes.len() {
+            bail!("无法完整解析源文件 NTFS 数据流信息，已保留源文件以防数据丢失");
+        }
+        let info = unsafe { &*raw_bytes.as_ptr().add(offset).cast::<FILE_STREAM_INFO>() };
+        let stream_name_bytes = info.StreamNameLength as usize;
+        if stream_name_bytes == 0 && info.NextEntryOffset == 0 {
+            break;
+        }
+        if stream_name_bytes % size_of::<u16>() != 0
+            || offset + name_offset + stream_name_bytes > raw_bytes.len()
+        {
+            bail!("无法完整解析源文件 NTFS 数据流名称，已保留源文件以防数据丢失");
+        }
+        let units = stream_name_bytes / size_of::<u16>();
+        let wide = unsafe {
+            std::slice::from_raw_parts(
+                raw_bytes.as_ptr().add(offset + name_offset).cast::<u16>(),
+                units,
+            )
+        };
+        let name = OsString::from_wide(wide).to_string_lossy().into_owned();
+        if !name.eq_ignore_ascii_case("::$DATA") {
+            bail!(
+                "源文件含有 NTFS 命名数据流（{name}），当前跨卷移动仅复制默认流，已保留源文件以避免数据丢失"
+            );
+        }
+        if info.NextEntryOffset == 0 {
+            break;
+        }
+        let step = info.NextEntryOffset as usize;
+        if step == 0 || offset.checked_add(step).is_none_or(|next| next >= raw_bytes.len()) {
+            bail!("无法完整遍历源文件 NTFS 数据流列表，已保留源文件以防数据丢失");
+        }
+        offset += step;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn pin_and_copy_tree(
     source: &Path,
     target: &Path,
@@ -205,6 +291,8 @@ fn pin_and_copy_tree(
         if folder::is_link(&meta) || !meta.is_file() {
             bail!("无法操作链接或特殊文件：{}", source.display());
         }
+        // 在复制与删源前核验句柄不存在非默认 NTFS 命名流（Alternate Data Streams），防止静默丢流。
+        require_no_named_streams_on_handle(&handle)?;
         let expected_hash = copy_from_pinned_handle(&mut handle, target)?;
         let actual_hash = engine::sha256(Box::new(fs::File::open(target)?))?;
         if actual_hash != expected_hash {
@@ -218,6 +306,8 @@ fn pin_and_copy_tree(
 #[cfg(windows)]
 fn remove_pinned_source_tree(pinned: PinnedSourceTree) -> Result<()> {
     for handle in pinned.files {
+        // 删源前再次复核句柄无新增 NTFS 命名流，确保绝不静默删除带命名流的源文件。
+        require_no_named_streams_on_handle(&handle)?;
         delete_pinned_file_handle(&handle)?;
         drop(handle);
     }
@@ -691,5 +781,60 @@ fn cross_volume_move_pins_source_handle_blocks_concurrent_writer_and_keeps_late_
     assert_eq!(fs::read_to_string(dst_folder.join("copied.txt"))?, "copied");
     assert!(!src_folder.join("copied.txt").exists());
     assert_eq!(fs::read_to_string(&late_file)?, "brand-new");
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cross_volume_move_preserves_source_with_ntfs_alternate_data_stream() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dst_dir = temp.path().join("dst");
+    fs::create_dir(&dst_dir)?;
+
+    let src_file = temp.path().join("with-ads.txt");
+    fs::write(&src_file, "main-stream-body")?;
+    let mut ads_path = src_file.as_os_str().to_os_string();
+    ads_path.push(":extra:$DATA");
+    let ads_path = PathBuf::from(ads_path);
+    fs::write(&ads_path, "audit-named-stream-bytes")?;
+
+    let dst_file = dst_dir.join("with-ads.txt");
+    let err = transfer_item(&src_file, &dst_file, &dst_dir, false, true, &mut |_| {})
+        .expect_err("must refuse cross-volume move when source has NTFS named stream");
+    assert!(
+        err.to_string().contains("NTFS 命名数据流") && err.to_string().contains(":extra:$DATA"),
+        "expected ADS rejection error, got: {err:#}"
+    );
+    // 目标未产生不完整副本，源文件主数据流与命名数据流均完整保留
+    assert!(!dst_file.exists());
+    assert_eq!(fs::read_to_string(&src_file)?, "main-stream-body");
+    assert_eq!(fs::read_to_string(&ads_path)?, "audit-named-stream-bytes");
+
+    // 即使在复制之后、删源之前有人向源文件追加命名流，删源前复核也必须保留源且拒绝删源
+    let late_src = temp.path().join("late-ads.txt");
+    fs::write(&late_src, "late-main")?;
+    let mut late_ads = late_src.as_os_str().to_os_string();
+    late_ads.push(":extra:$DATA");
+    let late_ads = PathBuf::from(late_ads);
+    let late_dst = dst_dir.join("late-ads.txt");
+    let late_err = transfer_item(
+        &late_src,
+        &late_dst,
+        &dst_dir,
+        false,
+        true,
+        &mut |event| {
+            if matches!(event, TransferEvent::CheckingCopy) {
+                fs::write(&late_ads, "late-named-stream").unwrap();
+            }
+        },
+    )
+    .expect_err("must refuse deleting source when NTFS named stream appears before deletion");
+    assert!(
+        late_err.to_string().contains("无法完全移除原文件"),
+        "expected post-copy deletion guard error, got: {late_err:#}"
+    );
+    assert_eq!(fs::read_to_string(&late_src)?, "late-main");
+    assert_eq!(fs::read_to_string(&late_ads)?, "late-named-stream");
     Ok(())
 }
