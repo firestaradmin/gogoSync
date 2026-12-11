@@ -1,5 +1,5 @@
 import { version } from "../../../package.json";
-import { createAppUpdates } from "my-tauri-ui-kit/src/utils/app-updates.js";
+import { createAppUpdates } from "my-tauri-ui-kit/utils/app-updates.js";
 import { config } from "../core/config.js";
 import { hasPendingEdits, navigate } from "../core/router.js";
 import { projectBatch } from "./project-batch.js";

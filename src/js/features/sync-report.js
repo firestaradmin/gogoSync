@@ -1,4 +1,5 @@
-import { openModal } from "../components/modal.js";
+import { openDialog } from "my-tauri-ui-kit/global";
+import { ipc } from "../core/ipc.js";
 
 const metrics = [
   { count: "uploaded", action: "upload", label: "上传", icon: "ri-upload-cloud-2-line", description: "从这台电脑传到 NAS 的文件数。" },
@@ -120,7 +121,7 @@ function renderItems(items) {
 }
 
 function openReportModal(title, project, body, { files, attempt } = {}) {
-  const { panel } = openModal({
+  const { panel } = openDialog({
     title, body, size: "sm",
     onOpen({ panel }) {
       panel.classList.add("sync-report-modal");
@@ -130,10 +131,10 @@ function openReportModal(title, project, body, { files, attempt } = {}) {
       const subtitle = element("div", "", "sync-report__subtitle");
       subtitle.append(element("span", project.name));
       if (attempt != null) subtitle.append(element("time", formatSyncDate(attempt, true)));
-      panel.querySelector(".modal-title").after(subtitle);
+      panel.querySelector(".ui-dialog__title")?.after(subtitle);
     },
   });
-  panel.querySelector(".modal-close").focus({ preventScroll: true });
+  panel.querySelector(".ui-dialog__close")?.focus({ preventScroll: true });
   return panel;
 }
 
@@ -180,7 +181,7 @@ export function openSyncHistory(project) {
 
   const panel = openReportModal("同步日志", project, body);
 
-  const invoke = (command, args) => window.__TAURI__.core.invoke(command, { projectId: project.id, ...args });
+  const invoke = (command, args) => ipc.invoke(command, { projectId: project.id, ...args });
   let beforeId = null;
   let detailLoading = false;
 

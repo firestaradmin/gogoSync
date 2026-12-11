@@ -1,4 +1,5 @@
-import { openModal } from "../components/modal.js";
+import { openDialog } from "my-tauri-ui-kit/global";
+import { ipc } from "../core/ipc.js";
 import { navigate } from "../core/router.js";
 import { invokeTool } from "./toolbox-dialog.js";
 import {
@@ -82,7 +83,7 @@ function openRecoveryModal(recovery) {
   closeBtn.textContent = "我知道了";
   footer.append(closeBtn);
 
-  const modal = openModal({
+  const modal = openDialog({
     title: `待核对的中断记录（${formatCount(recovery.entries?.length ?? 0)}${recovery.more ? "+" : ""} 条）`,
     size: "lg",
     body: wrap,
@@ -289,7 +290,7 @@ export function mountToolboxHub(container) {
   }
 
   async function refreshRecovery() {
-    if (!window.__TAURI__?.core?.invoke) return;
+    if (!ipc.isDesktop()) return;
     recoveryState = { loading: true, data: recoveryState.data, error: "" };
     try {
       const data = await invokeTool("file_toolbox_recovery");

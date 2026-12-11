@@ -7,8 +7,9 @@
  * - 浏览器调试环境：降级使用 localStorage
  */
 
-import { defaultUpdateSettings, normalizeUpdateSettings } from "my-tauri-ui-kit/src/utils/update-settings.js";
-import { normalizeSidebarLayout } from "my-tauri-ui-kit/src/utils/sidebar-layout.js";
+import { defaultUpdateSettings, normalizeUpdateSettings } from "my-tauri-ui-kit/utils/update-settings.js";
+import { normalizeSidebarLayout } from "my-tauri-ui-kit/utils/sidebar-layout.js";
+import { ipc } from "./ipc.js";
 
 const FALLBACK_KEY = "gogosync:settings";
 export const CONFIG_VERSION = 1;
@@ -157,7 +158,7 @@ class Config {
 
   /** 是否为 Tauri 环境 */
   get isTauri() {
-    return typeof window !== "undefined" && !!window.__TAURI__;
+    return ipc.isDesktop();
   }
 
   /** 初始化：异步加载配置（Tauri 读 settings.json，浏览器读 localStorage） */
@@ -208,8 +209,7 @@ class Config {
 
   /** 从 settings.json 加载（Tauri 环境） */
   async #initFromFile() {
-    const { invoke } = window.__TAURI__.core;
-    const raw = await invoke("load_settings");
+    const raw = await ipc.invoke("load_settings");
     return normalizeSettings(raw ? JSON.parse(raw) : null);
   }
 
@@ -308,7 +308,7 @@ class Config {
   #persistToFile() {
     const settings = JSON.stringify(this.settings);
     this.#pendingSave = this.#pendingSave.catch(() => {}).then(() =>
-      window.__TAURI__.core.invoke("save_settings", { settings }),
+      ipc.invoke("save_settings", { settings }),
     );
     this.#pendingSave.catch((err) => console.error("[config] 保存 settings.json 失败", err));
   }

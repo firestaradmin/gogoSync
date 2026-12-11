@@ -1,6 +1,7 @@
+import { formatIpcError, ipc } from "../core/ipc.js";
+
 const active = new Map();
 const events = new EventTarget();
-const desktop = window.__TAURI__;
 const requested = new Set();
 const queued = new Set();
 
@@ -21,18 +22,18 @@ export async function stopSyncRun(id, runId, waitForStart = false) {
   requested.add(runId);
   syncProgressChanged(id);
   try {
-    const accepted = await desktop.core.invoke("stop_sync_project", { id, runId });
+    const accepted = await ipc.invoke("stop_sync_project", { id, runId });
     if (accepted) return;
   } catch (error) {
     const progress = active.get(id);
-    if (progress?.runId === runId) progress.stopError = String(error);
+    if (progress?.runId === runId) progress.stopError = formatIpcError(error);
   }
   requested.delete(runId);
   syncProgressChanged(id);
 }
 
-if (desktop?.event) {
-  void desktop.event.listen("sync-file-progress", ({ payload }) => {
+if (ipc.isDesktop()) {
+  void ipc.listen("sync-file-progress", ({ payload }) => {
     const { projectId, runId, phase } = payload;
     if (phase === "done") {
       requested.delete(runId);
@@ -92,7 +93,7 @@ export function drawSyncProgress(slot, id) {
   slot.hidden = !progress;
   if (!progress) return;
   if (!slot.firstChild) {
-    slot.innerHTML = '<div class="sync-file-progress__header"><span data-progress-stage></span><ui-button variant="ghost" size="sm" data-stop-sync>停止</ui-button></div><span data-progress-count></span><ui-progress aria-label="同步进度"></ui-progress>';
+    slot.innerHTML = '<div class="sync-file-progress__header"><span data-progress-stage></span><ui-button variant="ghost" size="sm" data-stop-sync aria-label="停止此项目的同步">停止</ui-button></div><span data-progress-count></span><ui-progress aria-label="同步进度"></ui-progress>';
     slot.querySelector("[data-stop-sync]").addEventListener("click", (event) => {
       event.stopPropagation();
       const current = active.get(id);
@@ -104,7 +105,6 @@ export function drawSyncProgress(slot, id) {
   const stop = slot.querySelector("[data-stop-sync]");
   stop.hidden = !cancellable || phase === "finalizing";
   stop.disabled = stopping;
-  stop.querySelector("button")?.setAttribute("aria-label", "停止此项目的同步");
   const stage = slot.querySelector("[data-progress-stage]");
   const counts = slot.querySelector("[data-progress-count]");
   const bar = slot.querySelector("ui-progress");

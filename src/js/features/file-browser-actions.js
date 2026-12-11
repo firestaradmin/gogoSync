@@ -1,14 +1,15 @@
-import { UiContextMenu } from "my-tauri-ui-kit";
-import { openModal } from "../components/modal.js";
+import { UiContextMenu, openDialog } from "my-tauri-ui-kit/global";
+import { ipc } from "../core/ipc.js";
 
 let clipboard;
 
 function confirmRemoval(count, submit) {
-  const { bodyEl, footerEl, close } = openModal({
-    title: "确认删除", size: "sm", body: "<p></p>",
+  const { footerEl, close } = openDialog({
+    title: "确认删除",
+    size: "sm",
+    body: `将永久删除选中的 ${count} 项本地文件或文件夹。`,
     footer: '<ui-button data-cancel variant="ghost">取消</ui-button><ui-button data-confirm variant="danger">永久删除</ui-button>',
   });
-  bodyEl.querySelector("p").textContent = `将永久删除选中的 ${count} 项本地文件或文件夹。`;
   footerEl.querySelector("[data-cancel]").addEventListener("click", close);
   footerEl.querySelector("[data-confirm]").addEventListener("click", () => { close(); void submit(); });
 }
@@ -376,10 +377,9 @@ export function bindFileActions({ page, project, entries, pane, getPath, openDir
       if (external && dragSources === sources) { dropMode = mode; nativeHint(position, false); }
     }).catch(() => {}).finally(() => { modifierRequest = false; });
   }
-  const events = window.__TAURI__?.event;
   function listen(name, handler) {
-    if (!events) return;
-    void events.listen(name, ({ payload }) => { if (alive) handler(payload); }).then(stop => alive ? listeners.push(stop) : stop()).catch(error => console.error(error));
+    if (!ipc.isDesktop()) return;
+    void ipc.listen(name, ({ payload }) => { if (alive) handler(payload); }).then(stop => alive ? listeners.push(stop) : stop()).catch(error => console.error(error));
   }
   listen("tauri://drag-enter", ({ position, paths }) => { external = true; dragSources = paths; dropMode = "auto"; lastModifierRequest = -Infinity; nativeHint(position); });
   listen("tauri://drag-over", ({ position }) => { if (external) nativeHint(position); });

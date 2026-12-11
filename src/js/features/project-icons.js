@@ -1,4 +1,5 @@
-import { openModal } from "../components/modal.js";
+import { openDialog } from "my-tauri-ui-kit/components/dialog.js";
+import { ipc } from "../core/ipc.js";
 
 const defaultIcon = "ri-folder-line";
 const imagePrefix = "data:image/png;base64,";
@@ -30,10 +31,10 @@ export function paintProjectIcon(target, icon, projectId, cache = new Map()) {
   };
   if (icon.preview) {
     displayImage(icon.value);
-  } else if (projectId && window.__TAURI__?.core) {
+  } else if (projectId && ipc.isDesktop()) {
     const key = `${projectId}:${icon.value}`;
     if (!cache.has(key)) {
-      cache.set(key, window.__TAURI__.core.invoke("read_sync_project_icon", { id: projectId, hash: icon.value }).then((encoded) => {
+      cache.set(key, ipc.invoke("read_sync_project_icon", { id: projectId, hash: icon.value }).then((encoded) => {
         if (!encoded) cache.delete(key);
         return encoded;
       }).catch(() => { cache.delete(key); return null; }));
@@ -57,8 +58,9 @@ async function makeProjectImage(file) {
 }
 
 export function openProjectIconPicker(current, onChoose, onClose) {
-  const { root, close, bodyEl, footerEl } = openModal({
+  const { root, close, bodyEl, footerEl } = openDialog({
     title: "设置项目图标",
+    html: true,
     body: `<div class="project-icon-picker">
       <ui-panel heading="自定义图片" desc="支持 PNG、JPEG、WebP、GIF、BMP、ICO 和 AVIF。动图使用静态画面。">
         <input type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.ico,.avif" hidden>

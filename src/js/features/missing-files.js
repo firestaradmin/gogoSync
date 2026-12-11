@@ -1,5 +1,4 @@
-import { UiContextMenu } from "my-tauri-ui-kit";
-import { openModal } from "../components/modal.js";
+import { UiContextMenu, openDialog } from "my-tauri-ui-kit/global";
 import { watchProjectProgress } from "./sync-progress.js";
 
 const PAGE_SIZE = 40;
@@ -58,7 +57,7 @@ function confirmDelete(files, endpoint, confirm) {
     textElement("p", "文件将移入远端的 .gogosync/trash，保留期内可从那里找回。"),
   );
   render();
-  openModal({
+  openDialog({
     title: "确认删除远端文件",
     body,
     size: "sm",
@@ -129,7 +128,7 @@ export function openMissingFiles(project, report, resolve, onComplete) {
   let stopProgress;
   const pager = createPager((step) => { page += step; renderRows(); });
   body.append(endpoint, progress, controls, list, empty, pager.element, status, failures);
-  openModal({
+  openDialog({
     title: `处理本地缺失文件 · ${project.name}`,
     body,
     size: "md",

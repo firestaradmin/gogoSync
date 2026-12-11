@@ -1,7 +1,16 @@
-import "my-tauri-ui-kit";
-import { initTrayPopup } from "my-tauri-ui-kit/src/utils/tray-popup.js";
-import { disableDefaultContextMenu } from "my-tauri-ui-kit/src/utils/webview-context-menu.js";
+// G-09：托盘弹窗轻量按需导入，不加载全量组件与 162KB 展示纹理
+import "my-tauri-ui-kit/components/tray-popup.js";
+import "my-tauri-ui-kit/components/button.js";
+import "my-tauri-ui-kit/components/icon-button.js";
+import "my-tauri-ui-kit/components/segmented-control.js";
+import "my-tauri-ui-kit/components/input.js";
+import "my-tauri-ui-kit/components/tag.js";
+import "my-tauri-ui-kit/components/progress.js";
+import "my-tauri-ui-kit/components/status-badge.js";
+import { initTrayPopup } from "my-tauri-ui-kit/utils/tray-popup.js";
+import { disableDefaultContextMenu } from "my-tauri-ui-kit/utils/webview-context-menu.js";
 import { normalizeSettings } from "../core/config.js";
+import { ipc } from "../core/ipc.js";
 import { isLocalDirectoryMissing, isRemoteDirectoryMissing, isRemotePathError, projectStatusOutcome } from "./sync-status.js";
 import { paintProjectIcon, savedProjectIcon } from "./project-icons.js";
 import { syncOutcome } from "./sync-outcome.js";
@@ -32,8 +41,7 @@ const stopBatch = panel.querySelector("[data-stop-batch]");
 const search = panel.querySelector("[data-project-search]");
 const tagFilters = panel.querySelector("[data-project-tags]");
 const type = panel.querySelector("[data-project-type]");
-const desktop = window.__TAURI__;
-const invoke = (command, args) => desktop.core.invoke(command, args);
+const invoke = (command, args) => ipc.invoke(command, args);
 const localWork = new Map();
 const iconCache = new Map();
 const selectedTags = new Set();
@@ -286,7 +294,7 @@ function draw() {
   });
   empty.hidden = visible.length > 0;
   empty.textContent = loadError || (projects.length ? "没有匹配的项目"
-    : desktop ? "暂无同步项目" : "请在桌面应用中查看同步项目。");
+    : ipc.isDesktop() ? "暂无同步项目" : "请在桌面应用中查看同步项目。");
   const activeButton = document.activeElement?.closest("[data-project-action]");
   const activeId = activeButton?.closest("[data-project]")?.dataset.project;
   const rows = visible.map((project) => {
@@ -321,7 +329,7 @@ function draw() {
   });
   list.replaceChildren(...rows);
   for (const button of list.querySelectorAll('[data-project-action="refresh"], [data-project-action="open-folder"]')) {
-    button.querySelector("button").setAttribute("aria-label", button.title);
+    button.setAttribute("aria-label", button.title);
   }
   if (activeId) {
     const button = list.querySelector(`[data-project="${CSS.escape(activeId)}"] [data-project-action="${activeButton.dataset.projectAction}"]`);
@@ -397,7 +405,7 @@ async function refreshAllGitReadOnly() {
 
 async function openGit(project, view = "auto") {
   await invoke("reveal_main_window");
-  await desktop.event.emitTo("main", gitOpenFromTray, { id: project.id, view });
+  await ipc.emitTo("main", gitOpenFromTray, { id: project.id, view });
   await invoke("hide_tray_popup");
 }
 
@@ -462,7 +470,7 @@ async function runProject(project, preview) {
 }
 
 function send(event) {
-  void desktop.event.emitTo("main", event).catch((error) => {
+  void ipc.emitTo("main", event).catch((error) => {
     setFooterStatus(String(error), "danger");
   });
 }
@@ -471,17 +479,23 @@ async function init() {
   disableDefaultContextMenu();
   updateTypeOptions();
   type.value = "sync";
-  search.querySelector("input").setAttribute("aria-label", "搜索项目名称、路径或标签");
-  search.addEventListener("input", draw);
+  search.querySelector("input")?.setAttribute("aria-label", "搜索项目名称、路径或标签");
+  let searchTimer = null;
+  search.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { searchTimer = null; draw(); }, 100);
+  });
   type.addEventListener("change", () => {
     const git = isGit();
     search.value = "";
+    clearTimeout(searchTimer);
+    searchTimer = null;
     search.setAttribute("placeholder", git ? "搜索仓库、路径或分支" : "搜索项目名称、路径或标签");
-    search.querySelector("input").setAttribute("aria-label", search.getAttribute("placeholder"));
+    search.querySelector("input")?.setAttribute("aria-label", search.getAttribute("placeholder"));
     setFooterStatus("");
     syncTypeIndicator();
     draw();
-    if (git && desktop?.event) void refreshGitProjects();
+    if (git && ipc.isDesktop()) void refreshGitProjects();
   });
   document.fonts?.ready?.then(() => syncTypeIndicator()).catch(() => {});
   tagFilters.addEventListener("click", (event) => {
@@ -512,7 +526,7 @@ async function init() {
     }
   });
 
-  if (desktop?.event) {
+  if (ipc.isDesktop()) {
     watchSyncProgress(list);
     panel.querySelector("[data-tray-open-main-header]")?.addEventListener("click", () => {
       void invoke("reveal_main_window").catch((error) => setFooterStatus(String(error), "danger"));
@@ -540,15 +554,15 @@ async function init() {
       else void runProject(project, action === "refresh");
     });
     await Promise.all([
-      desktop.event.listen("sync-projects-changed", () => {
+      ipc.listen("sync-projects-changed", () => {
         clearTimeout(refreshTimer);
         refreshTimer = setTimeout(() => void refreshProjects(), 150);
       }),
-      desktop.event.listen(gitProjectsChanged, () => {
+      ipc.listen(gitProjectsChanged, () => {
         clearTimeout(gitRefreshTimer);
         gitRefreshTimer = setTimeout(() => void refreshGitProjects(), 150);
       }),
-      desktop.event.listen("tray-popup-batch-state", ({ payload }) => {
+      ipc.listen("tray-popup-batch-state", ({ payload }) => {
         const wasRunning = queuedProjects.size > 0;
         queuedProjects = new Set(payload.pending);
         canStopBatch = payload.canStop;
@@ -562,7 +576,7 @@ async function init() {
   await initTrayPopup({
     panel,
     onShow() {
-      if (!desktop?.event) { draw(); return; }
+      if (!ipc.isDesktop()) { draw(); return; }
       send("tray-popup-request-state");
       return Promise.all([refreshProjects(), refreshGitProjects()]);
     },

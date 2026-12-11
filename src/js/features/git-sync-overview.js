@@ -3,7 +3,12 @@
  * 展示语气图标、状态句、本地 ⇄ 远端流向条（含非零 ↑/↓ 徽章与地址核验盾牌）与唯一后续操作。
  */
 
-import { openModal } from "../components/modal.js";
+let openDialogRef = null;
+if (typeof customElements !== "undefined") {
+  void import("my-tauri-ui-kit/components/dialog.js").then((mod) => {
+    openDialogRef = mod.openDialog;
+  });
+}
 import {
   formatRelativeTime,
   gitPhasePresentation,
@@ -57,15 +62,19 @@ export function openGitGuidanceModal(kind, status) {
   const isInProgress = kind === "help-in-progress";
   const title = isInProgress ? "处理未完成的 Git 操作" : "处理本地与远端分叉";
   const body = buildGitGuidanceBody(kind, status);
-  openModal({
-    title,
-    size: "sm",
-    body,
-    footer: `<ui-button data-close variant="primary">知道了</ui-button>`,
-    onOpen({ footerEl, close }) {
-      footerEl.querySelector("[data-close]").addEventListener("click", close);
-    },
-  });
+  const launch = (openDialog) => {
+    openDialog({
+      title,
+      size: "sm",
+      body,
+      footer: `<ui-button data-close variant="primary">知道了</ui-button>`,
+      onOpen({ footerEl, close }) {
+        footerEl.querySelector("[data-close]").addEventListener("click", close);
+      },
+    });
+  };
+  if (openDialogRef) launch(openDialogRef);
+  else void import("my-tauri-ui-kit/components/dialog.js").then(({ openDialog }) => launch(openDialog));
 }
 
 export function createGitSyncOverview(container, {

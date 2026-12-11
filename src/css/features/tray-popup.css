@@ -7,6 +7,14 @@
   padding: 0;
   background: var(--surface-base);
 }
+.gs-tone-success { color: var(--tone-success); }
+.gs-tone-warning { color: var(--tone-warning); }
+.gs-tone-danger { color: var(--tone-danger); }
+.gs-tone-info { color: var(--tone-info); }
+.gs-tone-neutral { color: var(--text-secondary); }
+.project-icon img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
+.project-icon.project-icon--remix { background: transparent; box-shadow: none; color: var(--project-glyph-color, white); }
+.project-icon--remix > i { font-size: var(--project-glyph-size, 22px); line-height: 1; }
 .tray-popup-page > ui-tray-popup {
   block-size: 100%;
 }

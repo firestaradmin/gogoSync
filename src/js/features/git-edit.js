@@ -6,7 +6,8 @@
  * - 完整保留 expectedIdentity 校验、跨分支重新启用门槛、无核验仅停用定时同步与目标变更确认弹窗。
  */
 
-import { openModal } from "../components/modal.js";
+import { openDialog } from "my-tauri-ui-kit/global";
+import { ipc } from "../core/ipc.js";
 import { guardNavigation, navigate } from "../core/router.js";
 import { openGitTargetConfirmModal, renderGitTargetCard } from "./git-target-confirm.js";
 import {
@@ -18,8 +19,8 @@ import {
   summarizeGitEditChanges,
 } from "./git-status.js";
 
-const core = () => window.__TAURI__?.core;
-const invoke = (command, args) => core().invoke(command, args);
+const core = () => (ipc.isDesktop() ? ipc : null);
+const invoke = (command, args) => ipc.invoke(command, args);
 const field = (root, name) => root.querySelector(`[data-${name}]`);
 
 function setOptions(select, options, value = select.value) {
@@ -34,10 +35,10 @@ function setOptions(select, options, value = select.value) {
 }
 
 function confirmDiscard(onProceed) {
-  openModal({
+  openDialog({
     title: "放弃未保存的修改？",
     size: "sm",
-    body: "<p>项目设置尚未保存，离开后修改内容将丢失。</p>",
+    body: "项目设置尚未保存，离开后修改内容将丢失。",
     footer: '<ui-button data-cancel variant="ghost">继续编辑</ui-button><ui-button data-confirm variant="danger">放弃修改</ui-button>',
     onOpen({ footerEl, close }) {
       footerEl.querySelector("[data-cancel]").addEventListener("click", close);

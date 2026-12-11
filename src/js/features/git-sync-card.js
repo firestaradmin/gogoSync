@@ -3,8 +3,8 @@
  * 复用 SyncCardShell，与普通同步卡片保持完全同构的骨架、按钮权重与相对时间格式。
  */
 
-import { UiContextMenu } from "my-tauri-ui-kit";
-import { openModal } from "../components/modal.js";
+import { UiContextMenu, openDialog } from "my-tauri-ui-kit/global";
+import { ipc } from "../core/ipc.js";
 import { createSyncCardShell } from "./sync-card-shell.js";
 import { openGitTargetConfirmModal } from "./git-target-confirm.js";
 import {
@@ -16,8 +16,7 @@ import {
 } from "./git-status.js";
 
 const protocolGitIconUrl = new URL("../../assets/icons/protocol-git.png", import.meta.url).href;
-const core = () => window.__TAURI__?.core;
-const invoke = (command, args) => core().invoke(command, args);
+const invoke = (command, args) => ipc.invoke(command, args);
 
 function renderGitProtocolIcon(container) {
   const img = document.createElement("img");
@@ -47,9 +46,10 @@ function renderGitSubtitle(container, status) {
 }
 
 function openRemoveConfirm(repo, feedback, refresh) {
-  openModal({
+  openDialog({
     title: `移除「${repo.name}」？`,
     size: "sm",
+    html: true,
     body: `<div class="git-form"><p>移除项目记录，保留本地文件和提交历史。</p><p class="git-feedback" role="status"></p></div>`,
     footer: `<ui-button data-cancel variant="ghost">取消</ui-button><ui-button data-confirm variant="danger">移除</ui-button>`,
     onOpen({ bodyEl, footerEl, close }) {
@@ -224,18 +224,17 @@ export function renderGitSyncCard(repo, {
     else if (detail.value === "history") openRepository(repo, from, "history");
   });
 
-  queueMicrotask(() => {
-    const mainBtn = split.querySelector(".ui-split-button__main button");
-    if (mainBtn && split.dataset.syncHint) mainBtn.title = split.dataset.syncHint;
-    const menuTrigger = control("more")?.querySelector("button");
-    menuTrigger?.setAttribute("aria-haspopup", "menu");
-    menuTrigger?.setAttribute("aria-label", "更多操作");
-    menuTrigger?.setAttribute("aria-expanded", "false");
-  });
+  if (split.dataset.syncHint) split.mainTitle = split.dataset.syncHint;
+  const moreBtn = control("more");
+  if (moreBtn) {
+    moreBtn.setAttribute("aria-haspopup", "menu");
+    moreBtn.setAttribute("aria-label", "更多操作");
+    moreBtn.setAttribute("aria-expanded", "false");
+  }
 
   let menu;
   function openMenu(position) {
-    const menuTrigger = control("more").querySelector("button");
+    const menuTrigger = control("more");
     menu = UiContextMenu.open({
       ...(position ?? { anchor: menuTrigger, placement: "auto" }),
       className: "git-card-menu",

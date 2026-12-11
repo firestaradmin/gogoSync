@@ -3,7 +3,7 @@
  * 供 Git 项目设置页、分支与远端写入确认及卡片发布分支共用。
  */
 
-import { openModal } from "../components/modal.js";
+import { openDialog } from "my-tauri-ui-kit/global";
 
 function el(tag, className = "", text = "") {
   const node = document.createElement(tag);
@@ -182,7 +182,7 @@ export function openGitTargetConfirmModal({
   confirmEl.textContent = confirmLabel;
   footerFrag.append(cancelEl, confirmEl);
 
-  return openModal({
+  return openDialog({
     title,
     size: "sm",
     body,

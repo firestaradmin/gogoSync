@@ -1,4 +1,4 @@
-import { initSidebarLayout } from "my-tauri-ui-kit/src/utils/sidebar-layout.js";
+import { initSidebarLayout } from "my-tauri-ui-kit/utils/sidebar-layout.js";
 import { config } from "./config.js";
 
 const NARROW_QUERY = "(max-width: 900px)";

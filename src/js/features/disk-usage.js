@@ -234,6 +234,14 @@ export function loadDiskUsage(container) {
       },
     },
   ];
+  table.rowClass = (row) => {
+    const active = hoveredBucket ?? selectedBucket;
+    return active && row?.bucket === active ? "is-disk-hl" : "";
+  };
+  table.addEventListener("row-hover", (event) => {
+    hoveredBucket = event.detail?.row?.bucket ?? null;
+    updateHighlight();
+  });
 
   function locked() {
     return !supported || runner.busy || choosing || reading;
@@ -422,10 +430,7 @@ export function loadDiskUsage(container) {
     for (const item of legend.querySelectorAll("[data-bucket]")) {
       item.classList.toggle("is-hl", item.dataset.bucket === active);
     }
-    for (const rowEl of table.querySelectorAll(".ui-data-table__row")) {
-      const rowBucket = rowEl.dataset.rowId?.split(":")[0] ?? "";
-      rowEl.classList.toggle("is-disk-hl", Boolean(active) && rowBucket === active);
-    }
+    table.refreshRowClasses();
   }
 
   function drawDistribution() {
@@ -538,13 +543,6 @@ export function loadDiskUsage(container) {
     }
 
     table.rows = rows;
-
-    // Bind hover highlight on rendered table rows
-    for (const rowEl of table.querySelectorAll(".ui-data-table__row")) {
-      const bucket = rowEl.dataset.rowId?.split(":")[0] ?? "";
-      rowEl.addEventListener("pointerenter", () => { hoveredBucket = bucket; updateHighlight(); });
-      rowEl.addEventListener("pointerleave", () => { hoveredBucket = null; updateHighlight(); });
-    }
 
     const showPager = !showCollapsedOther && (page.previousOffset != null || page.nextOffset != null);
     get("pages").hidden = !showPager;

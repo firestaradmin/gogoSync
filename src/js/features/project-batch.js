@@ -78,12 +78,13 @@ export async function runProjectBatch(projects, mode, invoke) {
   return state;
 }
 
+import { ipc } from "../core/ipc.js";
+
 export async function runTraySync() {
-  const core = window.__TAURI__?.core;
-  if (!core || traySyncRunning || projectBatch?.running) return;
+  if (!ipc.isDesktop() || traySyncRunning || projectBatch?.running) return;
 
   traySyncRunning = true;
-  const invoke = (command, args) => core.invoke(command, args);
+  const invoke = (command, args) => ipc.invoke(command, args);
   try {
     let body;
     try {
@@ -108,8 +109,7 @@ export async function runTraySync() {
 }
 
 export async function initTrayProjectActions() {
-  const desktop = window.__TAURI__;
-  if (!desktop?.event) return;
+  if (!ipc.isDesktop()) return;
 
   function publish() {
     const batch = projectBatch;
@@ -117,21 +117,21 @@ export async function initTrayProjectActions() {
       ? `${batch.stopping ? "正在停止" : batch.mode === "refresh" ? "正在刷新" : "正在同步"} · ${batch.total - batch.pending.size} / ${batch.total}`
       : summarizeProjectBatch(batch);
     const pending = batch?.running ? [...batch.pending] : [];
-    void desktop.event.emitTo("tray-popup", "tray-popup-batch-state", { status, pending, canStop: batch?.running && batch.mode === "sync", stopping: batch?.stopping })
+    void ipc.emitTo("tray-popup", "tray-popup-batch-state", { status, pending, canStop: batch?.running && batch.mode === "sync", stopping: batch?.stopping })
       .catch((error) => console.error("[tray]", error));
   }
 
   for (const event of ["start", "progress", "finish"]) projectBatchEvents.addEventListener(event, publish);
   await Promise.all([
-    desktop.event.listen("tray-popup-request-state", publish),
-    desktop.event.listen("tray-popup-stop-batch", stopProjectBatch),
-    desktop.event.listen("tray-popup-refresh-all", async () => {
-      const invoke = (command, args) => desktop.core.invoke(command, args);
+    ipc.listen("tray-popup-request-state", publish),
+    ipc.listen("tray-popup-stop-batch", stopProjectBatch),
+    ipc.listen("tray-popup-refresh-all", async () => {
+      const invoke = (command, args) => ipc.invoke(command, args);
       try {
         if (!projectBatch?.running) await runProjectBatch(await invoke("list_sync_projects"), "refresh", invoke);
       } catch (error) {
         console.error("[tray] 无法刷新项目状态", error);
-        void desktop.event.emitTo("tray-popup", "tray-popup-batch-state", {
+        void ipc.emitTo("tray-popup", "tray-popup-batch-state", {
           status: "无法刷新项目状态",
           pending: [],
         }).catch(() => {});

@@ -1,5 +1,6 @@
-import { bindSettingsSearch, settingsRow, settingsSearch, settingsSection } from "my-tauri-ui-kit/src/components/settings-layout.js";
+import { bindSettingsSearch, settingsRow, settingsSearch, settingsSection } from "my-tauri-ui-kit/utils/settings-layout.js";
 import { config } from "../core/config.js";
+import { ipc } from "../core/ipc.js";
 import { bindTags, renderTags } from "./sync-tags.js";
 
 export { settingsSearch as titlebarActions };
@@ -138,7 +139,7 @@ export function bindEvents() {
     }
   });
   intervalInput.addEventListener("blur", () => { interval.value = config.get().syncStatusIntervalMinutes; });
-  const core = window.__TAURI__?.core;
+  const core = ipc.isDesktop() ? ipc : null;
   bindTags(core);
   bindRetention(core, { name: "log", resource: "日志保留条数", argument: "limit" });
   bindRetention(core, { name: "trash", resource: "回收区保留月数", argument: "months" });

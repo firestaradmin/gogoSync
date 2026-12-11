@@ -1,7 +1,7 @@
 /**
  * settings.js - 设置视图
  * 外观设置页面包含外观、窗口背景和玻璃效果。
- * 颜色选择器（<ui-color-picker>）也复用通用 openModal（见 js/components/modal.js）。
+ * 颜色选择器（<ui-color-picker>）也复用 Kit openDialog（见 my-tauri-ui-kit/global）。
  */
 
 import {
@@ -14,11 +14,17 @@ import {
   WALLPAPER_TYPE,
   DEFAULT_SETTINGS,
 } from "../core/config.js";
-import { setTheme } from "../core/theme.js";
-import { bindSettingsSearch, settingsRow, settingsSearch, settingsSection } from "my-tauri-ui-kit/src/components/settings-layout.js";
+import { openDialog } from "my-tauri-ui-kit/global";
+import { bindSettingsSearch, settingsRow, settingsSearch, settingsSection } from "my-tauri-ui-kit/utils/settings-layout.js";
+import { ipc } from "../core/ipc.js";
+import {
+  setTheme,
+  getPresetWallpapers,
+  setWallpaper,
+  saveCustomWallpaper,
+  deleteCustomWallpaper,
+} from "../core/shell.js";
 export { settingsSearch as titlebarActions };
-import { openModal } from "../components/modal.js";
-import { getPresetWallpapers, setWallpaper, saveCustomWallpaper } from "../core/wallpaper.js";
 
 /**
  * 渲染强调色色板（含自定义颜色选择）
@@ -61,8 +67,8 @@ function resetAppearance() {
     textSecondaryBrightness: DEFAULT_SETTINGS.textSecondaryBrightness,
   }, { immediate: true });
 
-  if (oldWallpaper?.type === WALLPAPER_TYPE.CUSTOM && oldWallpaper.value && window.__TAURI__?.core?.invoke) {
-    window.__TAURI__.core.invoke("delete_wallpaper", { name: oldWallpaper.value }).catch((err) =>
+  if (oldWallpaper?.type === WALLPAPER_TYPE.CUSTOM && oldWallpaper.value && ipc.isDesktop()) {
+    deleteCustomWallpaper(oldWallpaper.value).catch((err) =>
       console.error("[settings] 清理旧壁纸失败", err)
     );
   }
@@ -165,13 +171,14 @@ function renderGlassPanel() {
 }
 
 /**
- * 打开颜色选择对话框（复用通用 openModal，使用子仓库 <ui-color-picker>）
+ * 打开颜色选择对话框（复用 Kit openDialog 与 <ui-color-picker>）
  */
 function openColorDialog({ initial = "#0ea5e9", onConfirm } = {}) {
-  openModal({
+  openDialog({
     title: "选择颜色",
     size: "sm",
     body: `<ui-color-picker></ui-color-picker>`,
+    html: true,
     footer: `
       <ui-button class="modal-cancel">取消</ui-button>
       <ui-button class="modal-confirm" variant="primary">应用</ui-button>
@@ -251,7 +258,7 @@ function bindWallpaperCards(root) {
     const file = event.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    if (window.__TAURI__?.core?.invoke) {
+    if (ipc.isDesktop()) {
       saveCustomWallpaper(file).catch((err) => console.error("[settings] 保存自定义壁纸失败", err));
     } else {
       reader.onload = () => setWallpaper(WALLPAPER_TYPE.CUSTOM, reader.result);

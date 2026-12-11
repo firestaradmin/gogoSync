@@ -7,6 +7,8 @@
     "release:prepare": "node scripts/prepare-release.mjs",
     "dev": "vite",
     "build": "vite build",
+    "test": "node scripts/run-tests.mjs",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml --locked --lib",
     "tauri": "tauri",
     "preview": "vite preview"
   },

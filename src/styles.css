@@ -1,17 +1,9 @@
 /* ============================================
-   styles.css - 样式入口
-   按「核心 → 组件 → 页面」分组引入，保证层叠顺序正确
+   styles.css - 主窗口样式入口
+   按「基础 → 组件 → 页面」分组引入，保证层叠顺序正确
    ============================================ */
 
-@import url("my-tauri-ui-kit/src/assets/webfonts/remixicon.css");
-
-/* ---------- 设计令牌（来自组件库，唯一来源） ---------- */
-@import url("my-tauri-ui-kit/src/styles/base.css");
-
-/* ---------- 核心 core ---------- */
-@import url("./css/core/base.css");
-@import url("./css/core/theme.css");
-@import url("./css/core/layout.css");
+@import url("./styles.base.css");
 
 /* ---------- 组件 components（组件外观由 Web Components 自带） ---------- */
 @import url("./css/components/components.css");
@@ -24,23 +16,4 @@
 @import url("./css/features/cards.css");
 @import url("./css/features/settings.css");
 @import url("./css/features/sync-report.css");
-@import url("./css/features/sync-progress.css");
 @import url("./css/features/toolbox-workbench.css");
-
-/* ---------- 字体注册（必须位于所有 @import 之后） ----------
-   关键字体（默认 UI 字体）在此同步加载。 */
-@font-face {
-  font-family: "HarmonyOS Sans SC";
-  src: url("my-tauri-ui-kit/src/assets/fonts/HarmonyOS_Sans_SC_Regular.woff2") format("woff2");
-  font-weight: normal;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "JetBrains Mono";
-  src: url("my-tauri-ui-kit/src/assets/fonts/JetBrainsMono-Regular.woff2") format("woff2");
-  font-weight: normal;
-  font-style: normal;
-  font-display: swap;
-}

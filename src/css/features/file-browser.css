@@ -40,6 +40,9 @@
 [data-view="tiles"] .file-browser__column { display: none; }
 .file-browser__message { color: var(--text-secondary); margin: 6px 0; overflow-wrap: anywhere; }
 .file-browser__message:empty { display: none; }
+.file-browser__batch-bar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 6px 4px; margin-block-start: 6px; border-block-start: 1px solid var(--border-color); color: var(--text-secondary); font-size: .82rem; }
+.file-browser__batch-bar[hidden] { display: none; }
+.file-browser__batch-actions { display: flex; align-items: center; gap: 6px; }
 .file-browser__preview h4 { margin: 0 0 8px; overflow-wrap: anywhere; }
 .file-browser__text { margin: 0; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-input); border-radius: var(--radius-sm); }
 .file-browser__image { display: block; max-width: 100%; max-height: 66vh; object-fit: contain; margin-inline: auto; }

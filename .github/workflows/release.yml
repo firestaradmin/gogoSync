@@ -63,7 +63,11 @@ jobs:
             assert.equal(process.env.RELEASE_TAG, "v" + version);
           '
       - run: npm ci
+      - name: Run frontend tests
+        run: npm test
       - run: rustup toolchain install stable --profile minimal
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
       - name: Build signed NSIS installer
         shell: pwsh
         env:

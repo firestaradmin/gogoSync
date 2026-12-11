@@ -1,5 +1,6 @@
 import { navigate } from "../core/router.js";
 import { pickToolPaths } from "./toolbox-dialog.js";
+import { ipc } from "../core/ipc.js";
 import { retainToolboxDropBridge } from "./toolbox-drop.js";
 import { formatBytes, formatCount, recordToolboxTask } from "./toolbox-history.js";
 import {
@@ -307,8 +308,8 @@ export function bindEvents(container = document) {
   const statusIcon = get("status-icon");
   const emptyStateEl = get("empty-state");
 
-  const core = () => window.__TAURI__?.core;
-  const invoke = (command, args) => core().invoke(command, args);
+  const core = () => (ipc.isDesktop() ? window.__TAURI__?.core : null);
+  const invoke = (command, args) => ipc.invoke(command, args);
 
   const files = new Map(); // path -> { result?, kind?, text?, thumb? }
   let active = null;

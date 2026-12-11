@@ -4,14 +4,13 @@
  */
 
 import { config } from "./core/config.js";
-import { initTheme } from "./core/theme.js";
-import { initWindowControls } from "./core/window.js";
-import { initWallpaper } from "./core/wallpaper.js";
-import { initGlassSettings } from "./core/glassSettings.js";
-import "my-tauri-ui-kit";
-import { disableDefaultContextMenu } from "my-tauri-ui-kit/src/utils/webview-context-menu.js";
-import { createGeneralSettings } from "my-tauri-ui-kit/src/utils/general-settings.js";
-import { createWindowTray } from "my-tauri-ui-kit/src/utils/window-tray.js";
+import { initTheme, initWindowControls, initWallpaper, initGlassSettings } from "./core/shell.js";
+import { ipc } from "./core/ipc.js";
+import "my-tauri-ui-kit/core";
+import { disableDefaultContextMenu } from "my-tauri-ui-kit/utils/webview-context-menu.js";
+import { createGeneralSettings } from "my-tauri-ui-kit/utils/general-settings.js";
+import { createWindowTray } from "my-tauri-ui-kit/utils/window-tray.js";
+import { createConfigBackup } from "my-tauri-ui-kit/utils/config-backup.js";
 import { hasPendingEdits, registerRoute, navigate } from "./core/router.js";
 import { initSidebar } from "./core/sidebar.js";
 import { initNavigation } from "./core/navigation.js";
@@ -21,12 +20,8 @@ import * as projectView from "./features/project.js";
 import * as fileBrowser from "./features/file-browser.js";
 import * as gitProjects from "./features/git-projects.js";
 import { gitOpenFromTray } from "./features/git-status.js";
-import * as controlsView from "./features/controls.js";
-import * as cardsView from "./features/cards.js";
 import * as syncSettingsView from "./features/sync-settings.js";
 import * as settingsView from "./features/settings.js";
-import { createConfigBackup } from "my-tauri-ui-kit/src/utils/config-backup.js";
-import { openModal } from "./components/modal.js";
 import * as updatesView from "./features/app-updates.js";
 import { initSyncNotifications } from "./features/sync-outcome.js";
 import { initSyncStatusRefresh } from "./features/sync-status.js";
@@ -35,7 +30,6 @@ import { registerToolboxRoutes } from "./features/toolbox-routes.js";
 
 const windowTray = createWindowTray({
   config,
-  openModal,
   hasPendingEdits: () => hasPendingEdits()
     || Boolean(document.querySelector(".file-browser__inline-editor, [data-tag-editor]:not([hidden])")),
   getQuitBlocker: () => projectBatch?.running ? "批量操作正在执行，请完成后再退出。" : "",
@@ -48,7 +42,6 @@ const generalSettings = createGeneralSettings({
   description: "保存应用设置、同步项目配置和日志。",
   configBackup: createConfigBackup({
     flush: () => config.flush(),
-    openModal,
     description: "备份应用设置、自定义壁纸和同步项目配置。",
     restoreMessage: "恢复会替换当前外观和项目列表。被移除项目的本机同步日志会随项目移除，项目文件会保留。当前配置会先备份到本机。",
   }),
@@ -135,9 +128,7 @@ function registerRoutes({ debugBuild = false } = {}) {
       title: "控件展示",
       navGroup: "组件示例",
       icon: "ri-tools-line",
-      render: controlsView.render,
-      bindEvents: controlsView.bindEvents,
-      titlebarActions: controlsView.titlebarActions,
+      load: () => import("./features/controls.js"),
     });
 
     registerRoute({
@@ -146,8 +137,7 @@ function registerRoutes({ debugBuild = false } = {}) {
       navGroup: "组件示例",
       subtitle: "面板与卡片容器组件示例",
       icon: "ri-layout-grid-line",
-      render: cardsView.render,
-      bindEvents: cardsView.bindEvents,
+      load: () => import("./features/cards.js"),
     });
   }
 
@@ -216,8 +206,9 @@ function registerRoutes({ debugBuild = false } = {}) {
 
 async function isDebugBuild() {
   if (import.meta.env.DEV) return true;
+  if (!ipc.isDesktop()) return false;
   try {
-    return Boolean(await window.__TAURI__?.core?.invoke("is_debug_build"));
+    return Boolean(await ipc.invoke("is_debug_build"));
   } catch {
     return false;
   }
@@ -252,9 +243,9 @@ async function init() {
 
   // 默认导航到主页
   navigate("home");
-  void window.__TAURI__?.event.listen(gitOpenFromTray, async ({ payload }) => {
+  void ipc.listen(gitOpenFromTray, async ({ payload }) => {
     try {
-      const repos = await window.__TAURI__.core.invoke("list_git_projects");
+      const repos = await ipc.invoke("list_git_projects");
       const repo = repos.find(project => project.id === payload?.id);
       if (!repo) return;
       if (payload.view === "edit") gitProjects.openEdit(repo, "git-projects", "list");

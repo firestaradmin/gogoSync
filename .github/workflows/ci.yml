@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'feat/**', 'firestaradmin/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend tests & production build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Resolve Kit revision
+        id: kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=$(git ls-tree HEAD my-tauri-ui-kit | awk '$1 == 160000 { print $3 }')
+          if [[ -n "$revision" ]]; then
+            url=$(git config -f .gitmodules --get submodule.my-tauri-ui-kit.url)
+            [[ "$url" =~ ^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git$ ]]
+            echo "repository=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v6
+        if: steps.kit.outputs.revision != ''
+        with:
+          repository: ${{ steps.kit.outputs.repository }}
+          ref: ${{ steps.kit.outputs.revision }}
+          path: my-tauri-ui-kit
+          ssh-key: ${{ secrets.KIT_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Run frontend tests
+        run: npm test
+      - name: Build frontend production bundle
+        run: npm run build
+      - name: Verify production bundle hygiene (no catalog-entries / showcase texture in main or tray entries)
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readdirSync, readFileSync } from "node:fs";
+            const assets = readdirSync("dist/assets");
+            const mainJs = assets.find((f) => /^main-.*\.js$/.test(f));
+            const trayJs = assets.find((f) => /^tray-.*\.js$/.test(f));
+            assert.ok(mainJs, "expected main entry js");
+            assert.ok(trayJs, "expected tray entry js");
+            const mainSrc = readFileSync(`dist/assets/${mainJs}`, "utf8");
+            const traySrc = readFileSync(`dist/assets/${trayJs}`, "utf8");
+            assert.doesNotMatch(mainSrc, /catalog-entries|finger_texture|ui-pokemon-card/);
+            assert.doesNotMatch(traySrc, /catalog-entries|finger_texture|ui-pokemon-card/);
+          '
+
+  rust:
+    name: Rust check & tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Resolve Kit revision
+        id: kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=$(git ls-tree HEAD my-tauri-ui-kit | awk '$1 == 160000 { print $3 }')
+          if [[ -n "$revision" ]]; then
+            url=$(git config -f .gitmodules --get submodule.my-tauri-ui-kit.url)
+            [[ "$url" =~ ^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git$ ]]
+            echo "repository=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v6
+        if: steps.kit.outputs.revision != ''
+        with:
+          repository: ${{ steps.kit.outputs.repository }}
+          ref: ${{ steps.kit.outputs.revision }}
+          path: my-tauri-ui-kit
+          ssh-key: ${{ secrets.KIT_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        # 存量 Rust 文件尚未全量 rustfmt，先作为非阻塞检查提示；全量格式化后移除 continue-on-error
+        continue-on-error: true
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+      - name: Check all targets
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib

@@ -1,7 +1,7 @@
-import { createDesktopCatalog } from "my-tauri-ui-kit/src/examples/desktop-catalog.js";
-import { openModal } from "../components/modal.js";
+import "my-tauri-ui-kit/showcase";
+import { createDesktopCatalog } from "my-tauri-ui-kit/examples/desktop-catalog.js";
 
-export const { render, bindEvents, titlebarActions } = createDesktopCatalog(openModal, {
+export const { render, bindEvents, titlebarActions } = createDesktopCatalog(undefined, {
   excluded: [
     "ui-sidebar",
     "ui-resize-divider",

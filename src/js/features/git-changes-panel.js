@@ -6,7 +6,7 @@
  *   检测外部 index/分支/HEAD/目标漂移、提交失败绝不静默覆盖 reviewedStatus/reviewedIndex。
  */
 
-import { UiContextMenu } from "my-tauri-ui-kit";
+import { UiContextMenu } from "my-tauri-ui-kit/global";
 import { renderFullFilePreview, renderUnifiedDiff } from "./git-diff-view.js";
 import { createInlineCommitController, gitFileKind, orderChangeEntries } from "./git-status.js";
 

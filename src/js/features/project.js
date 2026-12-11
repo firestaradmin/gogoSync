@@ -1,6 +1,6 @@
-import { UiContextMenu, UiToast } from "my-tauri-ui-kit";
+import { UiContextMenu, UiToast, openDialog } from "my-tauri-ui-kit/global";
 import { guardNavigation, navigate } from "../core/router.js";
-import { openModal } from "../components/modal.js";
+import { ipc } from "../core/ipc.js";
 import { editProjectIgnore } from "./project-files.js";
 import { openProjectIconPicker, paintProjectIcon, savedProjectIcon } from "./project-icons.js";
 import localIcon from "../../assets/icons/protocol-local.png";
@@ -15,7 +15,7 @@ const protocolIcons = new Map([
 
 const names = ["name", "localPath", "intervalMinutes"];
 const defaultSyncInterval = 10;
-const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
+const invoke = (command, args) => ipc.invoke(command, args);
 const refreshModes = [
   { value: "off", label: "不参与", description: "跳过项目同步设置中配置的自动刷新，仍可手动刷新。" },
   { value: "light", label: "参与", description: "按项目同步设置自动检查目录、文件属性和共享索引。" },
@@ -224,7 +224,7 @@ function bindProjectTags(form, initial = []) {
     addTag();
   });
   initial.forEach(addChoice);
-  if (window.__TAURI__?.core) {
+  if (ipc.isDesktop()) {
     invoke("list_sync_tags").then((tags) => {
       if (form.isConnected) tags.forEach(({ name }) => addChoice(name));
     }).catch((error) => console.error("[project] 无法读取已有标签", error));
@@ -398,14 +398,14 @@ export function bindEvents({ project, importExisting = false, from = "home" } = 
   }
   function onKeyDown(event) {
     if (event.key !== "Escape" || event.repeat || event.isComposing || event.defaultPrevented) return;
-    if (saveButton.disabled || UiContextMenu.current || document.querySelector(".modal-root")) return;
+    if (saveButton.disabled || UiContextMenu.current || document.querySelector("ui-dialog[open], .modal-root")) return;
     event.preventDefault();
     backToProjects();
   }
   for (const button of backButtons) button.addEventListener("click", backToProjects);
   // Check for open overlays before their document-level Escape handlers run.
   window.addEventListener("keydown", onKeyDown, true);
-  const desktop = !!window.__TAURI__?.core;
+  const desktop = ipc.isDesktop();
   let openingFolder = false;
   function updateFolderButton() {
     openFolderButton.disabled = !desktop || openingFolder || !localPathField.value.trim();
@@ -476,10 +476,10 @@ export function bindEvents({ project, importExisting = false, from = "home" } = 
     if (saveButton.disabled) return false;
     if (!hasPendingEdits()) return true;
     if (leaveDialog) return false;
-    leaveDialog = openModal({
+    leaveDialog = openDialog({
       title: "有未保存的修改",
       size: "sm",
-      body: "<p>离开前要保存对这个项目的修改吗？</p>",
+      body: "离开前要保存对这个项目的修改吗？",
       footer: `
         <ui-button data-continue variant="ghost">继续编辑</ui-button>
         <ui-button data-discard variant="danger">放弃修改</ui-button>

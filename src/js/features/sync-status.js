@@ -1,9 +1,9 @@
 import { config } from "../core/config.js";
+import { ipc } from "../core/ipc.js";
 import { getActiveRoute } from "../core/router.js";
 
 export function initSyncStatusRefresh() {
-  const core = window.__TAURI__?.core;
-  if (!core) return;
+  if (!ipc.isDesktop()) return;
   let timer;
   let running = false;
 
@@ -21,7 +21,7 @@ export function initSyncStatusRefresh() {
     clearTimeout(timer);
     running = true;
     try {
-      await core.invoke("poll_sync_statuses");
+      await ipc.invoke("poll_sync_statuses");
     } catch (error) {
       console.error("[sync] 自动检查状态失败", error);
     } finally {

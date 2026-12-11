@@ -1,4 +1,4 @@
-import { openModal } from "../components/modal.js";
+import { openDialog } from "my-tauri-ui-kit/global";
 
 export function renderTags() {
   return `<div id="sync-tag-settings" class="sync-tag-settings">
@@ -76,11 +76,12 @@ export function bindTags(core) {
 
   function confirmDelete(tag) {
     if (busy) return;
-    const { bodyEl, footerEl, close } = openModal({
-      title: "删除项目标签", size: "sm", body: "<p></p>",
+    const { footerEl, close } = openDialog({
+      title: "删除项目标签",
+      size: "sm",
+      body: `删除「${tag.name}」后，将从 ${tag.projectCount} 个项目中移除这个标签。项目及文件会保留。`,
       footer: '<ui-button data-cancel variant="ghost">取消</ui-button><ui-button data-confirm variant="danger">删除标签</ui-button>',
     });
-    bodyEl.querySelector("p").textContent = `删除「${tag.name}」后，将从 ${tag.projectCount} 个项目中移除这个标签。项目及文件会保留。`;
     footerEl.querySelector("[data-cancel]").addEventListener("click", close);
     footerEl.querySelector("[data-confirm]").addEventListener("click", () => { close(); void edit({ kind: "delete", name: tag.name }); });
   }

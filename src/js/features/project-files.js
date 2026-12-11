@@ -1,15 +1,17 @@
-import { openModal } from "../components/modal.js";
+import { openDialog } from "my-tauri-ui-kit/global";
+import { ipc } from "../core/ipc.js";
 import { watchProjectProgress } from "./sync-progress.js";
 import { isRemotePathError } from "./sync-status.js";
 
-const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
+const invoke = (command, args) => ipc.invoke(command, args);
 
 export function selectProjectDirectory({ project, restoreProject = false, onComplete }) {
   const migrating = Boolean(project) && !restoreProject;
   let stopProgress;
-  const dialog = openModal({
+  const dialog = openDialog({
     title: migrating ? "移动或重命名本地文件夹" : "恢复本地项目",
     size: "sm",
+    html: true,
     body: `<div class="project-file-dialog">
       <p>${migrating ? "可以原地改名，也可以选择同一磁盘上的其他父目录。" : "选择手动移动后的项目根目录。应用会用目录标识找回本机的原有项目配置。"}</p>
       <p data-source hidden></p>
@@ -151,7 +153,7 @@ export function manageProjectFolders(project, { localMove, localLink, remoteMove
     }
     body.append(section);
   }
-  const { close } = openModal({ title: "管理文件夹位置", size: "sm", body });
+  const { close } = openDialog({ title: "管理文件夹位置", size: "sm", body });
   for (const action of body.querySelectorAll(".project-folder-locations__action")) {
     action.querySelector("button").setAttribute("aria-describedby", action.querySelector("p").id);
   }
@@ -189,7 +191,7 @@ export function moveRemoteFolder(project, onComplete) {
   source.value = project.endpoints[0].id;
   body.querySelector("[data-move-method]").hidden = controls.length < 2;
   let stopProgress;
-  const { root, close, footerEl } = openModal({
+  const { root, close, footerEl } = openDialog({
     title: "移动或重命名远端文件夹",
     body,
     size: controls.length > 2 ? "md" : "sm",
@@ -245,10 +247,11 @@ export function moveRemoteFolder(project, onComplete) {
 
 export function chooseLocalRecovery(project, { redownload, chooseMoved, removeProject, replaceRemote }) {
   let stopProgress;
-  const { root, close, bodyEl, footerEl } = openModal({
+  const { root, close, bodyEl, footerEl } = openDialog({
     title: "本地项目目录找不到",
     onClose: () => stopProgress?.(),
     size: "sm",
+    html: true,
     body: `<div class="project-file-dialog">
       <p data-recovery-path></p>
       <div class="sync-file-progress" data-operation-progress hidden></div>
@@ -313,7 +316,7 @@ export function replaceRemotePath(project, { endpointId, onClose, onComplete }) 
   }
   endpoint.value = initial.id;
   body.querySelector("[data-choose-endpoint]").hidden = endpoints.length < 2;
-  const { root, close, bodyEl, footerEl } = openModal({
+  const { root, close, bodyEl, footerEl } = openDialog({
     title: "更换远端路径",
     size: "sm",
     onClose,
@@ -375,9 +378,10 @@ export function replaceRemotePath(project, { endpointId, onClose, onComplete }) 
 }
 
 export function editProjectIgnore(project) {
-  const { root, close, bodyEl, footerEl } = openModal({
+  const { root, close, bodyEl, footerEl } = openDialog({
     title: "编辑忽略规则",
     size: "sm",
+    html: true,
     body: `<div class="project-file-dialog">
       <p>规则保存在项目根目录的 <code>.ggsignore</code>，随项目双向同步。每行一条，匹配的路径会在两端跳过。清空并保存可取消全部忽略规则。</p>
       <label class="project-file-dialog__field">忽略规则

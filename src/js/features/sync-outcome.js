@@ -1,5 +1,6 @@
-import { UiToast } from "my-tauri-ui-kit";
+import { UiToast } from "my-tauri-ui-kit/components/toast.js";
 import { config } from "../core/config.js";
+import { ipc } from "../core/ipc.js";
 
 export function syncOutcome(report, failed = false) {
   if (failed) return { label: "同步失败", icon: "ri-error-warning-line", tone: "error" };
@@ -22,16 +23,14 @@ export function notifySyncOutcome(name, report, failed) {
   if (!syncNotifications && !syncSounds) return;
   const { label, tone } = syncOutcome(report, failed);
   if (syncNotifications) {
-    const content = document.createElement("span");
-    content.textContent = name;
-    UiToast.show({ title: label, content, type: tone, position: "top-right", sound: syncSounds, closable: true });
+    UiToast.show({ title: label, content: String(name ?? ""), type: tone, position: "top-right", sound: syncSounds, closable: true });
   } else {
     UiToast.playSound(tone === "success" ? "success" : "alert");
   }
 }
 
 export function initSyncNotifications() {
-  window.__TAURI__?.event.listen("scheduled-sync-finished", ({ payload }) => {
+  ipc.listen("scheduled-sync-finished", ({ payload }) => {
     notifySyncOutcome(payload.name, payload.report, payload.failed);
   }).catch((error) => console.error("[sync] 无法监听自动同步结果", error));
 }

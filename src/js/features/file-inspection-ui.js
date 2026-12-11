@@ -1,8 +1,9 @@
+import { ipc } from "../core/ipc.js";
 import { formatBytes as sharedFormatBytes, formatCount } from "./toolbox-history.js";
 
 export const field = (root, name) => root.querySelector(`[data-${name}]`);
-export const desktop = () => window.__TAURI__?.core;
-export const invoke = (command, args) => desktop().invoke(command, args);
+export const desktop = () => (ipc.isDesktop() ? window.__TAURI__?.core : null);
+export const invoke = (command, args) => ipc.invoke(command, args);
 export const integer = new Intl.NumberFormat("zh-CN");
 const fractional = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
 

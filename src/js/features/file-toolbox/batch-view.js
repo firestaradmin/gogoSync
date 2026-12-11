@@ -1,5 +1,6 @@
 import { navigate } from "../../core/router.js";
 import { invokeTool, pickToolPaths } from "../toolbox-dialog.js";
+import { ipc } from "../../core/ipc.js";
 import { retainToolboxDropBridge } from "../toolbox-drop.js";
 import { formatBytes, formatCount, recordToolboxTask } from "../toolbox-history.js";
 import {
@@ -453,7 +454,7 @@ export function createBatchView({
 
     function paint() {
       if (!connected()) return;
-      const unavailable = !window.__TAURI__?.core?.invoke;
+      const unavailable = !ipc.isDesktop();
       const locked = busy();
       const validationError = validate?.(values) ?? "";
       const activeError = error || validationError || page?.error || "";

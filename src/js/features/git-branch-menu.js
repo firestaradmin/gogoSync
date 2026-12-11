@@ -4,8 +4,7 @@
  * 写入类操作全部弹出带 GitTargetConfirm 核对卡的确认框。
  */
 
-import { UiContextMenu } from "my-tauri-ui-kit";
-import { openModal } from "../components/modal.js";
+import { UiContextMenu, openDialog } from "my-tauri-ui-kit/global";
 import { openGitTargetConfirmModal } from "./git-target-confirm.js";
 import { buildAddRemoteAction, gitTarget } from "./git-status.js";
 
@@ -24,9 +23,10 @@ export function createGitBranchMenu({
     const localBranches = (overview.branches ?? []).filter((item) => !item.remote && item.name !== overview.status?.branch);
     if (!localBranches.length) return;
 
-    openModal({
+    openDialog({
       title: "切换本地分支",
       size: "sm",
+      html: true,
       body: `<div class="git-form">
         <p class="gs-muted">选择要检出的本地分支。若有未提交改动可能导致切换失败。</p>
         <label>目标分支<ui-select data-branch aria-label="目标分支"></ui-select></label>
@@ -59,9 +59,10 @@ export function createGitBranchMenu({
   }
 
   function openAddRemoteModal() {
-    openModal({
+    openDialog({
       title: "添加远端",
       size: "sm",
+      html: true,
       body: `<div class="git-form">
         <label>远端名称<ui-input data-name value="origin" aria-label="远端名称"></ui-input></label>
         <label>远端地址<ui-input data-url placeholder="HTTPS、SSH 或本地仓库路径" aria-label="远端地址"></ui-input></label>
@@ -107,9 +108,10 @@ export function createGitBranchMenu({
       }, () => {}).catch(() => {});
       return;
     }
-    openModal({
+    openDialog({
       title: "检查远端更新",
       size: "sm",
+      html: true,
       body: `<div class="git-form">
         <p class="gs-muted">选择要读取提交记录的远端（只读操作，不会修改工作区文件）。</p>
         <label>远端<ui-select data-remote aria-label="远端"></ui-select></label>

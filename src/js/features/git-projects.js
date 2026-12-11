@@ -4,8 +4,8 @@
  * GitBranchMenu 与 Git 项目设置页，全面遵循批准的 UI/UX 方案与安全约束。
  */
 
-import { UiContextMenu } from "my-tauri-ui-kit";
-import { openModal } from "../components/modal.js";
+import { UiContextMenu, openDialog } from "my-tauri-ui-kit/global";
+import { ipc } from "../core/ipc.js";
 import { navigate } from "../core/router.js";
 import "../../css/features/git-commit-graph.css";
 import * as files from "./file-browser.js";
@@ -25,8 +25,8 @@ import {
   renderWorkspaceScheduleLine,
 } from "./git-status.js";
 
-const core = () => window.__TAURI__?.core;
-const invoke = (command, args) => core().invoke(command, args);
+const core = () => (ipc.isDesktop() ? ipc : null);
+const invoke = (command, args) => ipc.invoke(command, args);
 const field = (root, name) => root.querySelector(`[data-${name}]`);
 
 // 按仓库 ID 保留待提交草稿，切换分页或后台刷新均不丢失用户正在编辑的说明
@@ -84,9 +84,10 @@ export function render() {
 
 function openAddGitProjectModal({ page, refresh, feedback }) {
   let cleanupPathField;
-  openModal({
+  openDialog({
     title: "添加 Git 仓库",
     size: "sm",
+    html: true,
     body: `<div class="git-form">
       <ui-segmented-control data-mode value="import" aria-label="添加方式"></ui-segmented-control>
       <label class="gs-field"><span class="gs-field__label" data-name-label>显示名称（可选）</span><ui-input data-name></ui-input></label>
@@ -235,7 +236,7 @@ export function bindEvents({ add: beginAdd = false } = {}) {
   add.addEventListener("click", () => openAddGitProjectModal({ page, refresh, feedback }));
   void refresh();
   if (beginAdd) add.click();
-  void window.__TAURI__.event.listen(gitProjectsChanged, refresh).then((unlisten) => {
+  void ipc.listen(gitProjectsChanged, refresh).then((unlisten) => {
     if (page.isConnected) stop = unlisten;
     else unlisten();
   }).catch((error) => feedback(String(error)));
@@ -529,11 +530,8 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
 
   settingsBtn?.addEventListener("click", () => openEdit(repo, from, activeTab || "history"));
   branchMenuBtn?.addEventListener("click", () => branchMenu.openMenu(branchMenuBtn));
-  queueMicrotask(() => {
-    const trigger = branchMenuBtn?.querySelector("button");
-    trigger?.setAttribute("aria-haspopup", "menu");
-    trigger?.setAttribute("aria-expanded", "false");
-  });
+  branchMenuBtn?.setAttribute("aria-haspopup", "menu");
+  branchMenuBtn?.setAttribute("aria-expanded", "false");
 
   // 键盘快捷键：Ctrl+1/2/3 切换工作台分页
   const onKeydown = (event) => {
@@ -553,7 +551,7 @@ export function bindRepository({ repo, from = "git-projects", view: initial = "a
     void refresh().then(() => {
       if (overview && feedback.textContent === "正在读取仓库…") say("");
     });
-    void window.__TAURI__.event.listen(gitProjectsChanged, () => {
+    void ipc.listen(gitProjectsChanged, () => {
       if (!working) void refresh(false);
     }).then((unlisten) => {
       if (page.isConnected) stopListener = unlisten;

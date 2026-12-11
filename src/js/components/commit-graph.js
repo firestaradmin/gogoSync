@@ -102,8 +102,39 @@ function renderRefs(commit, isUnpushed) {
   return refs;
 }
 
+function removeNodeFromParent(node, parent) {
+  if (!node) return;
+  if (typeof node.remove === "function") {
+    node.remove();
+    return;
+  }
+  if (Array.isArray(parent?.children)) {
+    const idx = parent.children.indexOf(node);
+    if (idx >= 0) parent.children.splice(idx, 1);
+  }
+}
+
+function insertNodeAfter(parent, reference, node) {
+  if (!parent || !reference || !node) return;
+  if (typeof reference.after === "function") {
+    reference.after(node);
+    return;
+  }
+  if (typeof parent.insertBefore === "function") {
+    parent.insertBefore(node, reference.nextSibling ?? null);
+    return;
+  }
+  if (Array.isArray(parent.children)) {
+    const idx = parent.children.indexOf(reference);
+    if (idx >= 0) parent.children.splice(idx + 1, 0, node);
+    else parent.children.push(node);
+  }
+}
+
 /**
- * 紧凑 38px 提交历史图，支持点击行原位展开文件列表（renderExpanded）。
+ * 紧凑 38px 提交历史图（G-06 优化版）：
+ * - 方向键移动焦点、点击切换选中、refreshExpanded 均原位更新 DOM，不重建行与 SVG；
+ * - 仅在提交列表或未推送集合变更时重建行。
  */
 export function createCommitGraph(container, options) {
   const graphId = `commit-graph-${++nextGraphId}`;
@@ -116,6 +147,9 @@ export function createCommitGraph(container, options) {
   } = options;
   let layout = layoutCommitGraph(commits);
   let focusIndex = Math.max(0, commits.findIndex((commit) => commit.hash === selectedHash));
+  let rowEls = [];
+  let rowByHash = new Map();
+  let expandedEl = null;
 
   const viewport = element("div", "commit-graph");
   viewport.setAttribute("role", "listbox");
@@ -125,8 +159,64 @@ export function createCommitGraph(container, options) {
   viewport.append(listEl);
   container.replaceChildren(viewport);
 
-  function render() {
+  function syncFocusInPlace(nextIndex, { scroll = false } = {}) {
+    const clamped = commits.length ? Math.max(0, Math.min(commits.length - 1, nextIndex)) : 0;
+    const prevRow = rowEls[focusIndex];
+    if (prevRow && prevRow !== rowEls[clamped]) {
+      delete prevRow.dataset.focused;
+    }
+    focusIndex = clamped;
+    const active = rowEls[focusIndex];
+    if (active) {
+      active.dataset.focused = "true";
+      viewport.setAttribute("aria-activedescendant", active.id);
+      if (scroll) active.scrollIntoView?.({ block: "nearest" });
+    } else {
+      viewport.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  function syncExpandedInPlace() {
+    if (expandedEl) {
+      removeNodeFromParent(expandedEl, listEl);
+      expandedEl = null;
+    }
+    if (!selectedHash || typeof renderExpanded !== "function") return;
+    const entry = rowByHash.get(selectedHash);
+    if (!entry) return;
+    const detail = renderExpanded(entry.commit);
+    if (detail) {
+      expandedEl = detail;
+      insertNodeAfter(listEl, entry.rowEl, detail);
+    }
+  }
+
+  function setSelectedInPlace(nextHash) {
+    const prevHash = selectedHash;
+    if (prevHash && prevHash !== nextHash) {
+      const prevEntry = rowByHash.get(prevHash);
+      if (prevEntry) {
+        prevEntry.rowEl.setAttribute("aria-selected", "false");
+        prevEntry.rowEl.setAttribute("aria-expanded", "false");
+      }
+    }
+    selectedHash = nextHash;
+    if (selectedHash) {
+      const nextEntry = rowByHash.get(selectedHash);
+      if (nextEntry) {
+        nextEntry.rowEl.setAttribute("aria-selected", "true");
+        nextEntry.rowEl.setAttribute("aria-expanded", "true");
+      }
+    }
+    syncExpandedInPlace();
+  }
+
+  function renderAll() {
     const fragment = document.createDocumentFragment();
+    rowEls = [];
+    rowByHash = new Map();
+    expandedEl = null;
+
     for (let i = 0; i < layout.rows.length; i += 1) {
       const row = layout.rows[i];
       const commit = row.commit;
@@ -135,6 +225,7 @@ export function createCommitGraph(container, options) {
 
       const rowEl = element("div", "commit-graph__row");
       rowEl.id = `${graphId}-row-${i}`;
+      rowEl.dataset.index = String(i);
       if (i === focusIndex) rowEl.dataset.focused = "true";
       rowEl.setAttribute("role", "option");
       rowEl.setAttribute("aria-selected", String(isSelected));
@@ -163,19 +254,25 @@ export function createCommitGraph(container, options) {
       rowEl.append(graph, content);
       rowEl.addEventListener("click", () => {
         viewport.dataset.focusMode = "pointer";
-        focusIndex = i;
+        syncFocusInPlace(i);
         toggleSelect(i);
-        viewport.focus({ preventScroll: true });
+        viewport.focus?.({ preventScroll: true });
       });
+
+      rowEls.push(rowEl);
+      rowByHash.set(commit.hash, { rowEl, index: i, commit });
       fragment.append(rowEl);
 
       if (isSelected && typeof renderExpanded === "function") {
         const detail = renderExpanded(commit);
-        if (detail) fragment.append(detail);
+        if (detail) {
+          expandedEl = detail;
+          fragment.append(detail);
+        }
       }
     }
     listEl.replaceChildren(fragment);
-    const active = listEl.querySelector(`#${graphId}-row-${focusIndex}`);
+    const active = rowEls[focusIndex];
     if (active) viewport.setAttribute("aria-activedescendant", active.id);
     else viewport.removeAttribute("aria-activedescendant");
   }
@@ -183,8 +280,8 @@ export function createCommitGraph(container, options) {
   function toggleSelect(index) {
     const commit = commits[index];
     if (!commit) return;
-    selectedHash = selectedHash === commit.hash ? null : commit.hash;
-    render();
+    const nextHash = selectedHash === commit.hash ? null : commit.hash;
+    setSelectedInPlace(nextHash);
     onSelect(selectedHash ? commit : null);
   }
 
@@ -210,31 +307,39 @@ export function createCommitGraph(container, options) {
       return;
     } else return;
     event.preventDefault();
-    focusIndex = Math.max(0, Math.min(commits.length - 1, next));
-    render();
-    listEl.querySelector(`#${graphId}-row-${focusIndex}`)?.scrollIntoView({ block: "nearest" });
+    syncFocusInPlace(next, { scroll: true });
   });
 
-  render();
+  renderAll();
 
   return {
     update(next) {
       const focusedHash = commits[focusIndex]?.hash;
-      if ("commits" in next) {
+      const commitsChanged = "commits" in next && next.commits !== commits;
+      const unpushedChanged = "unpushedHashes" in next && next.unpushedHashes !== unpushedHashes;
+
+      if (!commitsChanged && !unpushedChanged) {
+        if ("selectedHash" in next) {
+          setSelectedInPlace(next.selectedHash);
+        }
+        return;
+      }
+
+      if (commitsChanged) {
         commits = next.commits;
         layout = layoutCommitGraph(commits);
       }
       if ("selectedHash" in next) selectedHash = next.selectedHash;
-      if ("unpushedHashes" in next) unpushedHashes = next.unpushedHashes;
+      if (unpushedChanged) unpushedHashes = next.unpushedHashes;
       const nextFocus = commits.findIndex((commit) => commit.hash === (focusedHash ?? selectedHash));
       focusIndex = Math.max(0, Math.min(commits.length - 1, nextFocus >= 0 ? nextFocus : focusIndex));
-      render();
+      renderAll();
     },
     refreshExpanded() {
-      render();
+      syncExpandedInPlace();
     },
     destroy() {
-      viewport.remove();
+      removeNodeFromParent(viewport, container);
     },
   };
 }

@@ -1,4 +1,9 @@
-import { openModal } from "../components/modal.js";
+let openDialogRef = null;
+if (typeof customElements !== "undefined") {
+  void import("my-tauri-ui-kit/components/dialog.js").then((mod) => {
+    openDialogRef = mod.openDialog;
+  });
+}
 import { navigate } from "../core/router.js";
 
 /**
@@ -402,7 +407,7 @@ export function bindWorkbenchShortcuts(container, { onPrimary, onCancel, isRunni
       return;
     }
     if (event.key === "Escape" && typeof isRunning === "function" && isRunning() && !confirmOpen) {
-      if (document.querySelector(".modal-root")) return;
+      if (document.querySelector("ui-dialog[open], .modal-root")) return;
       event.preventDefault();
       confirmOpen = true;
       const body = document.createElement("p");
@@ -417,18 +422,22 @@ export function bindWorkbenchShortcuts(container, { onPrimary, onCancel, isRunni
       stopBtn.textContent = "停止后续文件";
       footer.append(keepBtn, stopBtn);
 
-      const modal = openModal({
-        title: "停止当前任务",
-        size: "sm",
-        body,
-        footer,
-        onClose: () => { confirmOpen = false; },
-      });
-      keepBtn.addEventListener("click", () => modal.close());
-      stopBtn.addEventListener("click", () => {
-        modal.close();
-        onCancel?.();
-      });
+      const launch = (openDialog) => {
+        const modal = openDialog({
+          title: "停止当前任务",
+          size: "sm",
+          body,
+          footer,
+          onClose: () => { confirmOpen = false; },
+        });
+        keepBtn.addEventListener("click", () => modal.close());
+        stopBtn.addEventListener("click", () => {
+          modal.close();
+          onCancel?.();
+        });
+      };
+      if (openDialogRef) launch(openDialogRef);
+      else void import("my-tauri-ui-kit/components/dialog.js").then(({ openDialog }) => launch(openDialog));
     }
   };
   document.addEventListener("keydown", onKeyDown);
