@@ -49,21 +49,31 @@ jobs:
         run: npm test
       - name: Build frontend production bundle
         run: npm run build
-      - name: Verify production bundle hygiene (no catalog-entries / showcase texture in main or tray entries)
+      - name: Verify production dist hygiene (entire dist/ excludes debug catalog, showcase, and textures)
         shell: bash
         run: |
           node --input-type=module -e '
             import assert from "node:assert/strict";
-            import { readdirSync, readFileSync } from "node:fs";
-            const assets = readdirSync("dist/assets");
-            const mainJs = assets.find((f) => /^main-.*\.js$/.test(f));
-            const trayJs = assets.find((f) => /^tray-.*\.js$/.test(f));
-            assert.ok(mainJs, "expected main entry js");
-            assert.ok(trayJs, "expected tray entry js");
-            const mainSrc = readFileSync(`dist/assets/${mainJs}`, "utf8");
-            const traySrc = readFileSync(`dist/assets/${trayJs}`, "utf8");
-            assert.doesNotMatch(mainSrc, /catalog-entries|finger_texture|ui-pokemon-card/);
-            assert.doesNotMatch(traySrc, /catalog-entries|finger_texture|ui-pokemon-card/);
+            import { readdirSync, readFileSync, statSync } from "node:fs";
+            import { join } from "node:path";
+            function walk(dir, out = []) {
+              for (const name of readdirSync(dir)) {
+                const full = join(dir, name);
+                if (statSync(full).isDirectory()) walk(full, out);
+                else out.push(full);
+              }
+              return out;
+            }
+            const files = walk("dist");
+            assert.ok(files.some((f) => /main-.*\.js$/.test(f)), "expected main entry js");
+            assert.ok(files.some((f) => /tray-.*\.js$/.test(f)), "expected tray entry js");
+            for (const file of files) {
+              assert.doesNotMatch(file, /finger_texture|pokemoncard|controls-|cards-|showcase-/i, `unexpected debug asset in dist: ${file}`);
+              if (/\.(js|css|html)$/.test(file)) {
+                const text = readFileSync(file, "utf8");
+                assert.doesNotMatch(text, /catalog-entries|finger_texture|ui-pokemon-card/, `unexpected debug marker in ${file}`);
+              }
+            }
           '
 
   rust:

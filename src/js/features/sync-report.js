@@ -121,20 +121,21 @@ function renderItems(items) {
 }
 
 function openReportModal(title, project, body, { files, attempt } = {}) {
+  const subtitle = element("div", "", "sync-report__subtitle");
+  subtitle.append(element("span", project.name));
+  if (attempt != null) subtitle.append(element("time", formatSyncDate(attempt, true)));
+  body.prepend(subtitle);
   const { panel } = openDialog({
-    title, body, size: "sm",
+    title,
+    body,
+    size: "sm",
     onOpen({ panel }) {
       panel.classList.add("sync-report-modal");
       if (files) panel.classList.add("sync-report-modal--files");
       panel.style.removeProperty("width");
       panel.style.removeProperty("max-height");
-      const subtitle = element("div", "", "sync-report__subtitle");
-      subtitle.append(element("span", project.name));
-      if (attempt != null) subtitle.append(element("time", formatSyncDate(attempt, true)));
-      panel.querySelector(".ui-dialog__title")?.after(subtitle);
     },
   });
-  panel.querySelector(".ui-dialog__close")?.focus({ preventScroll: true });
   return panel;
 }
 

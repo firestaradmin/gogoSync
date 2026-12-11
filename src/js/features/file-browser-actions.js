@@ -1,5 +1,6 @@
 import { UiContextMenu, openDialog } from "my-tauri-ui-kit/global";
 import { ipc } from "../core/ipc.js";
+import { createFileSelectionState } from "./file-browser-batcher.js";
 
 let clipboard;
 
@@ -14,13 +15,33 @@ function confirmRemoval(count, submit) {
   footerEl.querySelector("[data-confirm]").addEventListener("click", () => { close(); void submit(); });
 }
 
-export function bindFileActions({ page, project, entries, pane, getPath, openDirectory, openInExplorer, openPreview, refresh, feedback, invoke, entryMenu }) {
-  const names = new Set();
+export function bindFileActions({
+  page,
+  project,
+  entries,
+  pane,
+  getPath,
+  getEntries,
+  ensureEntryMounted,
+  openDirectory,
+  openInExplorer,
+  openPreview,
+  refresh,
+  feedback,
+  invoke,
+  entryMenu,
+}) {
+  const rows = () => [...entries.querySelectorAll("[data-entry]")];
+  const entryAt = (element) => element?.closest("[data-entry]");
+  const resolveEntries = () => (typeof getEntries === "function"
+    ? getEntries()
+    : rows().map((row) => ({ name: row.dataset.entry, directory: row.dataset.directory === "true" })));
+  const selection = createFileSelectionState({ getEntries: resolveEntries, getPath });
+  const { names } = selection;
   const windows = /^Win/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const overlay = page.querySelector("[data-drop-hint]");
   const dragImage = page.querySelector("[data-drag-image]");
   const marquee = page.querySelector("[data-marquee]");
-  let anchor;
   let gesture;
   let suppressed = false;
   let menu;
@@ -31,30 +52,20 @@ export function bindFileActions({ page, project, entries, pane, getPath, openDir
   let alive = true;
   let cancelName;
   const listeners = [];
-  const rows = () => [...entries.querySelectorAll("[data-entry]")];
-  const entryAt = (element) => element?.closest("[data-entry]");
 
   function update() {
-    for (const row of rows()) row.setAttribute("aria-pressed", String(names.has(row.dataset.entry)));
-    page.querySelector("[data-selection-count]").textContent = names.size ? `已选 ${names.size} 项` : "";
+    selection.syncMountedRows(rows(), page.querySelector("[data-selection-count]"));
   }
 
-  function reset() { names.clear(); anchor = undefined; update(); }
-  function paths() { return [...names].map(name => [...getPath(), name]); }
+  function reset() { selection.reset(); update(); }
+  function paths() { return selection.paths(); }
 
   function select(row, event) {
     const name = row.dataset.entry;
-    if (event.shiftKey && anchor) {
-      const ordered = rows().map(item => item.dataset.entry);
-      const start = ordered.indexOf(anchor);
-      const end = ordered.indexOf(name);
-      if (!event.ctrlKey && !event.metaKey) names.clear();
-      ordered.slice(start < 0 ? end : Math.min(start, end), start < 0 ? end + 1 : Math.max(start, end) + 1).forEach(item => names.add(item));
-    } else {
-      if (!event.ctrlKey && !event.metaKey) names.clear();
-      if (names.has(name)) names.delete(name); else names.add(name);
-      anchor = name;
-    }
+    selection.selectEntry(name, {
+      shiftKey: Boolean(event.shiftKey),
+      additive: Boolean(event.ctrlKey || event.metaKey),
+    });
     update();
     if (names.size === 1 && names.has(name) && row.dataset.directory !== "true") void openPreview(name);
   }
@@ -181,7 +192,7 @@ export function bindFileActions({ page, project, entries, pane, getPath, openDir
       { label: "新建文件夹", icon: "ri-folder-add-line", onClick: () => editName(directory) },
       { label: "复制所选项", icon: "ri-file-copy-line", disabled: !names.size, onClick: () => putClipboard(true) },
       { label: "粘贴", icon: "ri-clipboard-line", disabled: !canPaste, onClick: () => paste(directory) },
-      { divider: true }, { label: "全选", disabled: !rows().length, onClick: selectAll },
+      { divider: true }, { label: "全选", disabled: !resolveEntries().length, onClick: selectAll },
       { label: "刷新", icon: "ri-refresh-line", onClick: refresh },
       { label: "在文件资源管理器中打开", icon: "ri-external-link-line", onClick: () => openInExplorer(directory) },
     ];
@@ -193,7 +204,20 @@ export function bindFileActions({ page, project, entries, pane, getPath, openDir
   }
   pane.addEventListener("contextmenu", event => openMenu(event));
 
-  function selectAll() { rows().forEach(row => names.add(row.dataset.entry)); update(); }
+  function selectAll() { selection.selectAll(); update(); }
+  function renameSelected() {
+    const selectedName = selection.singleName;
+    if (!selectedName) return;
+    let targetRow = rows().find((row) => row.dataset.entry === selectedName);
+    if (!targetRow && typeof ensureEntryMounted === "function") {
+      ensureEntryMounted(selectedName);
+      targetRow = rows().find((row) => row.dataset.entry === selectedName);
+    }
+    if (targetRow) {
+      targetRow.scrollIntoView?.({ block: "nearest" });
+      rename(targetRow);
+    }
+  }
   pane.tabIndex = 0;
   pane.addEventListener("keydown", (event) => {
     const key = event.key.toLowerCase();
@@ -201,7 +225,7 @@ export function bindFileActions({ page, project, entries, pane, getPath, openDir
     const shortcuts = { a: selectAll, c: () => putClipboard(true), x: () => putClipboard(false), v: () => paste() };
     if ((event.ctrlKey || event.metaKey) && shortcuts[key]) { event.preventDefault(); shortcuts[key](); }
     else if (key === "delete") { event.preventDefault(); remove(); }
-    else if (key === "f2" && names.size === 1) { event.preventDefault(); rename(rows().find(row => names.has(row.dataset.entry))); }
+    else if (key === "f2" && names.size === 1) { event.preventDefault(); renameSelected(); }
     else if (key === "escape") reset();
     else if ((key === "enter" || key === " ") && entryAt(event.target)?.dataset.directory === "true") {
       event.preventDefault();

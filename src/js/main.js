@@ -123,22 +123,24 @@ function registerRoutes({ debugBuild = false } = {}) {
   registerToolboxRoutes();
 
   if (debugBuild) {
-    registerRoute({
-      path: "controls",
-      title: "控件展示",
-      navGroup: "组件示例",
-      icon: "ri-tools-line",
-      load: () => import("./features/controls.js"),
-    });
+    if (__INCLUDE_DEBUG_ROUTES__) {
+      registerRoute({
+        path: "controls",
+        title: "控件展示",
+        navGroup: "组件示例",
+        icon: "ri-tools-line",
+        load: () => import("./features/controls.js"),
+      });
 
-    registerRoute({
-      path: "cards",
-      title: "卡片容器",
-      navGroup: "组件示例",
-      subtitle: "面板与卡片容器组件示例",
-      icon: "ri-layout-grid-line",
-      load: () => import("./features/cards.js"),
-    });
+      registerRoute({
+        path: "cards",
+        title: "卡片容器",
+        navGroup: "组件示例",
+        subtitle: "面板与卡片容器组件示例",
+        icon: "ri-layout-grid-line",
+        load: () => import("./features/cards.js"),
+      });
+    }
   }
 
   registerRoute({

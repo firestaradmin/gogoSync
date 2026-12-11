@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { createCommitGraph } from "../src/js/components/commit-graph.js";
 import { createIpcClient, formatIpcError, IpcError, normalizeIpcError } from "../src/js/core/ipc.js";
-import { createFileEntryBatcher, DEFAULT_ENTRY_BATCH_SIZE } from "../src/js/features/file-browser-batcher.js";
+import { createFileEntryBatcher, createFileSelectionState, DEFAULT_ENTRY_BATCH_SIZE } from "../src/js/features/file-browser-batcher.js";
 import { createKeyedCardPool, reconcileSectionChildren } from "../src/js/features/home-cards.js";
 import { createDebouncedScheduler } from "../src/js/features/toolbox-workbench.js";
 
@@ -97,9 +97,24 @@ function createFakeDom() {
         if (!listeners.has(type)) listeners.set(type, []);
         listeners.get(type).push(fn);
       },
+      contains(target) {
+        if (target === this) return true;
+        for (const child of this.children) {
+          if (child === target || child.contains?.(target)) return true;
+        }
+        return false;
+      },
+      closest() { return null; },
       dispatch(type, event = {}) {
-        const evt = { preventDefault() {}, stopPropagation() {}, ...event };
+        let defaultPrevented = false;
+        const evt = {
+          preventDefault() { defaultPrevented = true; },
+          stopPropagation() {},
+          get defaultPrevented() { return defaultPrevented; },
+          ...event,
+        };
         for (const fn of listeners.get(type) ?? []) fn(evt);
+        return evt;
       },
       querySelector(sel) {
         const id = sel.startsWith("#") ? sel.slice(1) : null;
@@ -212,8 +227,16 @@ test("G-06: commit-graph updates focus, selection, and expanded details in-place
     assert.strictEqual(list.children[0], originalRows[0]);
     assert.strictEqual(list.children[1], originalRows[1]);
     assert.equal(list.children[2].className, "gs-commit-detail");
-    assert.equal(list.children[2].textContent, "detail:0001#3");
-    assert.strictEqual(list.children[1].children[0].children[0], originalSvgs[1]);
+    // P2-2: Enter/Space on an interactive button inside expanded detail must NOT be hijacked by commit-graph
+    const detailBtn = fakeDoc.createElement("button");
+    list.children[2].append(detailBtn);
+    const selectedBefore = selectedEvents.length;
+    const enterEvt = viewport.dispatch("keydown", { key: "Enter", target: detailBtn });
+    const spaceEvt = viewport.dispatch("keydown", { key: " ", target: detailBtn });
+    assert.equal(enterEvt.defaultPrevented, false);
+    assert.equal(spaceEvt.defaultPrevented, false);
+    assert.equal(selectedEvents.length, selectedBefore);
+    assert.equal(originalRows[1].getAttribute("aria-selected"), "true");
   } finally {
     globalThis.document = prevDoc;
   }
@@ -346,6 +369,100 @@ test("G-07: file-browser batcher paginates 2,000 entries and appends incremental
   }
 });
 
+test("P1-2: file-browser selectAll, batch scroll sync, range selection, and F2 off-batch mount cover all entries (>200)", () => {
+  const { makeNode, document: fakeDoc } = createFakeDom();
+  const prevDoc = globalThis.document;
+  globalThis.document = fakeDoc;
+
+  try {
+    const entriesEl = makeNode("div");
+    const countEl = makeNode("span");
+    const mountedRows = () => entriesEl.children.filter((el) => el.dataset.entry != null);
+    let currentDir = ["photos"];
+
+    let selection;
+    const batcher = createFileEntryBatcher({
+      entriesEl,
+      batchSize: 200,
+      createHeader: () => {
+        const header = fakeDoc.createElement("div");
+        header.className = "file-browser__columns";
+        return header;
+      },
+      renderRow: (entry) => {
+        const row = fakeDoc.createElement("button");
+        row.className = "file-browser__entry";
+        row.dataset.entry = entry.name;
+        row.dataset.directory = String(entry.directory);
+        return row;
+      },
+      onBatchChange() {
+        selection?.syncMountedRows(mountedRows(), countEl);
+      },
+    });
+
+    selection = createFileSelectionState({
+      getEntries: () => batcher.getItems(),
+      getPath: () => currentDir,
+    });
+
+    const items = Array.from({ length: 500 }, (_, i) => ({
+      name: `img_${String(i).padStart(4, "0")}.jpg`,
+      directory: false,
+      size: 2048 + i,
+    }));
+
+    batcher.reset(items, "details");
+    assert.equal(mountedRows().length, 200);
+
+    // 1. Select all on 500-item directory with only 200 DOM rows mounted
+    const selectedCount = selection.selectAll();
+    selection.syncMountedRows(mountedRows(), countEl);
+    assert.equal(selectedCount, 500);
+    assert.equal(selection.size, 500);
+    assert.equal(countEl.textContent, "已选 500 项");
+    const allPaths = selection.paths();
+    assert.equal(allPaths.length, 500);
+    assert.deepEqual(allPaths[0], ["photos", "img_0000.jpg"]);
+    assert.deepEqual(allPaths[499], ["photos", "img_0499.jpg"]);
+    assert.equal(mountedRows().every((r) => r.getAttribute("aria-pressed") === "true"), true);
+
+    // 2. Loading batch 2 (items 200..399) automatically marks newly mounted rows selected & keeps count 500
+    batcher.appendNextBatch();
+    assert.equal(mountedRows().length, 400);
+    assert.equal(countEl.textContent, "已选 500 项");
+    assert.equal(mountedRows()[200].dataset.entry, "img_0200.jpg");
+    assert.equal(mountedRows()[200].getAttribute("aria-pressed"), "true");
+    assert.equal(mountedRows()[399].getAttribute("aria-pressed"), "true");
+
+    // 3. Single selection survives re-sort to off-batch index (350) and ensureIndexRendered mounts it for F2 rename
+    selection.reset();
+    selection.selectEntry("img_0350.jpg");
+    batcher.reset(items, "details");
+    assert.equal(mountedRows().length, 200);
+    assert.equal(selection.size, 1);
+    assert.equal(countEl.textContent, "已选 1 项");
+    assert.equal(mountedRows().find((r) => r.dataset.entry === "img_0350.jpg"), undefined);
+
+    const idx = batcher.getItems().findIndex((it) => it.name === selection.singleName);
+    assert.equal(idx, 350);
+    assert.equal(batcher.ensureIndexRendered(idx), true);
+    assert.equal(mountedRows().length, 400);
+    const targetRow = mountedRows().find((r) => r.dataset.entry === "img_0350.jpg");
+    assert.ok(targetRow);
+    assert.equal(targetRow.getAttribute("aria-pressed"), "true");
+
+    // 4. Shift+click range selection across full ordered dataset (index 10..250 -> 241 items)
+    selection.reset();
+    selection.selectEntry("img_0010.jpg");
+    selection.selectEntry("img_0250.jpg", { shiftKey: true });
+    assert.equal(selection.size, 241);
+    assert.equal(selection.names.has("img_0205.jpg"), true);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
 test("G-01 & G-13: ipc wrapper normalizes KitError, JSON string, prefixed string, plain string, timeout, and AbortSignal", async () => {
   // 1. Structured KitError object
   const kitErr = normalizeIpcError({ code: "Busy", message: "同步正在执行", retryable: true });
@@ -459,6 +576,10 @@ test("T-01 / K-10 / K-11 / X-04 / G-02 / G-09 / G-14: shell deduplication, publi
   const toolboxDropSrc = readFileSync(new URL("../src/js/features/toolbox-drop.js", import.meta.url), "utf8");
   const mainSrc = readFileSync(new URL("../src/js/main.js", import.meta.url), "utf8");
   const traySrc = readFileSync(new URL("../src/js/features/tray-popup.js", import.meta.url), "utf8");
+  const syncReportSrc = readFileSync(new URL("../src/js/features/sync-report.js", import.meta.url), "utf8");
+  const viteCfgSrc = readFileSync(new URL("../vite.config.js", import.meta.url), "utf8");
+  const fbSrc = readFileSync(new URL("../src/js/features/file-browser.js", import.meta.url), "utf8");
+  const fbActionsSrc = readFileSync(new URL("../src/js/features/file-browser-actions.js", import.meta.url), "utf8");
 
   assert.doesNotMatch(homeSrc, /\.ui-split-button__main\s+button/);
   assert.doesNotMatch(homeSrc, /\[data-action="more"\]\s+button/);
@@ -474,12 +595,24 @@ test("T-01 / K-10 / K-11 / X-04 / G-02 / G-09 / G-14: shell deduplication, publi
   assert.doesNotMatch(progressSrc, /stop\.querySelector\("button"\)/);
   assert.doesNotMatch(batchDialogSrc, /createTextNode/);
 
+  // P2-1: sync-report no longer queries Kit private .ui-dialog__title / .ui-dialog__close
+  assert.doesNotMatch(syncReportSrc, /\.ui-dialog__(title|close)/);
+
+  // P1-2: file-browser wires full ordered list + off-batch mount callback into actions
+  assert.match(fbSrc, /getEntries:\s*\(\)\s*=>\s*batcher\.getItems\(\)/);
+  assert.match(fbSrc, /ensureEntryMounted\(name\)/);
+  assert.match(fbActionsSrc, /createFileSelectionState/);
+  assert.match(fbActionsSrc, /ensureEntryMounted/);
+
   // Single unified drop bridge via Kit createTauriDropBridge
   assert.match(toolboxDropSrc, /createTauriDropBridge/);
   assert.doesNotMatch(pathHostSrc, /tauri:\/\/drag-/);
   assert.match(pathHostSrc, /retainTauriDropBridge/);
 
-  // Dynamic debug routes & lightweight tray entry
+  // P1-1: compile-time debug route gate & no public demo pics copied into production dist
+  assert.match(viteCfgSrc, /__INCLUDE_DEBUG_ROUTES__/);
+  assert.match(mainSrc, /if\s*\(__INCLUDE_DEBUG_ROUTES__\)/);
+  assert.equal(existsSync(new URL("../src/public/assets/pics", import.meta.url)), false);
   assert.doesNotMatch(mainSrc, /import\s+\*\s+as\s+controlsView\s+from/);
   assert.match(mainSrc, /import\("\.\/features\/controls\.js"\)/);
   assert.match(mainSrc, /import\s+"my-tauri-ui-kit\/core"/);

@@ -429,8 +429,22 @@ export function bindEvents({
   }
   find("refresh").addEventListener("click", refresh);
   actions = bindFileActions({
-    page, project, entries, pane, getPath: () => path,
-    openDirectory, openInExplorer, openPreview, refresh, invoke, feedback,
+    page,
+    project,
+    entries,
+    pane,
+    getPath: () => path,
+    getEntries: () => batcher.getItems(),
+    ensureEntryMounted(name) {
+      const idx = batcher.getItems().findIndex((item) => item.name === name);
+      if (idx >= 0) batcher.ensureIndexRendered(idx);
+    },
+    openDirectory,
+    openInExplorer,
+    openPreview,
+    refresh,
+    invoke,
+    feedback,
     ...(entryAction ? { entryMenu(name) {
       const entry = listingByName.get(name);
       if (entry?.gitStatus && !entry.directory) {

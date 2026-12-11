@@ -3,6 +3,14 @@
  * 展示子仓库中的面板与卡片容器组件（懒加载，仅调试版可见）
  */
 import "my-tauri-ui-kit/showcase";
+import "../../css/features/cards.css";
+import pic1 from "../../assets/pics/1.webp";
+import pic3 from "../../assets/pics/3.webp";
+import pic4 from "../../assets/pics/4.webp";
+import pic5 from "../../assets/pics/5.webp";
+import pokemonCard1 from "../../assets/pics/pokemoncard1.png";
+import pokemonCard2 from "../../assets/pics/pokemoncard2.jpg";
+import pokemonCard3 from "../../assets/pics/pokemoncard3.jpg";
 
 /**
  * 渲染基础玻璃面板示例
@@ -65,10 +73,10 @@ function renderSteamGameCardSection() {
         <span class="cards-section__divider"></span>
       </div>
       <div class="cards-flex cards-flex--sm">
-        <ui-steam-card heading="可选标题" desc="可选描述" image="/assets/pics/1.webp" badge="可选标签"></ui-steam-card>
-        <ui-steam-card image="/assets/pics/3.webp" badge="IMAGE"></ui-steam-card>
-        <ui-steam-card image="/assets/pics/4.webp" badge="IMAGE"></ui-steam-card>
-        <ui-steam-card image="/assets/pics/5.webp"></ui-steam-card>
+        <ui-steam-card heading="可选标题" desc="可选描述" image="${pic1}" badge="可选标签"></ui-steam-card>
+        <ui-steam-card image="${pic3}" badge="IMAGE"></ui-steam-card>
+        <ui-steam-card image="${pic4}" badge="IMAGE"></ui-steam-card>
+        <ui-steam-card image="${pic5}"></ui-steam-card>
       </div>
     </div>
   `;
@@ -86,9 +94,9 @@ function renderPokemonCardSection() {
         <span class="cards-section__divider"></span>
       </div>
       <div class="cards-flex">
-        <ui-pokemon-card image="/assets/pics/pokemoncard1.png"></ui-pokemon-card>
-        <ui-pokemon-card image="/assets/pics/pokemoncard2.jpg"></ui-pokemon-card>
-        <ui-pokemon-card image="/assets/pics/pokemoncard3.jpg"></ui-pokemon-card>
+        <ui-pokemon-card image="${pokemonCard1}"></ui-pokemon-card>
+        <ui-pokemon-card image="${pokemonCard2}"></ui-pokemon-card>
+        <ui-pokemon-card image="${pokemonCard3}"></ui-pokemon-card>
       </div>
     </div>
   `;

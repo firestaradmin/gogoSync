@@ -295,6 +295,11 @@ export function createCommitGraph(container, options) {
 
   viewport.addEventListener("keydown", (event) => {
     if (!commits.length) return;
+    // P2-2：放行展开详情区及内部交互控件的按键，避免吞掉详情按钮的 Enter / Space
+    if (event.target && event.target !== viewport) {
+      if (expandedEl && (event.target === expandedEl || expandedEl.contains?.(event.target))) return;
+      if (event.target.closest?.(".gs-commit-detail, button, a[href], input, select, textarea, ui-button, ui-icon-button")) return;
+    }
     viewport.dataset.focusMode = "keyboard";
     let next = focusIndex;
     if (event.key === "ArrowDown") next += 1;

@@ -5,10 +5,8 @@
   box-sizing: border-box;
   width: min(560px, calc(100vw - 32px));
   max-height: min(82vh, calc(100vh - 32px));
-  padding: 0;
   background: color-mix(in srgb, var(--surface-tone) 96%, transparent);
   border-radius: var(--radius-lg, 12px);
-  overflow: hidden;
 }
 
 :root[data-theme="dark"] .sync-report-modal {
@@ -19,24 +17,18 @@
 
 .sync-report-modal--files { width: min(740px, calc(100vw - 32px)); }
 .sync-report-modal:focus { outline: none; }
-.sync-report-modal .ui-dialog__header {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: "title close" "subtitle close";
-  align-items: start;
-  flex: none;
-  column-gap: 12px;
-  row-gap: 3px;
-  margin: 0;
-  padding: 18px 20px 14px;
+.sync-report__subtitle {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
 }
-.sync-report-modal .ui-dialog__title { grid-area: title; font-size: 1.3rem; line-height: 1.4; }
-.sync-report-modal .ui-dialog__close { grid-area: close; }
-.sync-report-modal .ui-dialog__close:focus-visible { outline: 2px solid var(--accent-base); outline-offset: 1px; }
-.sync-report__subtitle { grid-area: subtitle; display: flex; flex-wrap: wrap; gap: 3px 14px; color: var(--text-secondary); font-size: 0.86rem; overflow-wrap: anywhere; }
 .sync-report__subtitle time { font-variant-numeric: tabular-nums; }
-.sync-report { display: grid; gap: 14px; padding: 16px 20px 20px; }
+.sync-report { display: grid; gap: 14px; }
 .sync-report h4, .sync-report p { margin: 0; }
 .sync-report__summary {
   --report-state: var(--accent-base);
@@ -106,7 +98,6 @@
 
 @media (max-width: 450px) {
   .sync-report__stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .sync-report, .sync-report-modal .ui-dialog__header { padding-inline: 14px; }
 }
 .missing-files { display: grid; gap: 10px; overflow-wrap: anywhere; }
 .missing-files p { margin: 0; }
